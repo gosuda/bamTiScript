@@ -34,15 +34,16 @@ use crate::syntax::Accessibility;
 /// Completed structural relations are memoized up to this bound; beyond it,
 /// results stay deterministic because the algebra never depends on cache state.
 const RELATION_CACHE_CAPACITY: usize = 4096;
-/// Upper bound on uncached relation computations per engine. Any
+/// Upper bound on uncached relation computations per top-level query. Any
 /// fixed-capacity memo admits churn: once saturated, a FIFO can be forced to
 /// recompute shared pairs once per nesting level (the MEMO_CHURN observer
 /// doubles uncached work per level, towards tens of billions of comparisons
-/// at depth 22). The budget caps total work per short-lived engine instead of
-/// trusting eviction order. Exhaustion fails closed exactly like cancellation.
-/// The bound sits an order of magnitude above the hardest legitimate
-/// saturation shape, which stays under 32,768 uncached computations at
-/// depth 14.
+/// at depth 22). The budget caps work per top-level query instead of trusting
+/// eviction order, so one adversarial shape cannot fail unrelated later
+/// checks that share the engine (see `validate_pending_constraints`).
+/// Exhaustion fails the query closed exactly like cancellation. The bound
+/// sits an order of magnitude above the hardest legitimate saturation shape,
+/// which stays under 32,768 uncached computations at depth 14.
 const RELATION_WORK_BUDGET: usize = 1_048_576;
 const ERASURE_VARIANTS_PER_RELATION: usize = 8;
 
@@ -308,6 +309,11 @@ pub struct TypeRelations<'table> {
     /// Uncached computations so far. Always counted so `relates` can enforce
     /// `RELATION_WORK_BUDGET`; read by tests through `computed_relations`.
     computed_relations: Cell<usize>,
+    /// Uncached-computation count when the current top-level query started.
+    /// The budget is enforced per top-level query so one expensive check
+    /// cannot spend the allowance of unrelated later checks sharing the
+    /// engine.
+    query_budget_base: Cell<usize>,
 }
 
 impl<'table> TypeRelations<'table> {
@@ -340,6 +346,7 @@ impl<'table> TypeRelations<'table> {
             known_type_parameters: RefCell::new(HashSet::new()),
             cancel,
             computed_relations: Cell::new(0),
+            query_budget_base: Cell::new(0),
         }
     }
 
@@ -480,10 +487,19 @@ impl<'table> TypeRelations<'table> {
         {
             return false;
         }
-        // Checked work budget: adversarial inputs churn any fixed-capacity memo,
-        // so cap total uncached computations per engine. Exhaustion fails closed
-        // exactly like cancellation.
-        if self.computed_relations.get() >= RELATION_WORK_BUDGET {
+        // Checked work budget, scoped to each top-level query: one engine
+        // serves many independent checks (see `validate_pending_constraints`),
+        // so a fresh allowance starts wherever `visiting` is empty. Within a
+        // query, exhaustion fails closed exactly like cancellation.
+        if self.visiting.borrow().is_empty() {
+            self.query_budget_base.set(self.computed_relations.get());
+        }
+        if self
+            .computed_relations
+            .get()
+            .saturating_sub(self.query_budget_base.get())
+            >= RELATION_WORK_BUDGET
+        {
             return false;
         }
         // The memo and the in-progress guard share this key, so a true
@@ -678,17 +694,25 @@ impl<'table> TypeRelations<'table> {
         // contractive and the coinductive reading is sound. The
         // context-sensitive cache stays conservative via `approximate_alias`.
         // A `false` proved under hypotheses is withheld instead: refuting
-        // under an unproven hypothesis refutes nothing.
-        if cacheable
-            && !frame.env_sensitive
-            && frame.erasure_requirements.is_empty()
-            && (result || frame.assumptions.is_empty())
+        // under an unproven hypothesis refutes nothing. A `false` from a
+        // query that exhausted its work budget is withheld for the same
+        // reason: fail-closed is not a refutation, and caching it would fail
+        // unrelated later queries that share the engine. A `true` stays
+        // admissible throughout: exhaustion only turns answers `false`, so a
+        // completed `true` is genuine however the budget stands.
+        let budget_exhausted = self
+            .computed_relations
+            .get()
+            .saturating_sub(self.query_budget_base.get())
+            >= RELATION_WORK_BUDGET;
+        let admissible = result || (!budget_exhausted && frame.assumptions.is_empty());
+        if cacheable && !frame.env_sensitive && frame.erasure_requirements.is_empty() && admissible
         {
             self.clean
                 .borrow_mut()
                 .insert((source, target, strictness), result);
         }
-        if cacheable && !frame.approximate_alias && (result || frame.assumptions.is_empty()) {
+        if cacheable && !frame.approximate_alias && admissible {
             let mut assumptions: Vec<_> = frame.assumptions.into_iter().collect();
             assumptions.sort_unstable();
             let mut erasure_requirements: Vec<_> = frame
@@ -5273,8 +5297,10 @@ mod tests {
 
     /// The `observe_shared_graph_with_intervening_cache_churn` shape as a
     /// reusable table: each level recomputes the shared pair around a
-    /// capacity-busting filler, so uncached work doubles per level.
-    fn memo_churn_table(depth: u32) -> (TypeTable, TypeId, TypeId) {
+    /// capacity-busting filler, so uncached work doubles per level. Also
+    /// returns the affordable leaf pair the nested shapes are built from,
+    /// so a later unrelated query on the same engine can reuse it.
+    fn memo_churn_table(depth: u32) -> (TypeTable, TypeId, TypeId, TypeId, TypeId) {
         let mut table = TypeTable::new();
         let number = table.number();
         let (prefix_source, prefix_target) = memo_saturation_prefix(&mut table, number);
@@ -5303,14 +5329,14 @@ mod tests {
         }
         let source = table.tuple(vec![prefix_source, source]);
         let target = table.tuple(vec![prefix_target, target]);
-        (table, source, target)
+        (table, source, target, one, number)
     }
     // Diagnostic observer, not a claim that a fixed-capacity policy has a
     // general complexity bound. The filler between a/c exceeds cache capacity.
     #[test]
     fn observe_shared_graph_with_intervening_cache_churn() {
         for depth in [2_u32, 4, 6] {
-            let (table, source, target) = memo_churn_table(depth);
+            let (table, source, target, _, _) = memo_churn_table(depth);
             let relations = TypeRelations::new(&table);
             let compatible = relations.assignable(source, target);
             eprintln!(
@@ -5331,7 +5357,7 @@ mod tests {
         // (work doubles per level: 37k/149k/596k at depths 2/4/6), so the
         // checked budget must trip and fail closed with bounded work instead
         // of running to completion.
-        let (table, source, target) = memo_churn_table(8);
+        let (table, source, target, _, _) = memo_churn_table(8);
         let relations = TypeRelations::new(&table);
         let compatible = relations.assignable(source, target);
         eprintln!(
@@ -5354,12 +5380,14 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_work_budget_fails_closed_without_computing() {
-        // Presetting the counter simulates an engine whose budget is spent,
-        // without building a megabyte-scale adversarial input. The pair is
-        // compatible but not identical, so the answer requires real work.
+    fn spent_budget_still_decides_unrelated_queries() {
+        // Presetting the counter simulates an engine whose budget was spent
+        // by earlier top-level queries. Each query gets a fresh budget, so
+        // affordable checks still decide correctly instead of failing closed
+        // like the exhausted query did.
         let mut table = TypeTable::new();
         let number = table.number();
+        let string = table.string();
         let one = table.number_literal("1");
         let source = table.object_type(vec![PropertyType::new("value", false, one)]);
         let target = table.object_type(vec![PropertyType::new("value", false, number)]);
@@ -5368,10 +5396,31 @@ mod tests {
         let starved = TypeRelations::new(&table);
         starved.computed_relations.set(RELATION_WORK_BUDGET);
         assert!(
-            !starved.assignable(source, target),
-            "an exhausted relation engine must fail closed"
+            starved.assignable(source, target),
+            "a spent engine must still decide unrelated affordable queries"
         );
-        assert_eq!(starved.computed_relations.get(), RELATION_WORK_BUDGET);
+        assert!(
+            !starved.assignable(string, number),
+            "genuinely incompatible pairs must stay incompatible"
+        );
+    }
+
+    #[test]
+    fn spent_budget_does_not_fail_unrelated_later_queries() {
+        // One engine serves many independent queries (see
+        // `validate_pending_constraints`). Exhausting the budget on an
+        // adversarial shape must fail that query closed without failing
+        // unrelated later checks on the same engine.
+        let (table, source, target, one, number) = memo_churn_table(8);
+        let relations = TypeRelations::new(&table);
+        assert!(
+            !relations.assignable(source, target),
+            "churn past the work budget must fail closed, not complete"
+        );
+        assert!(
+            relations.assignable(one, number),
+            "a spent engine must still decide unrelated affordable queries"
+        );
     }
 
     #[test]
