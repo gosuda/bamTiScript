@@ -34,6 +34,16 @@ use crate::syntax::Accessibility;
 /// Completed structural relations are memoized up to this bound; beyond it,
 /// results stay deterministic because the algebra never depends on cache state.
 const RELATION_CACHE_CAPACITY: usize = 4096;
+/// Upper bound on uncached relation computations per engine. Any
+/// fixed-capacity memo admits churn: once saturated, a FIFO can be forced to
+/// recompute shared pairs once per nesting level (the MEMO_CHURN observer
+/// doubles uncached work per level, towards tens of billions of comparisons
+/// at depth 22). The budget caps total work per short-lived engine instead of
+/// trusting eviction order. Exhaustion fails closed exactly like cancellation.
+/// The bound sits an order of magnitude above the hardest legitimate
+/// saturation shape, which stays under 32,768 uncached computations at
+/// depth 14.
+const RELATION_WORK_BUDGET: usize = 1_048_576;
 const ERASURE_VARIANTS_PER_RELATION: usize = 8;
 
 type SignatureArgument = SmallVec<[TypeId; 2]>;
@@ -295,7 +305,8 @@ pub struct TypeRelations<'table> {
     known_type_parameters: RefCell<HashSet<SymbolId>>,
     /// Cooperative cancellation signal. `None` for the non-cancellable path.
     cancel: Option<bamts_cancel::CancellationToken>,
-    #[cfg(test)]
+    /// Uncached computations so far. Always counted so `relates` can enforce
+    /// `RELATION_WORK_BUDGET`; read by tests through `computed_relations`.
     computed_relations: Cell<usize>,
 }
 
@@ -328,7 +339,6 @@ impl<'table> TypeRelations<'table> {
             inferred_type_arguments: RefCell::new(HashMap::new()),
             known_type_parameters: RefCell::new(HashSet::new()),
             cancel,
-            #[cfg(test)]
             computed_relations: Cell::new(0),
         }
     }
@@ -468,6 +478,12 @@ impl<'table> TypeRelations<'table> {
         if let Some(token) = &self.cancel
             && token.is_cancelled()
         {
+            return false;
+        }
+        // Checked work budget: adversarial inputs churn any fixed-capacity memo,
+        // so cap total uncached computations per engine. Exhaustion fails closed
+        // exactly like cancellation.
+        if self.computed_relations.get() >= RELATION_WORK_BUDGET {
             return false;
         }
         // The memo and the in-progress guard share this key, so a true
@@ -1152,7 +1168,6 @@ impl<'table> TypeRelations<'table> {
     }
 
     fn relates_uncached(&self, source: TypeId, target: TypeId, strictness: Strictness) -> bool {
-        #[cfg(test)]
         self.computed_relations
             .set(self.computed_relations.get() + 1);
         let (from, to) = (self.table.get(source), self.table.get(target));
@@ -5256,39 +5271,46 @@ mod tests {
         assert!(relations.cached_pairs() <= RELATION_CACHE_CAPACITY);
     }
 
+    /// The `observe_shared_graph_with_intervening_cache_churn` shape as a
+    /// reusable table: each level recomputes the shared pair around a
+    /// capacity-busting filler, so uncached work doubles per level.
+    fn memo_churn_table(depth: u32) -> (TypeTable, TypeId, TypeId) {
+        let mut table = TypeTable::new();
+        let number = table.number();
+        let (prefix_source, prefix_target) = memo_saturation_prefix(&mut table, number);
+        let one = table.number_literal("1");
+        let mut source = table.object_type(vec![PropertyType::new("value", false, one)]);
+        let mut target = table.object_type(vec![PropertyType::new("value", false, number)]);
+        for level in 0..depth {
+            let marker = table.number_literal(&(1000 + level).to_string());
+            let (filler_source, filler_target) = memo_saturation_prefix(&mut table, marker);
+            let source_body = table.object_type(vec![
+                PropertyType::new("a", false, source),
+                PropertyType::new("b", false, filler_source),
+                PropertyType::new("c", false, source),
+            ]);
+            let target_body = table.object_type(vec![
+                PropertyType::new("a", false, target),
+                PropertyType::new("b", false, filler_target),
+                PropertyType::new("c", false, target),
+            ]);
+            let source_symbol = SymbolId::new(60_000 + level * 2);
+            let target_symbol = SymbolId::new(60_001 + level * 2);
+            table.set_interface_structure(source_symbol, source_body);
+            table.set_interface_structure(target_symbol, target_body);
+            source = table.named(source_symbol);
+            target = table.named(target_symbol);
+        }
+        let source = table.tuple(vec![prefix_source, source]);
+        let target = table.tuple(vec![prefix_target, target]);
+        (table, source, target)
+    }
     // Diagnostic observer, not a claim that a fixed-capacity policy has a
     // general complexity bound. The filler between a/c exceeds cache capacity.
     #[test]
     fn observe_shared_graph_with_intervening_cache_churn() {
         for depth in [2_u32, 4, 6] {
-            let mut table = TypeTable::new();
-            let number = table.number();
-            let (prefix_source, prefix_target) = memo_saturation_prefix(&mut table, number);
-            let one = table.number_literal("1");
-            let mut source = table.object_type(vec![PropertyType::new("value", false, one)]);
-            let mut target = table.object_type(vec![PropertyType::new("value", false, number)]);
-            for level in 0..depth {
-                let marker = table.number_literal(&(1000 + level).to_string());
-                let (filler_source, filler_target) = memo_saturation_prefix(&mut table, marker);
-                let source_body = table.object_type(vec![
-                    PropertyType::new("a", false, source),
-                    PropertyType::new("b", false, filler_source),
-                    PropertyType::new("c", false, source),
-                ]);
-                let target_body = table.object_type(vec![
-                    PropertyType::new("a", false, target),
-                    PropertyType::new("b", false, filler_target),
-                    PropertyType::new("c", false, target),
-                ]);
-                let source_symbol = SymbolId::new(60_000 + level * 2);
-                let target_symbol = SymbolId::new(60_001 + level * 2);
-                table.set_interface_structure(source_symbol, source_body);
-                table.set_interface_structure(target_symbol, target_body);
-                source = table.named(source_symbol);
-                target = table.named(target_symbol);
-            }
-            let source = table.tuple(vec![prefix_source, source]);
-            let target = table.tuple(vec![prefix_target, target]);
+            let (table, source, target) = memo_churn_table(depth);
             let relations = TypeRelations::new(&table);
             let compatible = relations.assignable(source, target);
             eprintln!(
@@ -5301,6 +5323,55 @@ mod tests {
             assert!(relations.clean_pairs() <= RELATION_CACHE_CAPACITY);
             assert!(relations.cached_pairs() <= RELATION_CACHE_CAPACITY);
         }
+    }
+
+    #[test]
+    fn churn_beyond_the_work_budget_fails_closed() {
+        // Depth 8 needs about 2.4 million uncached computations with no bound
+        // (work doubles per level: 37k/149k/596k at depths 2/4/6), so the
+        // checked budget must trip and fail closed with bounded work instead
+        // of running to completion.
+        let (table, source, target) = memo_churn_table(8);
+        let relations = TypeRelations::new(&table);
+        let compatible = relations.assignable(source, target);
+        eprintln!(
+            "MEMO_CHURN_BUDGET compatible={compatible} computed={} clean={} contextual={}",
+            relations.computed_relations(),
+            relations.clean_pairs(),
+            relations.cached_pairs(),
+        );
+        assert!(
+            !compatible,
+            "churn past the work budget must fail closed, not complete"
+        );
+        assert!(
+            relations.computed_relations() <= RELATION_WORK_BUDGET,
+            "uncached work stayed bounded: {}",
+            relations.computed_relations(),
+        );
+        assert!(relations.clean_pairs() <= RELATION_CACHE_CAPACITY);
+        assert!(relations.cached_pairs() <= RELATION_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn exhausted_work_budget_fails_closed_without_computing() {
+        // Presetting the counter simulates an engine whose budget is spent,
+        // without building a megabyte-scale adversarial input. The pair is
+        // compatible but not identical, so the answer requires real work.
+        let mut table = TypeTable::new();
+        let number = table.number();
+        let one = table.number_literal("1");
+        let source = table.object_type(vec![PropertyType::new("value", false, one)]);
+        let target = table.object_type(vec![PropertyType::new("value", false, number)]);
+        let fresh = TypeRelations::new(&table);
+        assert!(fresh.assignable(source, target));
+        let starved = TypeRelations::new(&table);
+        starved.computed_relations.set(RELATION_WORK_BUDGET);
+        assert!(
+            !starved.assignable(source, target),
+            "an exhausted relation engine must fail closed"
+        );
+        assert_eq!(starved.computed_relations.get(), RELATION_WORK_BUDGET);
     }
 
     #[test]
