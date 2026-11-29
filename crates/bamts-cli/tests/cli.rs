@@ -357,13 +357,19 @@ fn api_aot_execution_is_bounded_by_request_cancellation() {
         // `post_link_cancellation_removes_published_executable` unit test).
         // The process-table poll is the deterministic startup signal: the child
         // loops forever, so once it appears it stays until cancellation kills it.
+        // Record a missed startup instead of asserting here: panicking inside
+        // `thread::scope` would join the stdout/stderr readers while the API
+        // child is still alive, blocking them in `read_to_end` forever when
+        // process detection never succeeds (for example, when `ps` is
+        // unavailable). The assertion runs after the child is reaped below.
+        let mut startup_timed_out = false;
         if matches!(publication, Ok(true)) && cfg!(any(unix, windows)) {
             let startup_deadline = Instant::now() + Duration::from_secs(120);
             while !published_image_is_running(&image_prefix) {
-                assert!(
-                    Instant::now() < startup_deadline,
-                    "the published AOT child never started"
-                );
+                if Instant::now() >= startup_deadline {
+                    startup_timed_out = true;
+                    break;
+                }
                 thread::sleep(Duration::from_millis(20));
             }
         }
@@ -396,6 +402,7 @@ fn api_aot_execution_is_bounded_by_request_cancellation() {
         drop(stdin);
         output.stdout = stdout.join().expect("stdout reader");
         output.stderr = stderr.join().expect("stderr reader");
+        assert!(!startup_timed_out, "the published AOT child never started");
         (publication, output)
     });
     assert!(
