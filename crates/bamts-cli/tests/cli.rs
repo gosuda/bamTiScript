@@ -247,6 +247,42 @@ fn api_aot_tools_do_not_read_the_protocol_stream() {
     );
 }
 
+/// Reports whether a live process runs the published AOT image. Publication
+/// only proves the link finished: the server spawns the child afterwards, so
+/// polling the process table is the deterministic startup signal the
+/// cancellation test waits for before cancelling.
+fn published_image_is_running(image_prefix: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let output = Command::new("ps").args(["-eo", "args"]).output();
+        let Ok(output) = output else { return false };
+        if !output.status.success() {
+            return false;
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.contains(image_prefix))
+    }
+    #[cfg(windows)]
+    {
+        let output = Command::new("tasklist.exe")
+            .args(["/FO", "CSV", "/NH"])
+            .output();
+        let Ok(output) = output else { return false };
+        if !output.status.success() {
+            return false;
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.contains(image_prefix))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = image_prefix;
+        false
+    }
+}
+
 #[test]
 fn api_aot_execution_is_bounded_by_request_cancellation() {
     let project = ScratchDirectory::new();
@@ -314,6 +350,23 @@ fn api_aot_execution_is_bounded_by_request_cancellation() {
                 result => break result,
             }
         };
+        // Wait for the linked child to start before cancelling. Publication only
+        // proves the link finished, while `claim_published_executable` can still
+        // report cancellation before any child launches, which would exercise
+        // only the pre-spawn path (already covered by the
+        // `post_link_cancellation_removes_published_executable` unit test).
+        // The process-table poll is the deterministic startup signal: the child
+        // loops forever, so once it appears it stays until cancellation kills it.
+        if matches!(publication, Ok(true)) && cfg!(any(unix, windows)) {
+            let startup_deadline = Instant::now() + Duration::from_secs(120);
+            while !published_image_is_running(&image_prefix) {
+                assert!(
+                    Instant::now() < startup_deadline,
+                    "the published AOT child never started"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
         let cancel = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "$/cancelRequest",
