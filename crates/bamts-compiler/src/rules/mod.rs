@@ -901,11 +901,18 @@ fn identifier_uses(tokens: &[SyntaxToken<'_>], name: &str) -> usize {
 }
 /// Inline exports are identified by their parsed binding ranges. A property
 /// named export cannot export an adjacent declaration, and namespace exports
-/// belong to their own statement lists.
+/// belong to their own statement lists. Ambient declarations wrap their
+/// payload in `Statement::Declare`, so unwrap those wrappers before matching:
+/// otherwise `declare namespace` and `declare module` bodies never contribute
+/// their explicit exports.
 fn inline_exported_binding_ranges(source: &SourceFile) -> BTreeSet<(Utf16Pos, Utf16Pos)> {
     let mut exported = BTreeSet::new();
     let mut pending: Vec<_> = source.statements().iter().collect();
     while let Some(statement) = pending.pop() {
+        let mut statement = statement;
+        while let Statement::Declare(inner) = statement.data() {
+            statement = inner;
+        }
         let statement = match statement.data() {
             Statement::Export(ExportDeclaration::Named(ExportNamedDeclaration::Declaration(
                 inner,
@@ -2089,6 +2096,18 @@ mod tests {
         "BAMTS-W069",
         "namespace Settings { namespace Flags { const unused = true; } }",
         "namespace Settings { export namespace Flags { export const enabled = true; } }"
+    );
+    rule_test!(
+        w069_declare_namespace_exports_cross_the_module_boundary,
+        "BAMTS-W069",
+        "declare namespace API { const unused: number; }",
+        "declare namespace API { export const value: number; }"
+    );
+    rule_test!(
+        w069_declare_module_exports_cross_the_module_boundary,
+        "BAMTS-W069",
+        "declare module \"pkg\" { const unused: number; }",
+        "declare module \"pkg\" { export const value: number; }"
     );
     rule_test!(
         w070_unused_parameter,
