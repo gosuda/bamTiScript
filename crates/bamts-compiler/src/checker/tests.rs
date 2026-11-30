@@ -12884,6 +12884,39 @@ fn element_access_enum_member_types_as_enum_dot_member() {
 }
 
 #[test]
+fn source_assignment_after_relation_cache_saturation() {
+    let result = check_text_strict_null(include_str!("fixtures/relation_memo_saturation.ts"));
+    let codes: Vec<_> = result
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.code().as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        ["BAMTS-W053", "BAMTS-W069"],
+        "{:?}",
+        result.diagnostics()
+    );
+}
+
+#[test]
+fn source_assignment_after_cache_saturation_rejects_leaf() {
+    let result =
+        check_text_strict_null(include_str!("fixtures/relation_memo_saturation_invalid.ts"));
+    let codes: Vec<_> = result
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.code().as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        ["BAMTS-W053", TYPE_NOT_ASSIGNABLE.as_str(), "BAMTS-W069"],
+        "{:?}",
+        result.diagnostics(),
+    );
+}
+
+#[test]
 fn wider_source_parameter_satisfies_bounded_generic_target() {
     // Oracle (tsc 5.9.3, --strict --noEmit): clean. Every call through
     // `<T extends "x">` passes a `string`, so the non-generic source
