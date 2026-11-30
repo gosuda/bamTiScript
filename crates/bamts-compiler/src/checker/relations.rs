@@ -5955,11 +5955,13 @@ mod tests {
 
     #[test]
     fn churn_beyond_the_work_budget_fails_closed() {
-        // Depth 8 needs about 2.4 million uncached computations with no bound
-        // (work doubles per level: 37k/149k/596k at depths 2/4/6), so the
-        // checked budget must trip and fail closed with bounded work instead
-        // of running to completion.
-        let (table, source, target, _, _) = memo_churn_table(8);
+        // Exact-cycle discharge lets the shared pair reuse the clean memo
+        // across filler churn, so uncached work grows linearly now (~28k /
+        // ~47k / ~65k / ~84k at depths 2 / 4 / 6 / 8, about 9.3k a level).
+        // Depth 112 reaches exactly RELATION_WORK_BUDGET uncached
+        // computations, so the checked budget must trip and fail closed
+        // with bounded work instead of running to completion.
+        let (table, source, target, _, _) = memo_churn_table(112);
         let relations = TypeRelations::new(&table);
         let compatible = relations.assignable(source, target);
         eprintln!(
@@ -6013,7 +6015,7 @@ mod tests {
         // `validate_pending_constraints`). Exhausting the budget on an
         // adversarial shape must fail that query closed without failing
         // unrelated later checks on the same engine.
-        let (table, source, target, one, number) = memo_churn_table(8);
+        let (table, source, target, one, number) = memo_churn_table(112);
         let relations = TypeRelations::new(&table);
         assert!(
             !relations.assignable(source, target),
