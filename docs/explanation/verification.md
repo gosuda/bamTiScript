@@ -54,6 +54,8 @@ Diagnostic mapping inventories classified behavior. It does not state a total co
 
 Custom driver cases exercise selected code from pinned open-source package repositories and compare declared observations with Node.js 24.18.0. The harness does not run the packages' own test suites, package-manager scripts, or full distribution entrypoints. [`corpus/manifest.toml`](../../corpus/manifest.toml) pins each repository and declares the entrypoint and compared observations.
 
+The snapshots under `corpus/projects/` omit the packages' lockfiles. The harness never installs package dependencies. A committed lockfile puts the package's development toolchain into this repository's dependency graph, where Dependabot raises alerts and opens update jobs for it.
+
 ### Scope and string semantics
 
 * Cases use only the Node.js host APIs that bamTiScript currently models. The corpus does not establish full Node.js compatibility.
