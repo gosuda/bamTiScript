@@ -223,19 +223,20 @@ fn audit_g6_ready(root: &Path) -> Result<usize> {
     compare_transitions(&normalized, &fixture)?;
 
     let lanes = ready_lane_records();
-    if lanes.len() != manifest.runs.len()
+    let runs = lane_runs(&manifest)?;
+    if lanes.len() != runs.len()
         || lanes
             .iter()
-            .zip(&manifest.runs)
-            .any(|(lane, run)| lane.formal_model != run.model)
+            .zip(&runs)
+            .any(|(lane, (_, run))| lane.formal_model != run.model)
     {
         return Err(VerificationError::new(
             ErrorCode::SetMismatch,
-            "the six READY lane records no longer match the six formal runs",
+            "the six READY lane records no longer match the six lane runs",
         ));
     }
 
-    Ok(10 + manifest.runs.len() * 4 + fixture.len() + lanes.len())
+    Ok(10 + runs.len() * 4 + fixture.len() + lanes.len())
 }
 
 fn load_normalized_transitions(root: &Path) -> Result<(RunManifest, Vec<CanonicalTransition>)> {
@@ -247,16 +248,7 @@ fn load_normalized_transitions(root: &Path) -> Result<(RunManifest, Vec<Canonica
     validate_run_manifest(root, &manifest, &toolchains.quint)?;
 
     let mut normalized = Vec::new();
-    for (expected, run) in expected_runs().iter().zip(&manifest.runs) {
-        if run.model != expected.model {
-            return Err(VerificationError::new(
-                ErrorCode::SetMismatch,
-                format!(
-                    "run order/model mismatch: expected `{}`, found `{}`",
-                    expected.model, run.model
-                ),
-            ));
-        }
+    for (expected, run) in lane_runs(&manifest)? {
         if run.init != "init"
             || run.main_module != expected.main_module
             || run.step != "step"
@@ -289,6 +281,28 @@ fn load_normalized_transitions(root: &Path) -> Result<(RunManifest, Vec<Canonica
     validate_unique_transition_ids(&normalized, &manifest_path)?;
     normalized.sort_by(|left, right| left.id.cmp(&right.id));
     Ok((manifest, normalized))
+}
+
+fn lane_runs(manifest: &RunManifest) -> Result<Vec<(ExpectedRun, &RunRecord)>> {
+    expected_runs()
+        .into_iter()
+        .map(|expected| {
+            let mut matching = manifest
+                .runs
+                .iter()
+                .filter(|run| run.model == expected.model);
+            match (matching.next(), matching.next()) {
+                (Some(run), None) => Ok((expected, run)),
+                _ => Err(VerificationError::new(
+                    ErrorCode::SetMismatch,
+                    format!(
+                        "runs.json must contain exactly one run for lane model `{}`",
+                        expected.model
+                    ),
+                )),
+            }
+        })
+        .collect()
 }
 
 fn validate_unique_transition_ids(
@@ -482,15 +496,6 @@ fn validate_run_manifest(
         return Err(VerificationError::new(
             ErrorCode::Digest,
             "runs.json Quint provenance does not match formal/toolchains.toml",
-        ));
-    }
-    if manifest.runs.len() != expected_runs().len() {
-        return Err(VerificationError::new(
-            ErrorCode::SetMismatch,
-            format!(
-                "runs.json must contain exactly six runs, found {}",
-                manifest.runs.len()
-            ),
         ));
     }
 
@@ -1689,7 +1694,25 @@ mod tests {
             std::str::from_utf8(lock).unwrap(),
         );
 
-        let mut runs = Vec::new();
+        write_test_file(
+            &root,
+            "formal/quint/atomics_waiters.qnt",
+            "module synthetic {}\n",
+        );
+        let itf = synthetic_itf("atomics_waiters.qnt");
+        write_test_file(&root, "verification/formal/quint/atomics_0.itf.json", &itf);
+        let mut runs = vec![serde_json::json!({
+            "invariants": ["inv"],
+            "init": "init",
+            "main_module": "atomics_waiters",
+            "max_samples": 200,
+            "max_steps": 12,
+            "model": "atomics_waiters.qnt",
+            "seed": "707",
+            "trace": "verification/formal/quint/atomics_0.itf.json",
+            "step": "step",
+            "trace_sha256": format!("{:x}", Sha256::digest(itf.as_bytes())),
+        })];
         for expected in expected_runs() {
             write_test_file(
                 &root,
@@ -1712,7 +1735,7 @@ mod tests {
                 "trace_sha256": hash,
             }));
         }
-        let runs = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "schema": "bamti.quint-runs/v1",
             "generator_backend": "quint",
             "node_version": "24.18.0",
@@ -1728,7 +1751,7 @@ mod tests {
         write_test_file(
             &root,
             "verification/formal/quint/runs.json",
-            &serde_json::to_string(&runs).unwrap(),
+            &serde_json::to_string(&manifest).unwrap(),
         );
         write_test_file(
             &root,
@@ -1754,6 +1777,22 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].gate, Gate::G6);
         assert!(reports[0].checks > 0);
+
+        manifest["runs"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|run| run["model"] != "driver/DriverSystem.qnt");
+        write_test_file(
+            &root,
+            "verification/formal/quint/runs.json",
+            &serde_json::to_string(&manifest).unwrap(),
+        );
+        assert_eq!(
+            audit_formal_artifacts(&root, &[Gate::G6])
+                .unwrap_err()
+                .code(),
+            ErrorCode::SetMismatch
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
