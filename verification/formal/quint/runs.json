@@ -1,7 +1,7 @@
 {
   "generator_backend": "quint",
   "node_version": "24.18.0",
-  "package_lock_sha256": "f97121173b9f773b7ec7f4fc48a9774776b00028f78f568b4506124b7ec9c140",
+  "package_lock_sha256": "7965e09c26d668315803bfef94aa8468c5f5bd12d6c8e44234677c6a98faaf25",
   "runs": [
     {
       "init": "init",
