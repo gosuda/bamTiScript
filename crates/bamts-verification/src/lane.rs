@@ -29,8 +29,8 @@ use std::{
 use crate::{
     ErrorCode, Result, VerificationError,
     corpus::{
-        OracleLimits, forward_host_runtime_env, normalized_env, pipe_error, run_process,
-        spawn_error, terminate_process_group, termination_signal, thread_error, wait_error,
+        OracleLimits, forward_host_runtime_env, normalized_env, process_exited, process_pipe_error,
+        run_process, spawn_error, termination_signal, wait_error, wait_for_process_output,
     },
     evidence::{EvidenceRow, TerminalState, WorkingDirectoryPolicy},
     shard::{ObligationKey, require_token},
@@ -644,9 +644,6 @@ const SERVING_LABEL: &str = "serving lane worker";
 /// How long a serving worker may take to exit after its input closes.
 const SERVING_STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// How often a serving worker that is stopping is asked whether it has exited.
-const SERVING_STOP_POLL: Duration = Duration::from_millis(5);
-
 /// How much of one output line of a serving worker the parent keeps. The protocol
 /// lines are far shorter, and the rest of the output is read only to be skipped.
 const SERVING_LINE_BYTES: usize = 4096;
@@ -755,15 +752,15 @@ impl ServingExecutor {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| pipe_error(SERVING_LABEL, "stdin"))?;
+            .ok_or_else(|| process_pipe_error(&mut child, SERVING_LABEL, "stdin"))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| pipe_error(SERVING_LABEL, "stdout"))?;
+            .ok_or_else(|| process_pipe_error(&mut child, SERVING_LABEL, "stdout"))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| pipe_error(SERVING_LABEL, "stderr"))?;
+            .ok_or_else(|| process_pipe_error(&mut child, SERVING_LABEL, "stderr"))?;
         let (sender, lines) = mpsc::channel();
         let line_reader = thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -811,20 +808,25 @@ impl ServingExecutor {
         let Some(mut worker) = self.worker.take() else {
             return Ok(());
         };
-        match worker.child.try_wait() {
-            Ok(None) => {
-                self.worker = Some(worker);
-                Ok(())
+        let probe = match process_exited(&mut worker.child) {
+            Ok(true) => {
+                wait_for_process_output(
+                    &mut worker.child,
+                    SERVING_LABEL,
+                    worker.readers,
+                    Instant::now(),
+                )?;
+                return Ok(());
             }
-            Ok(Some(_)) => {
-                worker.stop();
-                Ok(())
+            Ok(false) => Ok(()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => {
+                return Ok(());
             }
-            Err(error) => {
-                worker.stop();
-                Err(wait_error(SERVING_LABEL, error))
-            }
-        }
+            Err(error) => Err(error),
+        };
+        self.worker = Some(worker);
+        probe.map_err(|error| wait_error(SERVING_LABEL, error))
     }
 }
 
@@ -870,6 +872,9 @@ impl LaneExecutor for ServingExecutor {
 
 impl Drop for ServingExecutor {
     fn drop(&mut self) {
+        if let Err(error) = self.retire_exited_worker() {
+            eprintln!("{error}");
+        }
         if let Some(worker) = self.worker.take() {
             worker.stop();
         }
@@ -903,7 +908,14 @@ impl ServingWorker {
     fn await_line(&self, expected: impl Fn(&str) -> bool, deadline: Instant) -> Heard {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
+            if left.is_zero() {
+                return Heard::Late;
+            }
+            let received = self.lines.recv_timeout(left);
+            if Instant::now() >= deadline {
+                return Heard::Late;
+            }
+            match received {
                 Ok(line) if expected(&line) => return Heard::Line,
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return Heard::Late,
@@ -931,43 +943,13 @@ impl ServingWorker {
         response_path: &Path,
         started: Instant,
     ) -> Result<LaneProcessResult> {
-        let mut timed_out = heard == Heard::Late;
-        // A worker whose output ended is exiting, and it has to exit by the deadline.
-        while !timed_out
-            && self
-                .child
-                .try_wait()
-                .map_err(|error| wait_error(SERVING_LABEL, error))?
-                .is_none()
-        {
-            if Instant::now() >= deadline {
-                timed_out = true;
-            } else {
-                thread::sleep(SERVING_STOP_POLL);
-            }
-        }
-        let termination_error = if timed_out {
-            terminate_process_group(&mut self.child, SERVING_LABEL).err()
+        let deadline = if heard == Heard::Late {
+            Instant::now()
         } else {
-            None
+            deadline
         };
-        let status = self
-            .child
-            .wait()
-            .map_err(|error| wait_error(SERVING_LABEL, error))?;
-        drop(self.stdin);
-        if readers_ended(&mut self.child, &self.readers) {
-            let [line_reader, stderr_reader] = self.readers;
-            line_reader
-                .join()
-                .map_err(|_| thread_error(SERVING_LABEL, "stdout"))?;
-            stderr_reader
-                .join()
-                .map_err(|_| thread_error(SERVING_LABEL, "stderr"))?;
-        }
-        if let Some(error) = termination_error {
-            return Err(error);
-        }
+        let (status, timed_out, _) =
+            wait_for_process_output(&mut self.child, SERVING_LABEL, self.readers, deadline)?;
         let observation = if timed_out {
             ProcessObservation::TimedOut
         } else if let Some(number) = termination_signal(&status) {
@@ -993,47 +975,12 @@ impl ServingWorker {
     fn stop(mut self) {
         drop(self.stdin);
         let deadline = Instant::now() + SERVING_STOP_GRACE;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => thread::sleep(SERVING_STOP_POLL),
-                _ => {
-                    let _ = terminate_process_group(&mut self.child, SERVING_LABEL);
-                    let _ = self.child.wait();
-                    break;
-                }
-            }
-        }
-        if readers_ended(&mut self.child, &self.readers) {
-            for reader in self.readers {
-                let _ = reader.join();
-            }
+        if let Err(error) =
+            wait_for_process_output(&mut self.child, SERVING_LABEL, self.readers, deadline)
+        {
+            eprintln!("{error}");
         }
     }
-}
-
-/// Whether the threads that read the output of an exited worker ended. They end
-/// when nothing holds the pipes, and a child that the worker left can hold them for
-/// as long as it runs. So on Unix the process group of the worker is terminated after
-/// [`SERVING_STOP_GRACE`]. Windows has no such group, so this reaches only the worker
-/// that already exited. A holder that survives costs its thread and not the run: the
-/// thread stays blocked until the holder exits, and nothing waits for it.
-fn readers_ended(child: &mut Child, readers: &[JoinHandle<()>; 2]) -> bool {
-    let ended_in_time = || {
-        let deadline = Instant::now() + SERVING_STOP_GRACE;
-        while !readers.iter().all(JoinHandle::is_finished) {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(SERVING_STOP_POLL);
-        }
-        true
-    };
-    if ended_in_time() {
-        return true;
-    }
-    let _ = terminate_process_group(child, SERVING_LABEL);
-    ended_in_time()
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -1801,6 +1748,178 @@ mod tests {
         assert_eq!(started, 1);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn holder_is_live(leader: &str, holder: &str, deadline: Instant) -> bool {
+        let runner_and_holder = format!("{},{holder}", std::process::id());
+        let mut child = Command::new("/bin/ps")
+            .args(["-p", &runner_and_holder])
+            .args(["-o", "pid=", "-o", "pgid=", "-o", "state="])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("inspect holder");
+        while child.try_wait().expect("ps status").is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().expect("reap ps");
+                panic!("holder inspection exceeded the deadline");
+            }
+            thread::yield_now();
+        }
+        let ps = child.wait_with_output().expect("process table");
+        assert!(ps.status.success(), "{ps:?}");
+        std::str::from_utf8(&ps.stdout)
+            .expect("process group and state")
+            .lines()
+            .any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some(holder)
+                    && fields.next() == Some(leader)
+                    && !fields.next().expect("state").starts_with('Z')
+            })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn replacing_an_idle_worker_kills_its_pipe_holder_before_stdin_eof() {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        let scratch = scratch_dir("serving-idle-holder");
+        let (program, args) = ready_worker(&format!(
+            r#"exec /bin/bash -c '
+                IFS= read -r -t 4 request || exit 2
+                if [[ -f pids ]]; then exit 3; fi
+                exec 3<&0
+                (
+                    : > waiting
+                    IFS= read -r -t 4 extra
+                    echo "$?" > read-status
+                ) <&3 &
+                echo "$$ $!" > pids
+                echo "{LANE_WORKER_DONE} 1"
+                while [[ ! -f idle ]]; do (( SECONDS < 4 )) || exit 2; done
+                exit 9
+            '"#
+        ));
+        let mut executor = ServingExecutor::new(program, args, &scratch, &scratch);
+        let mode = ExecutionMode::Interpreter;
+        let platform = "x86_64-unknown-linux-gnu";
+        let first = executor
+            .run(&request(1, key(mode, platform, "case-first")))
+            .expect("first");
+        assert_eq!(first.observation, ProcessObservation::Answered);
+        fs::write(scratch.join("idle"), []).expect("release idle worker");
+
+        let pids = fs::read_to_string(scratch.join("pids")).expect("worker and holder PIDs");
+        let (leader, holder) = pids.trim().split_once(' ').expect("two PIDs");
+        let pid = Pid::from_raw(leader.parse().expect("leader PID")).expect("positive PID");
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        let waiting = scratch.join("waiting");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "idle worker did not leave a reader"
+            );
+            if let Some(status) = waitid(WaitId::Pid(pid), options).expect("observe idle exit")
+                && waiting.try_exists().expect("waiting marker")
+            {
+                assert_eq!(status.exit_status(), Some(9));
+                break;
+            }
+            thread::yield_now();
+        }
+
+        assert!(
+            holder_is_live(leader, holder, deadline),
+            "no live reader in the exited worker's group"
+        );
+
+        let second = request(2, key(mode, platform, "case-second"));
+        let limit = Duration::from_millis(second.timeout_ms());
+        let started = Instant::now();
+        let result = executor.run(&second);
+        while started.elapsed() < limit && holder_is_live(leader, holder, started + limit) {
+            thread::yield_now();
+        }
+        let elapsed = started.elapsed();
+        let read_status = fs::read_to_string(scratch.join("read-status"));
+        drop(executor);
+        fs::remove_dir_all(&scratch).expect("remove scratch");
+
+        assert_eq!(
+            result.expect("replacement").observation,
+            ProcessObservation::Exited { code: 3 }
+        );
+        assert!(
+            elapsed < limit,
+            "replacement or retirement took {elapsed:?}"
+        );
+        assert_eq!(
+            read_status
+                .expect_err("old reader received input (0), EOF (1), or timed out")
+                .kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn assert_serving_exit_before_eof(case: &str, stderr_redirect: &str) {
+        let directory = crate::suite::TempDir::new(case).expect("worker scratch");
+        let scratch = directory.path();
+        let (program, args) = ready_worker(&format!(
+            r#"exec /bin/bash -c '
+                IFS= read -r -t 4 request || exit 2
+                exec 3<&0
+                (
+                    exec 3<&- >/dev/null {stderr_redirect}
+                    : > waiting
+                    IFS= read -r -t 4 extra
+                    echo "$?" > read-status
+                ) <&3 &
+                echo "$$ $!" > pids
+                while [[ ! -f waiting ]]; do (( SECONDS < 4 )) || exit 2; done
+                exit 9
+            '"#
+        ));
+        let mut executor = ServingExecutor::new(program, args, scratch, scratch);
+        let item = key(ExecutionMode::Interpreter, "x86_64-unknown-linux-gnu", case);
+        let request = request(1, item);
+        let result = executor.run(&request).expect("run");
+        assert_eq!(result.observation, ProcessObservation::Exited { code: 9 });
+
+        let pids = fs::read_to_string(scratch.join("pids")).expect("worker and holder PIDs");
+        let (leader, holder) = pids.trim().split_once(' ').expect("two PIDs");
+        let deadline = Instant::now() + Duration::from_millis(request.timeout_ms());
+        while Instant::now() < deadline && holder_is_live(leader, holder, deadline) {
+            thread::yield_now();
+        }
+        let reader_exited = Instant::now() < deadline;
+        let waiting = scratch.join("waiting").is_file();
+        let read_status = fs::read_to_string(scratch.join("read-status"));
+        drop(executor);
+
+        assert!(waiting, "reader did not start: {result:?}");
+        assert!(reader_exited, "worker left its stdin reader running");
+        assert_eq!(
+            read_status
+                .expect_err("reader received input (0), EOF (1), or timed out")
+                .kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_serving_exit_kills_the_stdin_only_reader_before_eof() {
+        assert_serving_exit_before_eof("serving-inherited-stdin", "2>/dev/null");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_serving_exit_kills_the_stderr_holder_before_eof_without_timing_out() {
+        assert_serving_exit_before_eof("serving-inherited-stderr", "");
+    }
+
     #[test]
     fn a_serving_worker_that_misses_the_deadline_is_terminated_and_times_out() {
         let scratch = scratch_dir("serving-timeout");
@@ -1831,6 +1950,60 @@ mod tests {
         assert_eq!(result.observation, ProcessObservation::TimedOut);
         let row = derive_row(&request, result).expect("row");
         assert_eq!(row.state(), TerminalState::Timeout);
+    }
+
+    #[cfg(unix)]
+    fn assert_serving_timeout_before_eof(case: &str, after_request: &str) {
+        let scratch = scratch_dir(case);
+        let (program, args) = ready_worker(&format!(
+            r#"exec /bin/bash -c '
+                IFS= read -r -t 4 request || exit 2
+                wait_for_eof() {{
+                    : > waiting
+                    IFS= read -r -t 4 extra
+                    case $? in
+                        1) : > eof ;;
+                        *) : > overrun; exit 3 ;;
+                    esac
+                }}
+                {after_request}
+            '"#
+        ));
+        let mut executor = ServingExecutor::new(program, args, &scratch, &scratch);
+        let item = key(ExecutionMode::Interpreter, "x86_64-unknown-linux-gnu", case);
+        let request = request(1, item);
+        let result = executor.run(&request);
+        drop(executor);
+        let waiting = scratch.join("waiting").is_file();
+        let saw_eof = scratch.join("eof").try_exists().expect("EOF marker");
+        let overrun = scratch
+            .join("overrun")
+            .try_exists()
+            .expect("overrun marker");
+        fs::remove_dir_all(&scratch).expect("remove scratch");
+
+        let result = result.expect("run");
+        assert!(waiting, "worker never reached the second read: {result:?}");
+        assert_eq!(result.observation, ProcessObservation::TimedOut);
+        assert!(!saw_eof, "stdin closed before process-group termination");
+        assert!(!overrun, "reader escaped the request deadline");
+        let row = derive_row(&request, result).expect("row");
+        assert_eq!(row.state(), TerminalState::Timeout);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_stdout_before_done_cannot_turn_a_serving_timeout_into_exit_zero() {
+        assert_serving_timeout_before_eof("serving-closed-stdout", "exec 1>&-; wait_for_eof");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_serving_timeout_kills_the_exited_workers_stdout_holder_before_stdin_eof() {
+        assert_serving_timeout_before_eof(
+            "serving-inherited-stdout",
+            "exec 3<&0; wait_for_eof <&3 & exit 0",
+        );
     }
 
     #[test]

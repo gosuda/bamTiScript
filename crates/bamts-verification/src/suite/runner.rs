@@ -14,8 +14,7 @@ use crate::catalog::{self, ObservableKind};
 use crate::check_cells::{self, CasePragmas, CheckContext};
 use crate::corpus::{
     ArtifactDirectory, CaseSpec, DigestAlgorithm, ExecutionMode as CorpusExecutionMode,
-    NODE_VERSION, OracleLimits, Provenance, bounded_output, cli_args, drain_stream, normalized_env,
-    run_process,
+    NODE_VERSION, OracleLimits, Provenance, bounded_output, cli_args, normalized_env, run_process,
 };
 use crate::facets;
 use crate::lane::{LaneOutcome, LaneRequest};
@@ -623,7 +622,6 @@ fn execute_process_cell(
         normalized_env as fn() -> Vec<(String, String)>,
         run_process,
         cli_args,
-        drain_stream::<std::io::Empty>,
     );
     Ok(CellResult {
         entry_id: plan.entry.id.clone(),

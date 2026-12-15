@@ -192,6 +192,7 @@ dependencies = [
  "bamts-runtime",
  "getrandom 0.3.4",
  "quint-connect",
+ "rustix",
  "serde",
  "serde-saphyr",
  "serde_json",

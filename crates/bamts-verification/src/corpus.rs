@@ -28,7 +28,7 @@ use std::{
     fs,
     io::{ErrorKind, Read},
     path::{Component, Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::AtomicUsize,
     thread,
     time::{Duration, Instant},
@@ -1770,75 +1770,30 @@ pub(crate) fn run_process(
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| pipe_error(label, "stdout"))?;
+        .ok_or_else(|| process_pipe_error(&mut child, label, "stdout"))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| pipe_error(label, "stderr"))?;
-
+        .ok_or_else(|| process_pipe_error(&mut child, label, "stderr"))?;
     let cap = limits.max_output_bytes;
-    let stdout_handle = drain_stream(stdout, cap);
-    let stderr_handle = drain_stream(stderr, cap);
-
-    let start = Instant::now();
-    let mut timed_out = false;
-    let mut termination_error = None;
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|error| wait_error(label, error))? {
-            break status;
-        }
-        if start.elapsed() >= limits.timeout {
-            termination_error = terminate_process_group(&mut child, label).err();
-            timed_out = true;
-            break child.wait().map_err(|error| wait_error(label, error))?;
-        }
-        thread::sleep(POLL_INTERVAL);
+    let readers = [drain_stream(stdout, cap), drain_stream(stderr, cap)];
+    let deadline = Instant::now() + limits.timeout;
+    wait_for_readers(&readers, deadline);
+    let (status, timed_out, [stdout, stderr]) =
+        wait_for_process_output(&mut child, label, readers, deadline)?;
+    let output = |stream: &str, result: Option<std::io::Result<(Vec<u8>, bool)>>| {
+        result
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(|error| {
+                VerificationError::new(
+                    ErrorCode::Io,
+                    format!("cannot read {label} {stream}: {error}"),
+                )
+            })
     };
-
-    // The drains end when nothing holds the pipes, and a child that this process left
-    // can hold them for as long as it runs. The timeout covers that wait too. A holder
-    // that survives keeps its thread blocked, and nothing waits for the thread.
-    let drained = |deadline: Instant| {
-        while !(stdout_handle.is_finished() && stderr_handle.is_finished()) {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(POLL_INTERVAL);
-        }
-        true
-    };
-    if !drained(start + limits.timeout) {
-        if !timed_out {
-            timed_out = true;
-            let _ = terminate_process_group(&mut child, label);
-        }
-        if !drained(Instant::now() + DRAIN_GRACE) {
-            if let Some(error) = termination_error {
-                return Err(error);
-            }
-            return Ok(OracleOutcome {
-                timed_out,
-                exit_code: None,
-                signal: termination_signal(&status),
-                stdout: Vec::new(),
-                stdout_truncated: false,
-                stderr: Vec::new(),
-                stderr_truncated: false,
-                compile_stderr: Vec::new(),
-                compile_stderr_truncated: false,
-            });
-        }
-    }
-
-    let (stdout, stdout_truncated) = stdout_handle
-        .join()
-        .map_err(|_| thread_error(label, "stdout"))?;
-    let (stderr, stderr_truncated) = stderr_handle
-        .join()
-        .map_err(|_| thread_error(label, "stderr"))?;
-    if let Some(error) = termination_error {
-        return Err(error);
-    }
+    let (stdout, stdout_truncated) = output("stdout", stdout)?;
+    let (stderr, stderr_truncated) = output("stderr", stderr)?;
 
     Ok(OracleOutcome {
         timed_out,
@@ -1855,30 +1810,136 @@ pub(crate) fn run_process(
     })
 }
 
+pub(crate) fn process_pipe_error(
+    child: &mut Child,
+    label: &str,
+    stream: &str,
+) -> VerificationError {
+    match wait_for_process(child, label, Instant::now()) {
+        Ok(_) => pipe_error(label, stream),
+        Err(error) => error,
+    }
+}
+
+fn sleep_before_poll(deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    thread::sleep(POLL_INTERVAL.min(remaining / 2));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn process_exited(child: &mut Child) -> std::io::Result<bool> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    let status = waitid(WaitId::Pid(Pid::from_child(child)), options)?;
+    Ok(status.is_some_and(|status| status.exited() || status.killed() || status.dumped()))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn process_exited(child: &mut Child) -> std::io::Result<bool> {
+    Ok(child.try_wait()?.is_some())
+}
+
+fn wait_for_process(
+    child: &mut Child,
+    label: &str,
+    deadline: Instant,
+) -> Result<(ExitStatus, bool)> {
+    let timed_out = loop {
+        if Instant::now() >= deadline {
+            break true;
+        }
+        if process_exited(child).map_err(|error| wait_error(label, error))? {
+            break false;
+        }
+        sleep_before_poll(deadline);
+    };
+    let termination = terminate_process_group(child, label);
+    let reap_deadline = Instant::now() + DRAIN_GRACE;
+    let reaped = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < reap_deadline => sleep_before_poll(reap_deadline),
+            Ok(None) => {
+                break Err(VerificationError::new(
+                    ErrorCode::ToolFailed,
+                    format!("cannot reap {label} after termination before the deadline"),
+                ));
+            }
+            Err(error) => break Err(wait_error(label, error)),
+        }
+    };
+    termination?;
+    Ok((reaped?, timed_out))
+}
+
+pub(crate) fn wait_for_process_output<T>(
+    child: &mut Child,
+    label: &str,
+    readers: [thread::JoinHandle<T>; 2],
+    deadline: Instant,
+) -> Result<(ExitStatus, bool, [Option<T>; 2])> {
+    let exit = wait_for_process(child, label, deadline);
+    wait_for_readers(&readers, Instant::now().min(deadline) + DRAIN_GRACE);
+    let (status, timed_out) = exit?;
+    let collect = |reader: thread::JoinHandle<T>, stream: &str| {
+        if !reader.is_finished() {
+            return Ok(None);
+        }
+        reader
+            .join()
+            .map(Some)
+            .map_err(|_| thread_error(label, stream))
+    };
+    let [stdout, stderr] = readers;
+    Ok((
+        status,
+        timed_out,
+        [collect(stdout, "stdout")?, collect(stderr, "stderr")?],
+    ))
+}
+
+fn wait_for_readers<T>(readers: &[thread::JoinHandle<T>; 2], deadline: Instant) {
+    while Instant::now() < deadline && !readers.iter().all(thread::JoinHandle::is_finished) {
+        sleep_before_poll(deadline);
+    }
+}
+
 #[cfg(unix)]
-pub(crate) fn terminate_process_group(child: &mut std::process::Child, label: &str) -> Result<()> {
-    let group = format!("-{}", child.id());
-    let status = Command::new("kill")
-        .args(["-KILL", "--", &group])
-        .status()
-        .map_err(|error| {
-            VerificationError::new(
-                ErrorCode::ToolFailed,
-                format!("cannot terminate {label} process group {group}: {error}"),
-            )
-        })?;
-    if status.success() {
+pub(crate) fn terminate_process_group(child: &mut Child, label: &str) -> Result<()> {
+    use rustix::process::{Pid, Signal, kill_process_group};
+
+    if process_exited(child).map_err(|error| wait_error(label, error))?
+        && !cfg!(any(target_os = "linux", target_os = "macos"))
+    {
         return Ok(());
     }
-    let _ = child.kill();
+    let group = Pid::from_child(child);
+    let Err(source) = kill_process_group(group, Signal::KILL) else {
+        return Ok(());
+    };
+    match child.try_wait() {
+        Ok(Some(_)) if source == rustix::io::Errno::SRCH => return Ok(()),
+        Ok(None) => {
+            let _ = child.kill();
+        }
+        Ok(Some(_)) | Err(_) => {}
+    }
     Err(VerificationError::new(
         ErrorCode::ToolFailed,
-        format!("cannot terminate {label} process group {group}: kill exited with {status}"),
+        format!("cannot terminate {label} process group {group}: {source}"),
     ))
 }
 
 #[cfg(not(unix))]
-pub(crate) fn terminate_process_group(child: &mut std::process::Child, label: &str) -> Result<()> {
+pub(crate) fn terminate_process_group(child: &mut Child, label: &str) -> Result<()> {
+    if child
+        .try_wait()
+        .map_err(|error| wait_error(label, error))?
+        .is_some()
+    {
+        return Ok(());
+    }
     child.kill().map_err(|error| {
         VerificationError::new(
             ErrorCode::ToolFailed,
@@ -1887,10 +1948,10 @@ pub(crate) fn terminate_process_group(child: &mut std::process::Child, label: &s
     })
 }
 
-pub(crate) fn drain_stream<R: Read + Send + 'static>(
+fn drain_stream<R: Read + Send + 'static>(
     mut reader: R,
     cap: usize,
-) -> thread::JoinHandle<(Vec<u8>, bool)> {
+) -> thread::JoinHandle<std::io::Result<(Vec<u8>, bool)>> {
     thread::spawn(move || {
         let mut buffer = Vec::new();
         let mut chunk = [0u8; READ_CHUNK];
@@ -1912,10 +1973,10 @@ pub(crate) fn drain_stream<R: Read + Send + 'static>(
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(error) => return Err(error),
             }
         }
-        (buffer, truncated)
+        Ok((buffer, truncated))
     })
 }
 
@@ -2214,7 +2275,7 @@ pub(crate) fn spawn_error(
     )
 }
 
-pub(crate) fn pipe_error(label: &str, stream: &str) -> VerificationError {
+fn pipe_error(label: &str, stream: &str) -> VerificationError {
     VerificationError::new(
         ErrorCode::Io,
         format!("{label} {stream} pipe was not captured"),
@@ -2225,7 +2286,7 @@ pub(crate) fn wait_error(label: &str, error: std::io::Error) -> VerificationErro
     VerificationError::new(ErrorCode::Io, format!("cannot wait on {label}: {error}"))
 }
 
-pub(crate) fn thread_error(label: &str, stream: &str) -> VerificationError {
+fn thread_error(label: &str, stream: &str) -> VerificationError {
     VerificationError::new(
         ErrorCode::ToolFailed,
         format!("{label} {stream} reader thread panicked"),
@@ -3017,6 +3078,41 @@ mod tests {
         assert!(outcome.timed_out);
         assert!(started.elapsed() < Duration::from_secs(20));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_after_a_valid_version_is_not_clean_eof() {
+        let prefix = NODE_VERSION_OUTPUT.as_bytes();
+        let directory = fs::File::open(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+        let reader = std::io::Read::chain(std::io::Cursor::new(prefix), directory);
+        let result = drain_stream(reader, NODE_VERSION_OUTPUT_CAP)
+            .join()
+            .expect("reader completed");
+        assert_eq!(
+            result.expect_err("directory read must fail").kind(),
+            std::io::ErrorKind::IsADirectory
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn expired_budget_reaps_a_finite_child_with_sigkill() {
+        let outcome = run_process(
+            "timeout probe",
+            Path::new("/bin/sleep"),
+            Path::new("/"),
+            &[],
+            &[OsString::from("2")],
+            &OracleLimits {
+                timeout: Duration::ZERO,
+                max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            },
+        )
+        .expect("terminate and reap the timed-out process");
+        assert!(outcome.timed_out);
+        assert_eq!(outcome.exit_code, None);
+        assert_eq!(outcome.signal, Some(9));
     }
 
     #[test]
