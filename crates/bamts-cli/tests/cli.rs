@@ -999,6 +999,19 @@ fn aot_fixture_matches_jit_stdout_and_exit_code() {
         .expect("compiled executable starts");
     assert_success(&output, "compiled fixture");
     assert_eq!(output.stdout, EXPECTED_STDOUT);
+    let basename = executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("compiled fixture has a UTF-8 executable name");
+    println!(
+        "executable {}",
+        serde_json::json!({
+            "host": bamts_platform::host_triple(),
+            "argv": [basename],
+            "exit_code": output.status.code().expect("compiled fixture exited normally"),
+            "stdout": output.stdout,
+        })
+    );
 }
 
 /// `/BREPRO` leaves the link time out of the file, so the Microsoft linker gives the

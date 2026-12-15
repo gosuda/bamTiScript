@@ -100,6 +100,16 @@ fn every_execution_mode_enforces_the_case_timeout() {
 
 #[test]
 fn all_pinned_cases_match_node_in_every_execution_mode() {
+    #[derive(serde::Serialize)]
+    struct Observation<'a> {
+        host: &'a str,
+        id: &'a str,
+        mode: &'static str,
+        node: &'a OracleOutcome,
+        actual: &'a OracleOutcome,
+    }
+
+    let host = bamts_platform::host_triple();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let corpus = load_corpus(&root).expect("the pinned corpus must parse and validate");
     let ids = corpus
@@ -121,6 +131,33 @@ fn all_pinned_cases_match_node_in_every_execution_mode() {
         for mode in ExecutionMode::ALL {
             let actual = bamts.run_case(case, mode);
             compare_case(&case.id, mode, &expected, &actual, &mut failures);
+            let (Ok(node), Ok(actual)) = (&expected, &actual) else {
+                continue;
+            };
+            if [node, actual]
+                .into_iter()
+                .any(|outcome| outcome.signal.is_some() || outcome.exit_code.is_none())
+            {
+                failures.push(format!(
+                    "case `{}` / {}: expected normal exits\nNode: {}\nBamTS: {}",
+                    case.id,
+                    mode.as_str(),
+                    evidence(node),
+                    evidence(actual),
+                ));
+            } else if node.parity_matches(actual) {
+                let observation = Observation {
+                    host: &host,
+                    id: &case.id,
+                    mode: mode.as_str(),
+                    node,
+                    actual,
+                };
+                println!(
+                    "corpus {}",
+                    serde_json::to_string(&observation).expect("corpus observation serializes")
+                );
+            }
         }
     }
 
