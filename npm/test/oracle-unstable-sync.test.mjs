@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import {
   BROKEN_SOURCE,
   RICH_SOURCE,
+  comparison,
   nonEmpty,
   pinnedAst,
   withPinnedSourceFile,
@@ -50,11 +51,13 @@ function pinnedIdentifierPositions(sf) {
   return nonEmpty(positions, "pinned identifiers");
 }
 
-test("package shape: the sync subpath declares exactly createSerialService (bamti unstable/sync.js, not an oracle comparison)", () => {
-  assert.deepStrictEqual(Object.keys(sync).sort(), ["createSerialService"]);
+test("package shape: the sync subpath declares exactly createSerialService (bamti unstable/sync.js, not an oracle comparison)", (t) => {
+  const compare = comparison(t, "exports");
+  compare(Object.keys(sync).sort(), ["createSerialService"]);
 });
 
-test("createSerialService diagnostics equal the pinned sync API syntactic+semantic diagnostics on a broken source (projection: {start, end, severity}, message text excluded as clean-room wording)", async () => {
+test("createSerialService diagnostics equal the pinned sync API syntactic+semantic diagnostics on a broken source (projection: {start, end, severity}, message text excluded as clean-room wording)", async (t) => {
+  const compare = comparison(t, "diagnostics");
   const service = sync.createSerialService({ transportOptions: { binary: BINARY } });
   try {
     await service.open({ path: "a.ts", text: BROKEN_SOURCE, version: 1 });
@@ -66,21 +69,22 @@ test("createSerialService diagnostics equal the pinned sync API syntactic+semant
       ];
       assert.ok(bamtiDiags.length > 0, "bamti reported no diagnostics for a broken source");
       assert.ok(pinnedDiags.length > 0, "pinned reported no diagnostics for a broken source");
-      assert.deepStrictEqual(diagnosticProjection(bamtiDiags), pinnedDiagnosticProjection(pinnedDiags));
+      compare(diagnosticProjection(bamtiDiags), pinnedDiagnosticProjection(pinnedDiags));
     });
   } finally {
     await service.dispose();
   }
 });
 
-test("createSerialService quickInfo names equal the pinned identifier token text at every pinned identifier position (projection: symbol name at the identifier start)", async () => {
+test("createSerialService quickInfo names equal the pinned identifier token text at every pinned identifier position (projection: symbol name at the identifier start)", async (t) => {
+  const compare = comparison(t, "quick-info");
   const service = sync.createSerialService({ transportOptions: { binary: BINARY } });
   try {
     await service.open({ path: "a.ts", text: RICH_SOURCE, version: 1 });
     await withPinnedSourceFile(RICH_SOURCE, async ({ sf }) => {
       for (const { position, text } of pinnedIdentifierPositions(sf)) {
         const info = await service.quickInfo({ path: "a.ts", position });
-        assert.strictEqual(info === null ? null : info.name, text, `quickInfo name at ${position}`);
+        compare(info === null ? null : info.name, text, `quickInfo name at ${position}`);
       }
     });
   } finally {
@@ -88,7 +92,8 @@ test("createSerialService quickInfo names equal the pinned identifier token text
   }
 });
 
-test("createSerialService queues through the session tail: concurrent dispatch reaches the transport strictly in request order, and each response echoes its own request (bamti sync.js contract, not an oracle comparison)", async () => {
+test("createSerialService queues through the session tail: concurrent dispatch reaches the transport strictly in request order, and each response echoes its own request (bamti sync.js contract, not an oracle comparison)", async (t) => {
+  const compare = comparison(t, "request-order");
   const calls = [];
   const transport = {
     ready: () => 0,
@@ -102,18 +107,19 @@ test("createSerialService queues through the session tail: concurrent dispatch r
   const positions = [3, 7, 11];
   const dispatched = positions.map((position) => service.quickInfo({ path: "a.ts", position }));
   const answered = await Promise.all(dispatched);
-  assert.deepStrictEqual(
+  compare(
     calls.map(({ method }) => method),
     ["service/quickInfo", "service/quickInfo", "service/quickInfo"],
   );
-  assert.deepStrictEqual(calls.map(({ params }) => params.position), positions);
+  compare(calls.map(({ params }) => params.position), positions);
   answered.forEach((result, index) => {
-    assert.deepStrictEqual(result, { method: "service/quickInfo", params: { path: "a.ts", position: positions[index] } });
+    compare(result, { method: "service/quickInfo", params: { path: "a.ts", position: positions[index] } });
   });
   await service.dispose();
 });
 
-test("createSerialService serializes concurrent dispatch: every queued response carries its own request's answer (projection: per-position identifier names)", async () => {
+test("createSerialService serializes concurrent dispatch: every queued response carries its own request's answer (projection: per-position identifier names)", async (t) => {
+  const compare = comparison(t, "concurrent-answers");
   const service = sync.createSerialService({ transportOptions: { binary: BINARY } });
   try {
     await service.open({ path: "a.ts", text: RICH_SOURCE, version: 1 });
@@ -123,7 +129,7 @@ test("createSerialService serializes concurrent dispatch: every queued response 
       const dispatched = probes.map(({ position }) => service.quickInfo({ path: "a.ts", position }));
       const answered = await Promise.all(dispatched);
       answered.forEach((info, index) => {
-        assert.strictEqual(info === null ? null : info.name, probes[index].text, `queued response ${index}`);
+        compare(info === null ? null : info.name, probes[index].text, `queued response ${index}`);
       });
     });
   } finally {

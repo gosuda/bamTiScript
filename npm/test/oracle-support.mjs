@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
 import os from "node:os";
@@ -48,6 +49,51 @@ export const NESTED_SOURCE = "function outer() {\n  if (0) {\n    this.length;\n
 export const CLASS_SOURCE = "class C { #x; m() { this.#x; } }";
 
 export const BROKEN_SOURCE = 'let text = "unterminated;\r\n';
+
+function hashProjection(hash, value) {
+  const json = JSON.stringify(value, function (key, item) {
+    assert.ok(Object.is(this[key], item), "unexpected toJSON conversion");
+    if (item === null || Array.isArray(item)) return item;
+    if (typeof item === "object") {
+      const prototype = Object.getPrototypeOf(item);
+      assert.ok(prototype === Object.prototype || prototype === null, "expected a plain projection");
+      const keys = Object.keys(item).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+      assert.equal(keys.length, Reflect.ownKeys(item).length, "expected enumerable string keys");
+      return Object.fromEntries(keys.map((name) => [name, item[name]]));
+    }
+    assert.ok(typeof item === "string" || typeof item === "boolean" || Number.isFinite(item), "expected a JSON scalar");
+    return Object.is(item, -0) ? JSON.rawJSON("-0") : item;
+  });
+  hash.update(json).update("\n");
+}
+
+export function comparison(t, key) {
+  assert.ok(typeof key === "string" && /^[a-z]+(?:-[a-z]+)*$/.test(key), "invalid comparison key");
+  const actualHash = createHash("sha256");
+  const expectedHash = createHash("sha256");
+  let count = 0;
+  let failed = false;
+  t.after(() => {
+    if (failed) return;
+    assert.ok(count > 0, `no comparisons for ${key}`);
+    const actualDigest = actualHash.digest("hex");
+    const expectedDigest = expectedHash.digest("hex");
+    assert.equal(actualDigest, expectedDigest);
+    t.diagnostic(`comparison ${key} ${count} ${actualDigest} ${expectedDigest}`);
+  });
+
+  return function compare(actual, expected, message) {
+    try {
+      assert.deepStrictEqual(actual, expected, message);
+      hashProjection(actualHash, actual);
+      hashProjection(expectedHash, expected);
+      count++;
+    } catch (error) {
+      failed = true;
+      throw error;
+    }
+  };
+}
 
 export function pinnedRange(node, sf) {
   return { start: node.getStart(sf), end: node.end };

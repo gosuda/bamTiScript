@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BROKEN_SOURCE, SOURCE } from "./oracle-support.mjs";
+import { BROKEN_SOURCE, SOURCE, comparison } from "./oracle-support.mjs";
 
 const { API: PinnedAsyncAPI, DiagnosticCategory } = await import("typescript/unstable/async");
 const asyncModule = await import("../bamti/unstable/async.js");
@@ -54,7 +54,7 @@ function pinnedDiagnosticProjection(diagnostics) {
     .sort((left, right) => left.start - right.start || left.end - right.end);
 }
 
-async function compareDiagnosticsAgainstPinnedAsync(text, serviceMethod) {
+async function compareDiagnosticsAgainstPinnedAsync(compare, text, serviceMethod) {
   const service = serviceMethod();
   try {
     await service.open({ path: "a.ts", text, version: 1 });
@@ -66,39 +66,48 @@ async function compareDiagnosticsAgainstPinnedAsync(text, serviceMethod) {
       ];
       assert.ok(bamtiDiags.length > 0, "bamti reported no diagnostics for a broken source");
       assert.ok(pinnedDiags.length > 0, "pinned reported no diagnostics for a broken source");
-      assert.deepStrictEqual(diagnosticProjection(bamtiDiags), pinnedDiagnosticProjection(pinnedDiags));
+      compare(diagnosticProjection(bamtiDiags), pinnedDiagnosticProjection(pinnedDiags));
     });
   } finally {
     await service.dispose();
   }
 }
 
-test("package shape: the async subpath declares exactly Session, createAsyncService, createSession (bamti unstable/async.js, not an oracle comparison)", () => {
-  assert.deepStrictEqual(Object.keys(asyncModule).sort(), ["Session", "createAsyncService", "createSession"]);
+test("package shape: the async subpath declares exactly Session, createAsyncService, createSession (bamti unstable/async.js, not an oracle comparison)", (t) => {
+  const compare = comparison(t, "exports");
+  compare(Object.keys(asyncModule).sort(), ["Session", "createAsyncService", "createSession"]);
 });
 
-test("Session and createSession are the same bindings the root export carries (re-export identity, not an oracle comparison)", () => {
+test("Session and createSession are the same bindings the root export carries (re-export identity, not an oracle comparison)", (t) => {
+  const compare = comparison(t, "bindings");
   assert.strictEqual(asyncModule.Session, bamtiRoot.Session);
   assert.strictEqual(asyncModule.createSession, bamtiRoot.createSession);
+  compare(
+    { Session: asyncModule.Session === bamtiRoot.Session, createSession: asyncModule.createSession === bamtiRoot.createSession },
+    { Session: true, createSession: true },
+  );
 });
 
-test("createAsyncService diagnostics equal the pinned async API syntactic+semantic diagnostics on a broken source (projection: {start, end, severity}, message text excluded as clean-room wording)", async () => {
-  await compareDiagnosticsAgainstPinnedAsync(BROKEN_SOURCE, () =>
+test("createAsyncService diagnostics equal the pinned async API syntactic+semantic diagnostics on a broken source (projection: {start, end, severity}, message text excluded as clean-room wording)", async (t) => {
+  const compare = comparison(t, "diagnostics");
+  await compareDiagnosticsAgainstPinnedAsync(compare, BROKEN_SOURCE, () =>
     asyncModule.createAsyncService({ transportOptions: { binary: BINARY } }),
   );
 });
 
-test("createAsyncService open returns the documented DocumentSnapshot for a fixed TypeScript source (projection: {path, version, open}; the service resolves the path against its working directory)", async () => {
+test("createAsyncService open returns the documented DocumentSnapshot for a fixed TypeScript source (projection: {path, version, open}; the service resolves the path against its working directory)", async (t) => {
+  const compare = comparison(t, "open");
   const service = asyncModule.createAsyncService({ transportOptions: { binary: BINARY } });
   try {
     const snapshot = await service.open({ path: "a.ts", text: SOURCE, version: 1 });
-    assert.deepStrictEqual(snapshot, { path: resolve("a.ts"), version: 1, open: true });
+    compare(snapshot, { path: resolve("a.ts"), version: 1, open: true });
   } finally {
     await service.dispose();
   }
 });
 
-test("createAsyncService stamps async: true onto every service call and addresses the service/<operation> methods (bamti async.js contract, not an oracle comparison)", async () => {
+test("createAsyncService stamps async: true onto every service call and addresses the service/<operation> methods (bamti async.js contract, not an oracle comparison)", async (t) => {
+  const compare = comparison(t, "dispatch");
   const calls = [];
   const transport = {
     ready: () => 0,
@@ -111,21 +120,31 @@ test("createAsyncService stamps async: true onto every service call and addresse
   const service = asyncModule.createAsyncService({ transport });
   await service.diagnostics({ path: "a.ts" });
   await service.quickInfo({ path: "a.ts", position: 4 });
-  assert.deepStrictEqual(calls, [
+  compare(calls, [
     { method: "service/diagnostics", params: { path: "a.ts", async: true } },
     { method: "service/quickInfo", params: { path: "a.ts", position: 4, async: true } },
   ]);
   await service.dispose();
 });
 
-test("Session from the async subpath equals the pinned async API diagnostics on a broken source (projection: {start, end, severity}, message text excluded as clean-room wording)", async () => {
-  await compareDiagnosticsAgainstPinnedAsync(BROKEN_SOURCE, () =>
+test("Session from the async subpath equals the pinned async API diagnostics on a broken source (projection: {start, end, severity}, message text excluded as clean-room wording)", async (t) => {
+  const compare = comparison(t, "session-diagnostics");
+  await compareDiagnosticsAgainstPinnedAsync(compare, BROKEN_SOURCE, () =>
     new asyncModule.Session({ transportOptions: { binary: BINARY } }),
   );
 });
 
-test("createSession returns a Session instance and disposes cleanly (documented shape; no pinned counterpart for the session factory)", async () => {
+test("createSession returns a Session instance and disposes cleanly (documented shape; no pinned counterpart for the session factory)", async (t) => {
+  const compare = comparison(t, "dispose");
   const session = asyncModule.createSession({ transportOptions: { binary: BINARY } });
-  assert.ok(session instanceof asyncModule.Session);
-  await session.dispose();
+  try {
+    assert.ok(session instanceof asyncModule.Session);
+    await session.dispose();
+    await assert.rejects(session.request("service/snapshot"), (error) => {
+      compare({ DisposedError: error instanceof bamtiRoot.DisposedError }, { DisposedError: true });
+      return true;
+    });
+  } finally {
+    await session.transport.dispose();
+  }
 });

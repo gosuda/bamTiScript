@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CLASS_SOURCE, pairByUniqueRange, pinnedAst, withVisited } from "./oracle-support.mjs";
+import { CLASS_SOURCE, comparison, pairByUniqueRange, pinnedAst, withVisited } from "./oracle-support.mjs";
 
 const isMod = await import("../bamti/unstable/ast/is.js");
 const pinnedIs = await import("typescript/unstable/ast/is");
@@ -77,17 +77,19 @@ async function bamtiPredicates(session, bamtiId) {
   return out;
 }
 
-test("package shape: the ast/is subpath declares exactly one operation (bamti package.json, not an oracle comparison)", () => {
-  assert.deepStrictEqual(Object.keys(isMod), ["nodeIs"]);
+test("package shape: the ast/is subpath declares exactly one operation (bamti package.json, not an oracle comparison)", (t) => {
+  const compare = comparison(t, "exports");
+  compare(Object.keys(isMod), ["nodeIs"]);
 });
 
 // The class declaration spans the whole class source, so it shares a range with the
 // file and cannot be paired; only the first source has a declaration to require.
-for (const [name, text, required] of [
-  ["declarations, annotations, and literals", TYPE_SOURCE, ["node", "statement", "expression", "declaration"]],
-  ["a class with a private field and a method", CLASS_SOURCE, ["node", "statement", "expression"]],
+for (const [key, name, text, required] of [
+  ["declarations", "declarations, annotations, and literals", TYPE_SOURCE, ["node", "statement", "expression", "declaration"]],
+  ["class", "a class with a private field and a method", CLASS_SOURCE, ["node", "statement", "expression"]],
 ]) {
-  test(`nodeIs matches the pinned type-guard projections on ${name}`, async () => {
+  test(`nodeIs matches the pinned type-guard projections on ${name}`, async (t) => {
+    const compare = comparison(t, key);
     await withVisited(text, async ({ session, sf, preorder, visited }) => {
       const covered = new Set();
       const pairs = pairByUniqueRange(visited, preorder, sf).filter(({ bamti }) => bamti.id !== null);
@@ -95,7 +97,7 @@ for (const [name, text, required] of [
       for (const { pinned, bamti } of pairs) {
         const expected = pinnedPredicates(pinned);
         const actual = await bamtiPredicates(session, bamti.id);
-        assert.deepStrictEqual(actual, expected, pinnedAst.formatSyntaxKind(pinned.kind));
+        compare(actual, expected, pinnedAst.formatSyntaxKind(pinned.kind));
         for (const [predicate, value] of Object.entries(expected)) {
           if (value) {
             covered.add(predicate);
@@ -109,14 +111,15 @@ for (const [name, text, required] of [
   });
 }
 
-test("nodeIs exercises true literal and typeNode cases with keyword-lifted kinds staying node", async () => {
+test("nodeIs exercises true literal and typeNode cases with keyword-lifted kinds staying node", async (t) => {
+  const compare = comparison(t, "literal-type");
   await withVisited(TYPE_SOURCE, async ({ session, sf, preorder, visited }) => {
     const pairs = pairByUniqueRange(visited, preorder, sf).filter(({ bamti }) => bamti.id !== null);
     const byFlag = new Map();
     for (const { pinned, bamti } of pairs) {
       const actual = await bamtiPredicates(session, bamti.id);
       const expected = pinnedPredicates(pinned);
-      assert.deepStrictEqual(actual, expected, pinnedAst.formatSyntaxKind(pinned.kind));
+      compare(actual, expected, pinnedAst.formatSyntaxKind(pinned.kind));
       for (const predicate of PREDICATES) {
         if (expected[predicate]) {
           byFlag.set(predicate, pinnedAst.formatSyntaxKind(pinned.kind));
