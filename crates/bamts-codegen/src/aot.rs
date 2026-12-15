@@ -347,7 +347,7 @@ fn define_functions(
                     ))
                 })?;
             let mut function = lowered_function.clif.clone();
-            remap_helper_names(&mut function, helper_ids)?;
+            bind_runtime_helpers(&mut function, helper_ids, object.isa())?;
             let mut context = Context::for_function(function);
             cancel.check()?;
             object
@@ -359,7 +359,11 @@ fn define_functions(
     Ok(())
 }
 
-fn remap_helper_names(function: &mut Function, helper_ids: &[FuncId]) -> Result<(), AotError> {
+fn bind_runtime_helpers(
+    function: &mut Function,
+    helper_ids: &[FuncId],
+    target: &dyn isa::TargetIsa,
+) -> Result<(), AotError> {
     let external_functions: Vec<_> = function.dfg.ext_funcs.keys().collect();
     for function_ref in external_functions {
         let ExternalName::User(name_ref) = function.dfg.ext_funcs[function_ref].name else {
@@ -379,7 +383,11 @@ fn remap_helper_names(function: &mut Function, helper_ids: &[FuncId]) -> Result<
             namespace: 0,
             index: helper_id.as_u32(),
         });
-        function.dfg.ext_funcs[function_ref].name = ExternalName::user(replacement);
+        let import = &mut function.dfg.ext_funcs[function_ref];
+        import.name = ExternalName::user(replacement);
+        if target.name() == "s390x" {
+            import.colocated = true;
+        }
     }
     Ok(())
 }
