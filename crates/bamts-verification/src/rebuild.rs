@@ -66,35 +66,46 @@ pub(crate) const RECEIPT_SET_DIRS: [&str; 5] = [
     "verification/evidence/typescript-7.0.2",
 ];
 
-/// Whether one canonical repository-relative Git path is a generated run
-/// output rather than candidate source.
-///
-/// The generated-output boundary is byte-exact and closed:
-///
-/// 1. exactly `proof/completeness-ledger.json`;
-/// 2. immediate children with the case-sensitive `.jsonl` suffix of exactly
-///    the directories in [`RECEIPT_SET_DIRS`].
-///
-/// `path` is the raw Git path as Git enumerates it (no filesystem
-/// canonicalization, no symlink resolution, no Unicode rewriting): matching
-/// is `&[u8]` equality so non-UTF-8 paths can never decode into an allowed
-/// name. Prefix lookalikes stay source: a nested file
-/// (`<owner>/sub/a.jsonl`), a sibling directory (`release-extra/a.jsonl`),
-/// a different suffix (`.json`, `.jsonl.tmp`, `foo.jsonl.rs`), and a
-/// different case (`.JSONL`) all return `false`. Nothing outside this
-/// allowlist is ever exempt — toolchain JSON, the locked manifest,
-/// classification, source locks, formal material, `.gitignore`, Cargo files,
-/// and raw shards remain candidate source.
-///
-/// This predicate answers the path question only. Every caller must also
-/// enforce the file kind: the committed-tree projection excludes an allowed
-/// path only when it is a regular blob (mode `100644`/`100755`), and the
-/// dirty gate permits an allowed path only when the worktree entry is a
-/// regular file. A symlink, submodule, or directory standing at an allowed
-/// path is therefore never exempt — it stays bound in candidate identity and
-/// cannot hide source.
+pub(crate) const RELEASE_INDEX_PATH: &str = "verification/release/typescript-7.0.2.json";
+
+pub(crate) fn release_index_kind(root: &Path) -> io::Result<Option<fs::FileType>> {
+    let mut kind = match fs::metadata(root) {
+        Ok(metadata) => metadata.file_type(),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut path = PathBuf::with_capacity(root.as_os_str().len() + 1 + RELEASE_INDEX_PATH.len());
+    path.push(root);
+    'component: for name in Path::new(RELEASE_INDEX_PATH) {
+        if !kind.is_dir() {
+            return Ok(None);
+        }
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            if entry.file_name() == name {
+                kind = entry.file_type()?;
+                path.push(name);
+                continue 'component;
+            }
+        }
+        return Ok(None);
+    }
+    Ok(Some(kind))
+}
+
+/// Matches raw Git path bytes for the ledger, the release index, or an
+/// immediate `.jsonl` child of a directory in [`RECEIPT_SET_DIRS`].
+/// Callers must also require a regular Git blob (mode `100644` or `100755`)
+/// or a regular worktree file.
 pub(crate) fn is_generated_run_output(path: &[u8]) -> bool {
-    if path == LEDGER_PATH.as_bytes() {
+    if path == LEDGER_PATH.as_bytes() || path == RELEASE_INDEX_PATH.as_bytes() {
         return true;
     }
     for dir in RECEIPT_SET_DIRS {

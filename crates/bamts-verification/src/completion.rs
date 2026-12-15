@@ -5,7 +5,7 @@
 //! observation checked against that set.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt,
     fs::{self, File},
     io::{self, BufReader, Write},
@@ -20,6 +20,9 @@ use serde::{
 };
 
 use crate::{ErrorCode, VerificationError, rebuild::LEDGER_SCHEMA, schema::sha256_hex};
+
+mod hierarchy;
+mod ownership;
 
 const PROGRAM_PATH: &str = "verification/completion-program.toml";
 const COMPLETENESS_LEDGER_PATH: &str = "proof/completeness-ledger.json";
@@ -68,10 +71,16 @@ pub enum CompletionFailure {
         first: String,
         second: String,
     },
+    DuplicateEdge {
+        parent: String,
+        child: String,
+    },
     HierarchyGap {
         parent: String,
         child: String,
     },
+    Cycle(String),
+    Unreachable(String),
     StaleEvidence {
         id: String,
     },
@@ -106,8 +115,18 @@ impl fmt::Display for CompletionFailure {
                 f,
                 "ownership `{path}` conflicts between `{first}` and `{second}`"
             ),
+            Self::DuplicateEdge { parent, child } => {
+                write!(f, "hierarchy `{parent}` repeats child `{child}`")
+            }
             Self::HierarchyGap { parent, child } => {
-                write!(f, "hierarchy `{parent}` names unknown child `{child}`")
+                write!(
+                    f,
+                    "missing or invalid hierarchy edge from `{parent}` to `{child}`"
+                )
+            }
+            Self::Cycle(id) => write!(f, "hierarchy contains a cycle at `{id}`"),
+            Self::Unreachable(id) => {
+                write!(f, "hierarchy `{id}` is unreachable from `root:product`")
             }
             Self::StaleEvidence { id } => write!(f, "scope `{id}` has stale evidence"),
             Self::NonPassTerminal { obligation, state } => {
@@ -224,6 +243,8 @@ struct Leaf {
     id: String,
     cluster: String,
     owns: Vec<String>,
+    #[serde(default)]
+    generated: Vec<String>,
     catalogs: Vec<String>,
 }
 
@@ -240,15 +261,10 @@ pub fn verify_completion(
     scope: &CompletionScope,
 ) -> Result<CompletionReport, CompletionError> {
     let program = load_program(root)?;
-    let structural = validate_program(&program);
-    if !structural.is_empty() {
-        return Err(CompletionError::Invalid(structural));
-    }
-
-    let leaves = resolve_scope(&program, scope)?;
+    let leaves = validated_leaves(root, &program, scope)?;
     let mut failures = Vec::new();
     for leaf in &leaves {
-        verify_ownership(root, leaf, &mut failures);
+        ownership::verify_generated(root, leaf, &mut failures);
     }
     let checked_obligations = verify_obligations(root, &leaves, &mut failures)?;
 
@@ -268,10 +284,7 @@ pub fn regenerate_completion_program(
 ) -> Result<RegenerateOutcome, CompletionError> {
     let path = root.join(PROGRAM_PATH);
     let program = load_program(root)?;
-    let failures = validate_program(&program);
-    if !failures.is_empty() {
-        return Err(CompletionError::Invalid(failures));
-    }
+    validated_leaves(root, &program, &CompletionScope::Root("product".into()))?;
     let bytes = canonical_program(&program).into_bytes();
     if mode == RegenerateMode::Check {
         let actual = fs::read(&path).map_err(|source| CompletionError::Io {
@@ -295,167 +308,29 @@ fn load_program(root: &Path) -> Result<Program, CompletionError> {
         .map_err(|e| CompletionError::Parse(format!("{}: {e}", root.join(PROGRAM_PATH).display())))
 }
 
-fn validate_program(p: &Program) -> Vec<CompletionFailure> {
-    let mut out = Vec::new();
-    if p.schema != PROGRAM_SCHEMA || p.release != "typescript-7.0.2" {
-        out.push(CompletionFailure::StaleEvidence {
+fn validated_leaves<'a>(
+    root: &Path,
+    program: &'a Program,
+    scope: &CompletionScope,
+) -> Result<Vec<&'a Leaf>, CompletionError> {
+    let mut failures = Vec::new();
+    if program.schema != PROGRAM_SCHEMA
+        || program.release != "typescript-7.0.2"
+        || program.root != "product"
+    {
+        failures.push(CompletionFailure::StaleEvidence {
             id: "program-authority".into(),
         });
     }
-    let mut leaves = BTreeMap::new();
-    let mut owners = BTreeMap::new();
-    for leaf in &p.leaf {
-        if leaves.insert(leaf.id.clone(), leaf).is_some() {
-            out.push(CompletionFailure::DuplicateLeaf(leaf.id.clone()));
-        }
-        if leaf.owns.is_empty() {
-            out.push(CompletionFailure::OwnershipPathGap {
-                leaf: leaf.id.clone(),
-            });
-        }
-        for path in &leaf.owns {
-            if let Some(first) = owners.insert(path.clone(), leaf.id.clone()) {
-                out.push(CompletionFailure::OwnershipConflict {
-                    path: path.clone(),
-                    first,
-                    second: leaf.id.clone(),
-                });
-            }
-        }
+    let selected = hierarchy::select(program, scope);
+    ownership::validate(root, program, &mut failures);
+    if failures.is_empty() {
+        return selected.map_err(CompletionError::Invalid);
     }
-    let mut nodes = BTreeSet::new();
-    for node in &p.node {
-        let key = format!("{}:{}", node.kind, node.id);
-        if !nodes.insert(key.clone()) {
-            out.push(CompletionFailure::DuplicateNode {
-                kind: node.kind.clone(),
-                id: node.id.clone(),
-            });
-        }
+    if let Err(errors) = selected {
+        failures.extend(errors);
     }
-    if !nodes.contains(&format!("root:{}", p.root)) {
-        out.push(CompletionFailure::HierarchyGap {
-            parent: "program".into(),
-            child: format!("root:{}", p.root),
-        });
-    }
-    for leaf in &p.leaf {
-        if !nodes.contains(&format!("cluster:{}", leaf.cluster)) {
-            out.push(CompletionFailure::HierarchyGap {
-                parent: leaf.id.clone(),
-                child: format!("cluster:{}", leaf.cluster),
-            });
-        }
-    }
-    for node in &p.node {
-        for child in &node.children {
-            let qualified = if child.contains(':') {
-                child.clone()
-            } else if node.kind.as_str() == "cluster" {
-                format!("leaf:{child}")
-            } else {
-                String::new()
-            };
-            let exists = if let Some(id) = qualified.strip_prefix("leaf:") {
-                leaves.contains_key(id)
-            } else {
-                nodes.contains(&qualified)
-            };
-            if !exists {
-                out.push(CompletionFailure::HierarchyGap {
-                    parent: format!("{}:{}", node.kind, node.id),
-                    child: qualified,
-                });
-            }
-        }
-    }
-    out
-}
-
-fn resolve_scope<'a>(
-    p: &'a Program,
-    scope: &CompletionScope,
-) -> Result<Vec<&'a Leaf>, CompletionError> {
-    let mut ids = BTreeSet::new();
-    match scope {
-        CompletionScope::Leaf(id) => {
-            if p.leaf.iter().any(|l| &l.id == id) {
-                ids.insert(id.clone());
-            } else {
-                return Err(CompletionError::Invalid(vec![
-                    CompletionFailure::UnknownScope {
-                        kind: "leaf",
-                        id: id.clone(),
-                    },
-                ]));
-            }
-        }
-        CompletionScope::Cluster(id) => collect_node(p, "cluster", id, &mut ids)?,
-        CompletionScope::Root(id) => collect_node(p, "root", id, &mut ids)?,
-    }
-    Ok(p.leaf
-        .iter()
-        .filter(|leaf| ids.contains(&leaf.id))
-        .collect())
-}
-
-fn collect_node(
-    p: &Program,
-    kind: &str,
-    id: &str,
-    out: &mut BTreeSet<String>,
-) -> Result<(), CompletionError> {
-    let Some(node) = p.node.iter().find(|n| n.kind == kind && n.id == id) else {
-        return Err(CompletionError::Invalid(vec![
-            CompletionFailure::UnknownScope {
-                kind: scope_kind(kind),
-                id: id.to_owned(),
-            },
-        ]));
-    };
-    for child in &node.children {
-        if let Some((child_kind, child_id)) = child.split_once(':') {
-            collect_node(p, child_kind, child_id, out)?;
-        } else if kind == "cluster" {
-            out.insert(child.clone());
-        } else {
-            return Err(CompletionError::Invalid(vec![
-                CompletionFailure::HierarchyGap {
-                    parent: format!("{kind}:{id}"),
-                    child: child.clone(),
-                },
-            ]));
-        }
-    }
-    Ok(())
-}
-fn scope_kind(kind: &str) -> &'static str {
-    match kind {
-        "cluster" => "cluster",
-        "root" => "root",
-        _ => "node",
-    }
-}
-fn verify_ownership(root: &Path, leaf: &Leaf, out: &mut Vec<CompletionFailure>) {
-    if leaf.owns.is_empty() {
-        out.push(CompletionFailure::OwnershipPathGap {
-            leaf: leaf.id.clone(),
-        });
-    }
-    for owned in &leaf.owns {
-        let check = if let Some(i) = owned.find('*') {
-            &owned[..i]
-        } else {
-            owned
-        };
-        let check = check.trim_end_matches('/');
-        if check.is_empty() || !root.join(check).exists() {
-            out.push(CompletionFailure::OrphanOwnership {
-                leaf: leaf.id.clone(),
-                path: owned.clone(),
-            });
-        }
-    }
+    Err(CompletionError::Invalid(failures))
 }
 
 #[derive(Deserialize)]
@@ -634,12 +509,19 @@ fn canonical_program(p: &Program) -> String {
     for l in &p.leaf {
         s.push_str("[[leaf]]\n");
         s.push_str(&format!(
-            "id = {:?}\ncluster = {:?}\nowns = {}\ncatalogs = {}\n\n",
+            "id = {:?}\ncluster = {:?}\nowns = {}\n",
             l.id,
             l.cluster,
-            strings(&l.owns),
-            strings(&l.catalogs)
+            strings(&l.owns)
         ));
+        if !l.generated.is_empty() {
+            s.push_str("generated = ");
+            s.push_str(&strings(&l.generated));
+            s.push('\n');
+        }
+        s.push_str("catalogs = ");
+        s.push_str(&strings(&l.catalogs));
+        s.push_str("\n\n");
     }
     for n in &p.node {
         s.push_str("[[node]]\n");
@@ -701,6 +583,10 @@ fn replace_atomically(path: &Path, bytes: &[u8]) -> Result<(), CompletionError> 
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    mod generated;
+    mod hierarchy;
+    mod ownership;
+
     struct Scratch(PathBuf);
     impl Scratch {
         fn new(name: &str) -> Self {
@@ -759,6 +645,10 @@ mod tests {
              [[node]]\n\
              kind = \"root\"\n\
              id = \"product\"\n\
+             children = [\"root:authority\"]\n\
+             [[node]]\n\
+             kind = \"root\"\n\
+             id = \"authority\"\n\
              children = [\"cluster:X\"]\n"
         );
         fs::write(scratch.0.join(PROGRAM_PATH), program).unwrap();
@@ -853,12 +743,15 @@ mod tests {
     fn orphan_ownership_fails() {
         let f = fixture("PASS", None);
         fs::remove_file(f.0.join("src/x.rs")).unwrap();
-        let report = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap();
+        let error = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap_err();
         assert!(
-            report
-                .failures
-                .iter()
-                .any(|v| matches!(v, CompletionFailure::OrphanOwnership { .. }))
+            matches!(&error, CompletionError::Invalid(failures) if failures.contains(
+                &CompletionFailure::OrphanOwnership {
+                    leaf: "X1".into(),
+                    path: "src/x.rs".into(),
+                }
+            )),
+            "{error:?}"
         );
     }
 

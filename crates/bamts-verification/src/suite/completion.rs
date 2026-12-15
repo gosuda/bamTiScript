@@ -47,6 +47,7 @@ use crate::{
         LaneBinding, LaneExecutor, LaneOutcome, LaneProcessResult, LaneRequest, LaneResponse,
         ProcessExecutor, ProcessObservation, ServingExecutor, derive_row,
     },
+    rebuild::RELEASE_INDEX_PATH,
     schema,
     shard::{ObligationKey, ShardIdentity, ShardSpec, validate_catalog},
     suite::{DEFAULT_SNAPSHOT_REL, verify_snapshot},
@@ -1289,47 +1290,14 @@ fn file_sha256(path: &Path) -> Result<String> {
 /// Bounded runtime for host-identity probes.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Candidate tree identity for a committed tree: a versioned projection of
-/// committed source, not the raw tree hash.
+/// `sha256("bamti-candidate-source/v2\0" + stream)` binds sorted paths,
+/// modes, types and object IDs from the committed tree. Only regular blobs
+/// at generated ledger, receipt and release-index paths are omitted. Links
+/// stay bound as source; parent tree IDs would also bind the omitted files.
 ///
-/// The digest is `sha256("bamti-candidate-source/v1\0" + stream)`. The stream
-/// is the deterministic, byte-sorted sequence of every committed Git tree
-/// entry of the resolved `HEAD` tree except exact generated run outputs:
-/// `proof/completeness-ledger.json` and the immediate regular-file `.jsonl`
-/// children of the canonical receipt-set directories declared by
-/// [`crate::rebuild::RECEIPT_SET_DIRS`]. Each retained entry contributes its
-/// mode, object type, object ID, and exact path bytes, so executable bits,
-/// symlink targets, submodules, and path names stay bound; parent tree IDs
-/// are never hashed, so a receipt-only landing commit that only rewrites
-/// generated leaves leaves this digest unchanged.
-///
-/// Generated outputs are excluded only as regular blob files. A symlink or
-/// submodule standing at an output path is retained and therefore cannot use
-/// that location to hide source; nested files, sibling directories, and
-/// suffix or case lookalikes were never outputs to begin with.
-///
-/// A v2 receipt is only valid for a clean committed tree. The dirty gate
-/// mirrors the identical path policy over
-/// `git status --porcelain=v1 -z --untracked-files=all`: modification,
-/// staging, deletion, addition, type change, conflict, and untracked entries
-/// at source paths are refused, a rename or copy crossing the source/output
-/// boundary is refused on either end, an unmerged record is refused even at
-/// an output name, and an untracked entry at an output path is permitted only
-/// as a regular file. Deletion or modification of a generated output never
-/// dirties the tree. Truncated or malformed Git output is refused; no digest
-/// is ever produced from partial records. Git runs through the pinned
-/// process boundary, so a user's global gitconfig — especially
-/// `core.excludesfile` — cannot silently hide untracked content.
-///
-/// The capture is an atomic snapshot of one committed tree. The git probes
-/// are separate processes, so after the gate completes `HEAD` is resolved a
-/// second time and a capture that observed `HEAD` move between resolution
-/// and completion is refused, never digested: the dirty gate and the hashed
-/// enumeration always describe the same commit.
-/// Two captures of the same committed tree always produce the same digest.
-/// The namespace version makes receipts captured by the former full-tree
-/// algorithm (`git-tree\0` prefix) permanently stale at merge/admission; old
-/// receipts require genuine reruns and must never be rewritten to fit.
+/// Capture requires a stable `HEAD` tree and matching worktree probes. Each
+/// probe checks the release index directly because Git can ignore its path
+/// even when a link or directory replaces the generated file.
 fn candidate_tree_digest(root: &Path) -> Result<String> {
     let tree = resolve_head_tree(root)?;
     candidate_tree_digest_against(root, &tree)
@@ -1358,8 +1326,6 @@ fn candidate_tree_digest_against(root: &Path, tree: &str) -> Result<String> {
             ),
         ));
     }
-    // A worktree write after the first status read leaves HEAD stable but
-    // tears the dirty gate: re-probe and refuse on any change.
     let restatus = capture_worktree_status(root)?;
     worktree_status_stable(&status, &restatus)?;
     let mut hasher = Sha256::new();
@@ -1369,25 +1335,34 @@ fn candidate_tree_digest_against(root: &Path, tree: &str) -> Result<String> {
     Ok(schema::sha256_hex(&hasher.finalize()))
 }
 
-/// Captures the full porcelain worktree status bytes compared by
-/// [`worktree_status_stable`] to detect writes between probes.
-fn capture_worktree_status(root: &Path) -> Result<Vec<u8>> {
-    git_probe(
+#[derive(Debug, PartialEq, Eq)]
+struct WorktreeStatus {
+    porcelain: Vec<u8>,
+    release_index: Option<fs::FileType>,
+}
+
+fn capture_worktree_status(root: &Path) -> Result<WorktreeStatus> {
+    let porcelain = git_probe(
         root,
         &[
+            "-c",
+            "core.ignorecase=false",
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
             "--ignore-submodules=none",
         ],
-    )
+    )?;
+    let release_index = crate::rebuild::release_index_kind(root)
+        .map_err(|error| io_path(&root.join(RELEASE_INDEX_PATH), error))?;
+    Ok(WorktreeStatus {
+        porcelain,
+        release_index,
+    })
 }
 
-/// Refuses a capture whose worktree status changed between two probes: even
-/// with a stable HEAD, a mid-capture write tears the dirty gate the first
-/// probe established.
-fn worktree_status_stable(before: &[u8], after: &[u8]) -> Result<()> {
+fn worktree_status_stable(before: &WorktreeStatus, after: &WorktreeStatus) -> Result<()> {
     if before == after {
         return Ok(());
     }
@@ -1399,7 +1374,7 @@ fn worktree_status_stable(before: &[u8], after: &[u8]) -> Result<()> {
 
 /// Domain separator of the committed-source projection algorithm. A change
 /// to the exclusion policy or to the stream encoding must bump the version.
-const CANDIDATE_SOURCE_NAMESPACE: &[u8] = b"bamti-candidate-source/v1";
+const CANDIDATE_SOURCE_NAMESPACE: &[u8] = b"bamti-candidate-source/v2";
 
 /// Bounded window for the recursive committed-tree enumeration. The 64-KiB
 /// probe window would silently truncate the `ls-tree` listing of any
@@ -1691,14 +1666,6 @@ fn worktree_path(root: &Path, path: &[u8]) -> Result<PathBuf> {
     Ok(root.join(text))
 }
 
-/// Whether the worktree entry at one raw Git path is a regular file. Symlink
-/// metadata is used so a symlink standing at an output path is never
-/// mistaken for the generated file it names.
-fn worktree_file_is_regular(root: &Path, path: &[u8]) -> Result<bool> {
-    let addressed = worktree_path(root, path)?;
-    Ok(fs::symlink_metadata(&addressed).is_ok_and(|meta| meta.is_file()))
-}
-
 fn dirty_source(detail: String) -> VerificationError {
     VerificationError::new(
         ErrorCode::Schema,
@@ -1713,8 +1680,27 @@ fn dirty_source(detail: String) -> VerificationError {
 /// untracked or modified output is tolerated only while the worktree entry
 /// is a regular file. Existing HEAD and index entries must also be regular:
 /// deleting or replacing a source-bound symlink is still a source change.
-fn refuse_dirty_source(root: &Path, status: &[u8], committed: &[TreeRecord]) -> Result<()> {
-    let changes = parse_status_records(status)?;
+fn refuse_dirty_source(
+    root: &Path,
+    status: &WorktreeStatus,
+    committed: &[TreeRecord],
+) -> Result<()> {
+    if let Some(kind) = status.release_index
+        && !kind.is_file()
+        && !committed.iter().any(|entry| {
+            let suffix = entry.path.strip_prefix(RELEASE_INDEX_PATH.as_bytes());
+            match (suffix, entry.mode.as_str()) {
+                (Some([]), "120000") => kind.is_symlink(),
+                (Some([]), "160000") | (Some([b'/', _, ..]), _) => kind.is_dir(),
+                _ => false,
+            }
+        })
+    {
+        return Err(dirty_source(format!(
+            "`{RELEASE_INDEX_PATH}` is not a regular generated file"
+        )));
+    }
+    let changes = parse_status_records(&status.porcelain)?;
     if changes.is_empty() {
         return Ok(());
     }
@@ -1780,12 +1766,15 @@ fn refuse_dirty_source(root: &Path, status: &[u8], committed: &[TreeRecord]) -> 
         }
         // Even a staged deletion may have been recreated in the worktree.
         // A recreated symlink or directory must not inherit the deletion exemption.
-        if (!record.removes_from_worktree()
-            || worktree_path(root, &record.path)?
+        let kind = if record.path == RELEASE_INDEX_PATH.as_bytes() {
+            status.release_index
+        } else {
+            worktree_path(root, &record.path)?
                 .symlink_metadata()
-                .is_ok())
-            && !worktree_file_is_regular(root, &record.path)?
-        {
+                .ok()
+                .map(|meta| meta.file_type())
+        };
+        if !kind.map_or(record.removes_from_worktree(), |kind| kind.is_file()) {
             return Err(dirty_source(format!(
                 "`{}` stands at a generated output path but is not a regular file",
                 String::from_utf8_lossy(&record.path)
@@ -3190,6 +3179,236 @@ mod tests {
         )
         .expect("key");
         assert!(fourslash_lane_outcome(&compiler).is_none());
+    }
+
+    mod release_index {
+        use super::*;
+
+        const INDEX: &str = "verification/release/typescript-7.0.2.json";
+
+        fn candidate(label: &str) -> Scratch {
+            let (scratch, _) = manifest_root(label, &["jit.a"]);
+            git_probe(
+                &scratch.root,
+                &["config", "--local", "user.name", "bamts-suite-test"],
+            )
+            .expect("set fixture author");
+            git_probe(
+                &scratch.root,
+                &["config", "--local", "user.email", "suite@example.invalid"],
+            )
+            .expect("set fixture email");
+            scratch
+        }
+
+        fn commit_path(root: &Path, path: &str) {
+            git_probe(root, &["add", "-f", "--", path]).expect("stage fixture path");
+            git_probe(root, &["commit", "-qm", path]).expect("commit fixture path");
+        }
+
+        #[test]
+        fn only_the_exact_regular_index_preserves_candidate_identity() {
+            let scratch = candidate("release-index");
+            let root = &scratch.root;
+            let baseline = candidate_tree_digest(root).expect("clean candidate");
+            scratch.write(INDEX, br#"{"attempt":1}"#);
+            assert_eq!(
+                candidate_tree_digest(root).expect("untracked index"),
+                baseline
+            );
+            commit_path(root, INDEX);
+            assert_eq!(
+                candidate_tree_digest(root).expect("committed index"),
+                baseline
+            );
+            scratch.write(INDEX, br#"{"attempt":2}"#);
+            assert_eq!(
+                candidate_tree_digest(root).expect("modified index"),
+                baseline
+            );
+
+            install_index_rules(&scratch);
+            let mut previous = candidate_tree_digest(root).expect("candidate with index rules");
+            for path in [
+                "verification/release/typescript-7.0.3.json",
+                "verification/release/history/typescript-7.0.2.json",
+            ] {
+                scratch.write(path, br#"{"attempt":1}"#);
+                let error = candidate_tree_digest(root).expect_err("untracked source");
+                assert_eq!(error.code(), ErrorCode::Schema, "{path}");
+                commit_path(root, path);
+                let current = candidate_tree_digest(root).expect("committed source");
+                assert_ne!(current, previous, "{path}");
+                previous = current;
+            }
+        }
+
+        const CASE_VARIANT: &str = "verification/release/TypeScript-7.0.2.json";
+
+        fn install_index_rules(scratch: &Scratch) {
+            scratch.write(
+                ".gitignore",
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.gitignore")),
+            );
+            commit_path(&scratch.root, ".gitignore");
+        }
+
+        fn enable_case_folding(root: &Path) {
+            git_probe(root, &["config", "--local", "core.ignoreCase", "true"])
+                .expect("enable case folding in fixture");
+        }
+
+        fn assert_dirty_source(root: &Path, path: &str) {
+            let error = candidate_tree_digest(root).expect_err("dirty source");
+            assert_eq!(error.code(), ErrorCode::Schema, "{path}");
+        }
+
+        fn assert_source_commit(root: &Path, path: &str, baseline: &RunBinding) {
+            let untracked = current_run_binding(root, "catalog-a").expect_err("untracked source");
+            assert_eq!(untracked.code(), ErrorCode::Schema, "{path}");
+            commit_path(root, path);
+            let committed = current_run_binding(root, "catalog-a").expect("committed source");
+            assert_eq!(
+                baseline.first_mismatch_field(&committed),
+                Some("candidate_tree_digest"),
+                "{path}"
+            );
+        }
+
+        #[test]
+        fn children_of_a_directory_at_the_index_path_are_source() {
+            let scratch = candidate("release-index-directory");
+            let root = &scratch.root;
+            install_index_rules(&scratch);
+            let baseline = current_run_binding(root, "catalog-a").expect("clean candidate");
+            let child = format!("{INDEX}/child.ts");
+            scratch.write(&child, b"export const value = 1;");
+            assert_source_commit(root, &child, &baseline);
+
+            let sibling = format!("{INDEX}/other.ts");
+            let untracked = scratch.write(&sibling, b"export const other = 2;");
+            assert_dirty_source(root, &sibling);
+            fs::remove_file(untracked).expect("remove untracked sibling");
+
+            scratch.write(&child, b"export const value = 42;");
+            assert_dirty_source(root, &child);
+        }
+
+        #[test]
+        fn regular_file_at_the_release_directory_path_is_source() {
+            let scratch = candidate("release-index-file-ancestor");
+            let root = &scratch.root;
+            install_index_rules(&scratch);
+            let baseline = candidate_tree_digest(root).expect("clean candidate");
+            let path = "verification/release";
+            scratch.write(path, b"source");
+            commit_path(root, path);
+            assert_ne!(
+                candidate_tree_digest(root).expect("committed ordinary file"),
+                baseline
+            );
+            scratch.write(path, b"edited source");
+            assert_dirty_source(root, path);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlinked_checkout_preserves_candidate_identity_and_rejects_an_ignored_index_link() {
+            let scratch = candidate("release-index-root");
+            let root = &scratch.root;
+            let parent = Scratch::new("release-index-root-parent");
+            let checkout = parent.root.join("checkout");
+            std::os::unix::fs::symlink(root, &checkout).expect("link to fixture checkout");
+            install_index_rules(&scratch);
+            assert_eq!(
+                candidate_tree_digest(&checkout).expect("clean symlinked checkout"),
+                candidate_tree_digest(root).expect("clean physical checkout")
+            );
+
+            fs::create_dir_all(root.join("verification/release")).expect("release directory");
+            std::os::unix::fs::symlink("../manifest.lock.json", root.join(INDEX))
+                .expect("link to regular file");
+            git_probe(root, &["check-ignore", "-q", "--", INDEX]).expect("Git ignores the link");
+            assert_dirty_source(root, INDEX);
+            assert_dirty_source(&checkout, INDEX);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn committed_symlink_ancestor_cannot_redirect_the_release_index() {
+            let scratch = candidate("release-index-link-ancestor");
+            let root = &scratch.root;
+            install_index_rules(&scratch);
+            let baseline = current_run_binding(root, "catalog-a").expect("clean candidate");
+            let path = "verification/release";
+            let link = root.join(path);
+            std::os::unix::fs::symlink("../vendor", &link).expect("link to fixture directory");
+            assert_source_commit(root, path, &baseline);
+
+            fs::remove_file(&link).expect("remove fixture link");
+            std::os::unix::fs::symlink("..", &link).expect("retarget link to fixture root");
+            assert_dirty_source(root, path);
+        }
+
+        #[test]
+        fn case_variant_ignored_by_git_still_binds_as_source() {
+            let scratch = candidate("release-index-case");
+            let root = &scratch.root;
+            enable_case_folding(root);
+            install_index_rules(&scratch);
+            let baseline = current_run_binding(root, "catalog-a").expect("clean candidate");
+            scratch.write(CASE_VARIANT, br#"{"attempt":1}"#);
+            git_probe(root, &["check-ignore", "-q", "--", CASE_VARIANT])
+                .expect("Git ignores the alias");
+            assert_source_commit(root, CASE_VARIANT, &baseline);
+        }
+
+        #[test]
+        fn case_variant_directory_child_is_source_even_when_git_folds_case() {
+            let scratch = candidate("release-index-case-directory");
+            let root = &scratch.root;
+            enable_case_folding(root);
+            install_index_rules(&scratch);
+            let baseline = candidate_tree_digest(root).expect("clean candidate");
+            let child = format!("{CASE_VARIANT}/child.ts");
+            scratch.write(&child, b"export const value = 1;");
+            assert_dirty_source(root, &child);
+            commit_path(root, &child);
+            assert_ne!(
+                candidate_tree_digest(root).expect("committed child"),
+                baseline
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn ignored_index_symlink_is_dirty_until_committed_as_source() {
+            for path in [INDEX, CASE_VARIANT] {
+                let scratch = candidate("release-index-symlink");
+                let root = &scratch.root;
+                install_index_rules(&scratch);
+                if path == CASE_VARIANT {
+                    enable_case_folding(root);
+                }
+                let baseline = candidate_tree_digest(root).expect("clean candidate");
+                let index = scratch.write(INDEX, br#"{"attempt":1}"#);
+                assert_eq!(
+                    candidate_tree_digest(root).expect("ignored index"),
+                    baseline
+                );
+                fs::remove_file(index).expect("remove regular index");
+                std::os::unix::fs::symlink("../manifest.lock.json", root.join(path))
+                    .expect("link to regular file");
+                git_probe(root, &["check-ignore", "-q", "--", path]).expect("Git ignores the link");
+                assert_dirty_source(root, path);
+                commit_path(root, path);
+                assert_ne!(
+                    candidate_tree_digest(root).expect("committed link"),
+                    baseline,
+                    "{path}"
+                );
+            }
+        }
     }
 
     /// Landing a generated receipt through every lifecycle phase — untracked,

@@ -8,6 +8,8 @@ verification/ts-suite/
 verification/ts-suite-ledger.json
 proof/completeness-ledger.json
 verification/evidence/
+/verification/release/typescript-7.0.2.json
+!/verification/release/typescript-7.0.2.json/
 perf/fixtures/boundary/
 /out/
 /.merge_file_*

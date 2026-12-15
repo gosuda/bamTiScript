@@ -53,7 +53,7 @@ catalogs = []
 [[leaf]]
 id = "A2.6"
 cluster = "A2"
-owns = ["crates/bamts-verification/src/rebuild.rs"]
+owns = ["crates/bamts-verification/src/rebuild.rs", "crates/bamts-verification/src/completion.rs", "crates/bamts-verification/src/completion/", "crates/bamts-verification/src/suite/completion.rs", "verification/completion-program.toml"]
 catalogs = []
 
 [[leaf]]
@@ -491,13 +491,13 @@ catalogs = []
 [[leaf]]
 id = "E2.1"
 cluster = "E2"
-owns = ["crates/bamts-codegen/src/jit/helpers.rs"]
+owns = ["crates/bamts-codegen/src/jit/helpers.rs", "crates/bamts-native/src/native_bridge.rs"]
 catalogs = []
 
 [[leaf]]
 id = "E2.2"
 cluster = "E2"
-owns = ["crates/bamts-native/src/tiering.rs"]
+owns = ["crates/bamts-native/src/tiering.rs", "crates/bamts-runtime/src/native.rs"]
 catalogs = []
 
 [[leaf]]
@@ -533,7 +533,7 @@ catalogs = []
 [[leaf]]
 id = "E3.4"
 cluster = "E3"
-owns = ["crates/bamts-cli/src/driver.rs"]
+owns = ["crates/bamts-cli/src/driver.rs", "crates/bamts-cli/src/driver/native.rs", "crates/bamts-cli/build.rs"]
 catalogs = []
 
 [[leaf]]
@@ -599,7 +599,8 @@ catalogs = []
 [[leaf]]
 id = "F3.2"
 cluster = "F3"
-owns = ["verification/release/typescript-7.0.2.json"]
+owns = []
+generated = ["verification/release/typescript-7.0.2.json"]
 catalogs = []
 
 [[node]]
@@ -765,5 +766,5 @@ children = ["cluster:F2"]
 [[node]]
 kind = "root"
 id = "product"
-children = ["root:compiler", "root:runtime", "root:native", "root:package", "cluster:F3"]
+children = ["root:authority", "root:compiler", "root:runtime", "root:native", "root:package", "cluster:F3"]
 
