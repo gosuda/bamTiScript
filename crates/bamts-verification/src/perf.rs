@@ -710,8 +710,6 @@ struct ScorecardFixture {
 const SCORECARD_REPEATS: usize = 30;
 const SCORECARD_TIMEOUT: Duration = Duration::from_secs(120);
 const CANDIDATE_PROGRAM: &str = "target/release/bamts";
-const TYPESCRIPT_LINUX_X64_SHA256: &str =
-    "4f2de678286401759b3fb4475bafe35b8f32b4b3a07d92642bbf37eadc9b34a4";
 
 pub(crate) enum ScorecardCompiler {
     TypeScript,
@@ -1353,7 +1351,7 @@ impl ScorecardCompiler {
 }
 
 pub(crate) fn require_candidate_digest(sha256: &str) -> Result<()> {
-    if sha256 == TYPESCRIPT_LINUX_X64_SHA256 {
+    if sha256 == oracle_pins::TYPESCRIPT_LINUX_X64.sha256 {
         return Err(PerfError::harness(
             "BH1 candidate must not be the official TypeScript Linux x64 executable",
         ));
@@ -1375,13 +1373,15 @@ pub(crate) fn capture_compiler_scorecard(
     let pins = oracle_pins::verify_oracle_pins(root)
         .map_err(|error| PerfError::harness(error.to_string()))?;
     let program = match compiler {
-        ScorecardCompiler::TypeScript => typescript_scorecard_program(root, &pins.compiler_commit)?,
+        ScorecardCompiler::TypeScript => oracle_pins::TYPESCRIPT_LINUX_X64
+            .program(root, &pins.compiler_commit)
+            .map_err(|error| PerfError::harness(error.to_string()))?,
         ScorecardCompiler::Candidate(_) => root.join(CANDIDATE_PROGRAM),
     };
     let digest = scorecard_compiler_digest(&program)?;
     match &compiler {
         ScorecardCompiler::TypeScript => {
-            if format!("{digest:x}") != TYPESCRIPT_LINUX_X64_SHA256 {
+            if format!("{digest:x}") != oracle_pins::TYPESCRIPT_LINUX_X64.sha256 {
                 return Err(PerfError::harness(format!(
                     "{} does not match the pinned TypeScript Linux x64 executable",
                     program.display()
@@ -1463,37 +1463,6 @@ fn measure_scorecard_fixtures(
     }
 
     Ok(fixtures)
-}
-
-fn typescript_scorecard_program(root: &Path, compiler_commit: &str) -> Result<PathBuf> {
-    const PACKAGE: &str = "@typescript/typescript-linux-x64";
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Package {
-        name: String,
-        version: String,
-        git_head: String,
-    }
-
-    let directory = root.join("node_modules").join(PACKAGE);
-    let path = directory.join("package.json");
-    require_scorecard_file(&path)?;
-    let bytes = fs::read(&path)
-        .map_err(|error| PerfError::harness(format!("{}: {error}", path.display())))?;
-    let package: Package = crate::schema::parse_json(&path, &bytes)
-        .map_err(|error| PerfError::harness(error.to_string()))?;
-    if package.name != PACKAGE
-        || package.version != oracle_pins::NPM_VERSION
-        || package.git_head != compiler_commit
-    {
-        return Err(PerfError::harness(format!(
-            "{}: expected {PACKAGE}@{} from {compiler_commit}",
-            path.display(),
-            oracle_pins::NPM_VERSION
-        )));
-    }
-    Ok(directory.join("lib/tsc"))
 }
 
 fn verify_scorecard_version(root: &Path, program: &Path) -> Result<()> {

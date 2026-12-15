@@ -12,15 +12,16 @@ pub mod tsc;
 use std::{
     env,
     ffi::OsString,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{
     ErrorCode, Result, VerificationError,
     corpus::{self, OracleLimits, OracleOutcome},
-    schema::sha256_hex,
 };
 
 /// How virtual paths are confined when materializing a project.
@@ -124,6 +125,10 @@ pub struct AuthorityReport {
 pub trait AuthorityProbe {
     /// Reads identity from the injected authority. Must not search `PATH`.
     fn report(&self) -> Result<AuthorityReport>;
+
+    fn executable(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// A probe that returns a caller-supplied identity. Used by unit tests.
@@ -148,27 +153,64 @@ impl AuthorityProbe for ReportedAuthority {
 /// Hashes an explicit oracle binary. Never searches `PATH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashedFileProbe {
+    binary: PathBuf,
     version: String,
     digest: String,
+}
+
+fn canonical_path(path: &Path) -> Result<PathBuf> {
+    path.canonicalize().map_err(|error| {
+        VerificationError::new(ErrorCode::Io, format!("{}: {error}", path.display()))
+    })
+}
+
+fn regular_file(path: &Path) -> Result<PathBuf> {
+    let metadata = path.symlink_metadata().map_err(|error| {
+        VerificationError::new(ErrorCode::Io, format!("{}: {error}", path.display()))
+    })?;
+    if !metadata.is_file() {
+        return Err(VerificationError::new(
+            ErrorCode::Digest,
+            format!("{} must be a regular file without symlinks", path.display()),
+        ));
+    }
+    canonical_path(path)
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    if regular_file(path)? != path {
+        return Err(VerificationError::new(
+            ErrorCode::Digest,
+            format!("{} is not the expected canonical file", path.display()),
+        ));
+    }
+    let failure = |error: io::Error| {
+        VerificationError::new(ErrorCode::Io, format!("{}: {error}", path.display()))
+    };
+    let mut file = fs::File::open(path).map_err(failure)?;
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash).map_err(failure)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 impl HashedFileProbe {
     /// Hashes `binary` and records `version` as the reported identity.
     pub fn hash_file(binary: &Path, version: impl Into<String>) -> Result<Self> {
-        let bytes = fs::read(binary).map_err(|error| {
-            VerificationError::new(
-                ErrorCode::Io,
-                format!("cannot read oracle binary `{}`: {error}", binary.display()),
-            )
-        })?;
+        let binary = regular_file(binary)?;
+        let digest = file_sha256(&binary)?;
         Ok(Self {
+            binary,
             version: version.into(),
-            digest: sha256_hex(&bytes),
+            digest,
         })
     }
 }
 
 impl AuthorityProbe for HashedFileProbe {
+    fn executable(&self) -> Option<&Path> {
+        Some(&self.binary)
+    }
+
     fn report(&self) -> Result<AuthorityReport> {
         Ok(AuthorityReport {
             version: self.version.clone(),
@@ -189,7 +231,8 @@ pub fn env_stable_oracle_probe() -> Result<Option<HashedFileProbe>> {
     if path.is_empty() {
         return Ok(None);
     }
-    let version = env::var("BAMTS_STABLE_TSC_VERSION").unwrap_or_else(|_| "7.0.2".to_owned());
+    let version = env::var("BAMTS_STABLE_TSC_VERSION")
+        .unwrap_or_else(|_| crate::oracle_pins::NPM_VERSION.to_owned());
     HashedFileProbe::hash_file(Path::new(&path), version).map(Some)
 }
 
@@ -234,15 +277,7 @@ impl ProcessBoundary for CorpusProcessBoundary {
 /// Corpus-pinned environment pairs, in declaration order.
 #[must_use]
 pub fn pinned_environment() -> Vec<(String, String)> {
-    corpus::NORMALIZED_ENV
-        .iter()
-        .map(|entry| {
-            let (key, value) = entry
-                .split_once('=')
-                .expect("corpus NORMALIZED_ENV entries are KEY=VALUE");
-            (key.to_owned(), value.to_owned())
-        })
-        .collect()
+    corpus::normalized_env()
 }
 
 /// Shared constructor helper for an `Arc` process boundary.
