@@ -188,6 +188,66 @@ pub(crate) fn peak_memory_bytes(pid: u32) -> Result<u64> {
     peak_from_status(pid, &status)
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[allow(unsafe_code)]
+pub(crate) fn exited_child_peak_bytes(child: &std::process::Child) -> Result<Option<u64>> {
+    const SOURCE: &str = "waitid(2)";
+    let pid = child.id();
+    // SAFETY: Zero is valid for both Linux siginfo_t and rusage, hence for the pair.
+    let (mut info, mut usage): (libc::siginfo_t, libc::rusage) = unsafe { std::mem::zeroed() };
+    // SAFETY: The two aligned, distinct outputs stay writable for the five-argument waitid call.
+    let status = unsafe {
+        libc::syscall(
+            libc::SYS_waitid,
+            libc::c_long::from(libc::P_PID),
+            libc::c_long::from(pid),
+            &raw mut info,
+            libc::c_long::from(libc::WEXITED | libc::WNOHANG | libc::WNOWAIT),
+            &raw mut usage,
+        )
+    };
+    if status != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ECHILD) {
+            return Err(PlatformError::ProcessGone(pid));
+        }
+        return Err(PlatformError::Read {
+            source: SOURCE.to_owned(),
+            detail: error.to_string(),
+        });
+    }
+    let terminal = match (info.si_signo, info.si_code) {
+        (0, _) => return Ok(None),
+        (libc::SIGCHLD, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED) => true,
+        (libc::SIGCHLD, libc::CLD_TRAPPED | libc::CLD_STOPPED | libc::CLD_CONTINUED) => false,
+        _ => {
+            return Err(malformed(
+                SOURCE,
+                format!("unexpected exit report for child {pid}"),
+            ));
+        }
+    };
+    // SAFETY: A successful waitid with a recognized SIGCHLD code selects the child payload.
+    let reported_pid = unsafe { info.si_pid() };
+    if u32::try_from(reported_pid) != Ok(pid) {
+        return Err(malformed(
+            SOURCE,
+            format!("unexpected exit report for child {pid}"),
+        ));
+    }
+    if !terminal {
+        return Ok(None);
+    }
+    let kib =
+        u64::try_from(usage.ru_maxrss).map_err(|_| malformed(SOURCE, "negative ru_maxrss"))?;
+    if kib == 0 {
+        return Err(malformed(SOURCE, "zero ru_maxrss"));
+    }
+    kib.checked_mul(1024)
+        .map(Some)
+        .ok_or_else(|| malformed(SOURCE, "ru_maxrss overflows bytes"))
+}
+
 /// Resets the kernel's high-water mark when it starts, so the final read is
 /// the peak since then.
 #[cfg(target_os = "linux")]

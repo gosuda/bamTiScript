@@ -399,6 +399,30 @@ pub fn peak_memory_bytes(pid: u32) -> Result<u64, PlatformError> {
     }
 }
 
+/// Reads the final peak memory in bytes without waiting for or reaping the child.
+/// Returns `None` if its exit is not yet available. Call before reaping the child.
+///
+/// On Linux this is the wait resource accounting metric (`ru_maxrss` from the
+/// exited child's resource usage, converted from KiB to bytes), which includes
+/// waited-for descendants. It does not necessarily match `/proc` resident-set
+/// samples exactly.
+///
+/// # Errors
+/// Returns [`PlatformError::Unsupported`] outside 64-bit Linux,
+/// [`PlatformError::ProcessGone`] if the child is no longer waitable, or another
+/// [`PlatformError`] if the kernel read fails or returns an invalid report.
+pub fn exited_child_peak_bytes(child: &std::process::Child) -> Result<Option<u64>, PlatformError> {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        linux::exited_child_peak_bytes(child)
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        let _ = child;
+        Err(PlatformError::Unsupported("exited child peak memory"))
+    }
+}
+
 /// Measures the peak memory of the current process across a span of work.
 ///
 /// On Linux the host resets its high-water mark when the window starts, so
@@ -541,6 +565,117 @@ mod tests {
     #[test]
     fn the_process_peak_covers_its_current_footprint() {
         assert!(peak_memory_bytes(std::process::id()).unwrap() > 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn exited_child_peak_bytes_preserves_the_wait_status() {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsFd, OwnedFd};
+        use std::os::unix::net::UnixStream;
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const PROBE: &str = "BAMTS_PLATFORM_EXITED_CHILD_PEAK_PROBE";
+        const BYTES: usize = 16 * 1024 * 1024;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        fn resident_bytes() -> u64 {
+            std::fs::read_to_string("/proc/self/status")
+                .expect("read live resident set")
+                .lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))
+                .and_then(|rss| rss.trim().strip_suffix(" kB"))
+                .expect("VmRSS in KiB")
+                .parse::<u64>()
+                .expect("numeric VmRSS")
+                * 1024
+        }
+
+        let allocation = u64::try_from(BYTES).expect("allocation fits in u64");
+        if std::env::var(PROBE).as_deref() == Ok("allocate") {
+            let stdin = std::io::stdin();
+            let socket = stdin.as_fd().try_clone_to_owned().expect("clone stdin");
+            let mut gate = UnixStream::from(socket);
+            gate.set_read_timeout(Some(TIMEOUT))
+                .expect("arm child watchdog for a blocking waitid");
+            gate.set_write_timeout(Some(TIMEOUT))
+                .expect("bound RSS report");
+            let pages = vec![1_u8; BYTES];
+            std::hint::black_box(&pages);
+            let touched = resident_bytes();
+            drop(pages);
+            let released = resident_bytes();
+            assert!(
+                touched >= released + allocation / 2,
+                "resident set did not fall after release: {touched} -> {released}"
+            );
+            assert!(
+                touched >= allocation && released < allocation,
+                "allocation not isolated: {touched} -> {released}"
+            );
+            gate.write_all(&released.to_ne_bytes()).expect("report RSS");
+            assert_eq!(gate.read(&mut [0]).expect("wait for EOF"), 0);
+            std::process::exit(37);
+        }
+
+        struct Reap(Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(None)) {
+                    let _ = self.0.kill();
+                    let started = Instant::now();
+                    while started.elapsed() < TIMEOUT && matches!(self.0.try_wait(), Ok(None)) {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+
+        let (mut gate, input) = UnixStream::pair().expect("probe socket");
+        gate.set_read_timeout(Some(TIMEOUT))
+            .expect("bound RSS wait");
+        let mut probe = Reap(
+            Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::exited_child_peak_bytes_preserves_the_wait_status",
+                ])
+                .env(PROBE, "allocate")
+                .stdin(Stdio::from(OwnedFd::from(input)))
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("start peak probe"),
+        );
+        let child = &mut probe.0;
+        assert_eq!(exited_child_peak_bytes(child), Ok(None));
+        let mut report = [0; 8];
+        gate.read_exact(&mut report).expect("read post-release RSS");
+        let released = u64::from_ne_bytes(report);
+        assert_eq!(child.try_wait().expect("check live probe"), None);
+        assert_eq!(exited_child_peak_bytes(child), Ok(None));
+        drop(gate);
+
+        let started = Instant::now();
+        let peak = loop {
+            if let Some(bytes) = exited_child_peak_bytes(child).expect("read child peak") {
+                break bytes;
+            }
+            assert!(started.elapsed() < TIMEOUT, "no child exit report");
+            std::thread::yield_now();
+        };
+        assert!(peak >= allocation);
+        assert!(
+            peak > released,
+            "terminal peak {peak} reported the final resident set {released}"
+        );
+        assert_eq!(exited_child_peak_bytes(child), Ok(Some(peak)));
+        let status = child.try_wait().expect("reap child").expect("child exited");
+        assert_eq!(status.code(), Some(37));
+        assert_eq!(
+            exited_child_peak_bytes(child),
+            Err(PlatformError::ProcessGone(child.id()))
+        );
     }
 
     #[test]
