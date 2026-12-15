@@ -14,7 +14,7 @@ Complete the clean-room Rust TypeScript compiler and native execution product ag
 
 ## Frozen scope
 
-- Stable authority: TypeScript tag `v7.0.2`, commit `1e4744d68260a7cb91b62b12edc3f6a2187faaf1`, and the published npm tarball digest already locked by `package-lock.json`.
+- Stable authority: `package-lock.json` fixes the digest of `typescript@7.0.2`. The published package and the `microsoft/typescript-go` tag `typescript/v7.0.2` identify compiler commit `2bd066d87f5bafd315be9f40889d0a60b9e58e0b`. Its `_submodules/TypeScript` gitlink selects `microsoft/TypeScript` commit `4d4f005c8541e0255a9d8791205fdce326e462bc` for tests and baselines.
 - Historical compatibility: retain TypeScript 5.9 and 6.0 inputs only when the stable 7.0.2 oracle still accepts them. They never act as oracles.
 - Public package: package identity `bamti`; Node 24 host; current five artifact targets; `tsc`; package root; `package.json`; sync, async, filesystem, protocol, AST, is, factory, utils, scanner, visitor, and clone subpaths.
 - Public API behavior: program, project, snapshot, checker, symbol, type, signature, completion, reference, and disposal behavior reachable from those subpaths is blocking.
