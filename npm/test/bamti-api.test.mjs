@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { access, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { constants, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,7 +11,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const npmRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repositoryRoot = resolve(npmRoot, "..");
 const stagedArtifactRoot = resolve(process.env.BAMTI_STAGED_ARTIFACTS ?? join(npmRoot, "dist"));
-const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
 
 const PUBLIC_EXPORTS = [
   ".",
@@ -147,7 +146,7 @@ async function withTemporaryRoot(prefix, callback) {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const fromRepository = relative(repositoryRoot, root);
   assert.ok(
-    fromRepository.startsWith(`..${sep}`) || fromRepository === "..",
+    isAbsolute(fromRepository) || fromRepository.startsWith(`..${sep}`) || fromRepository === "..",
     `hermetic root must be outside the repository: ${root}`,
   );
   try {
@@ -219,6 +218,37 @@ function npmEnvironment(root) {
   };
 }
 
+function runNpm(args, root, cwd = root) {
+  const options = { cwd, env: npmEnvironment(root) };
+  if (process.platform === "win32") {
+    const npmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+    return run(process.execPath, [npmCli, ...args], options);
+  }
+  return run("npm", args, options);
+}
+
+function installedTscVersion(root) {
+  const options = {
+    cwd: root,
+    env: { ...npmEnvironment(root), NODE_OPTIONS: "", PATH: dirname(process.execPath) },
+  };
+  if (process.platform === "win32") {
+    return run(
+      join(process.env.SystemRoot, "System32", "cmd.exe"),
+      ["/d", "/s", "/c", ".\\node_modules\\.bin\\tsc.cmd --version"],
+      options,
+    );
+  }
+  return run(join(root, "node_modules", ".bin", "tsc"), ["--version"], options);
+}
+
+function assertTscRejected(result, expectedError) {
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 1, `installed tsc --version exited ${result.status}:\n${output(result)}`);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, expectedError);
+}
+
 async function installArchives(root, archives, { force = false } = {}) {
   const dependencies = Object.fromEntries(
     archives.map(({ manifest, archive }) => [manifest.name, `file:${archive}`]),
@@ -229,16 +259,16 @@ async function installArchives(root, archives, { force = false } = {}) {
   );
   const args = ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=optional"];
   if (force) args.push("--force");
-  return run(npmCommand, args, { cwd: root, env: npmEnvironment(root) });
+  return runNpm(args, root);
 }
 
 async function packPackage(root, packageDirectory) {
   const destination = join(root, "packed");
   await mkdir(destination, { recursive: true });
-  const result = run(
-    npmCommand,
+  const result = runNpm(
     ["pack", "--ignore-scripts", "--json", "--pack-destination", destination],
-    { cwd: packageDirectory, env: npmEnvironment(root) },
+    root,
+    packageDirectory,
   );
   assertSucceeded(result, `pack ${packageDirectory}`);
   const report = JSON.parse(result.stdout);
@@ -261,13 +291,18 @@ async function assertInstalledArtifact(root, artifact) {
   const payloadStat = await stat(payload);
   assert.ok(payloadStat.isFile(), `${artifact.manifest.name} payload is not a file`);
   assert.ok(payloadStat.size > 0, `${artifact.manifest.name} payload is empty`);
-  if (artifact.entry.startsWith("bin/") && artifact.platform !== "win32") {
+  await access(payload, constants.R_OK);
+  if (process.platform !== "win32" && artifact.platform !== "win32") {
     assert.notEqual(payloadStat.mode & 0o111, 0, `${artifact.manifest.name} binary is not executable`);
   }
 }
 
 for (const target of CLI_ARTIFACTS) {
-  test(`staged ${target.directory} artifact installs only on its declared target`, async () => {
+  const matchesHost = target.platform === process.platform && target.arch === process.arch;
+  const title = matchesHost
+    ? `staged ${target.directory} installs on ${target.target}`
+    : `staged ${target.directory} rejects ${process.platform}-${process.arch}`;
+  test(title, async () => {
     const artifact = await artifactRecord(target);
 
     await withTemporaryRoot("bamti-artifact-unpack-", async (root) => {
@@ -278,7 +313,6 @@ for (const target of CLI_ARTIFACTS) {
 
     await withTemporaryRoot("bamti-artifact-platform-", async (root) => {
       const install = await installArchives(root, [artifact]);
-      const matchesHost = target.platform === process.platform && target.arch === process.arch;
       if (matchesHost) {
         assertSucceeded(install, `install host artifact ${artifact.manifest.name}`);
       } else {
@@ -308,6 +342,20 @@ test("bamti publishes exactly the thirteen entry points with truthful names", as
     "@bamti/bamti-darwin-x64": manifest.version,
     "@bamti/bamti-darwin-arm64": manifest.version,
     "@bamti/bamti-win32-x64-msvc": manifest.version,
+  });
+
+  await withTemporaryRoot("bamti-unstaged-", async (root) => {
+    const bamti = await packPackage(root, bamtiDirectory);
+    const cli = await packPackage(root, join(npmRoot, "bamti-cli"));
+    assertSucceeded(await installArchives(root, [bamti, cli]), "install unstaged packages");
+    await assert.rejects(
+      access(join(root, "node_modules", "bamti-cli", "cli-release-table.json")),
+      { code: "ENOENT" },
+    );
+    const supported = CLI_ARTIFACTS.some(
+      ({ platform, arch }) => platform === process.platform && arch === process.arch,
+    );
+    assertTscRejected(installedTscVersion(root), supported ? /^ArtifactLoadError:/m : /^UnsupportedPlatformError:/m);
   });
 });
 
@@ -418,7 +466,7 @@ test("in-process loading fails closed without a staged release table", async () 
   );
 });
 
-test("clean consumer imports all thirteen exports and runs the real API and CLI", async () => {
+test("clean consumer imports all thirteen exports and runs the real API and CLI", async (t) => {
   const artifacts = await Promise.all(CLI_ARTIFACTS.map(artifactRecord));
   const hostCli = artifacts.find(
     ({ platform, arch }) => platform === process.platform && arch === process.arch,
@@ -444,12 +492,18 @@ test("clean consumer imports all thirteen exports and runs the real API and CLI"
     assertSucceeded(install, "install clean bamti consumer");
     await assertInstalledArtifact(root, hostCli);
 
-    const installedManifest = await readJson(join(root, "node_modules", "bamti", "package.json"));
+    const installedRoot = join(root, "node_modules", "bamti");
+    const installedManifest = await readJson(join(installedRoot, "package.json"));
     assert.deepEqual(
       Object.keys(installedManifest.exports).sort(),
       [...PUBLIC_EXPORTS].sort(),
       "bamti must publish exactly the thirteen stable entry points",
     );
+    assert.equal(installedManifest.bin.tsc, "native-runner.js");
+    const tscResult = installedTscVersion(root);
+    assertSucceeded(tscResult, "exercise installed tsc");
+    assert.equal(tscResult.stdout, "Version 7.0.2\n");
+    t.diagnostic(`installed tsc ${hostCli.target} ${tscResult.stdout.trim()}`);
 
     const exercise = join(root, "exercise.mjs");
     await writeFile(
@@ -509,5 +563,8 @@ test("clean consumer rejects absent and wrong-platform artifacts", async () => {
       { cwd: root, env: npmEnvironment(root) },
     );
     assertSucceeded(rejection, "reject absent host artifact");
+    const tsc = installedTscVersion(root);
+    assertTscRejected(tsc, /^ArtifactNotFoundError:/m);
+    assert.ok(tsc.stderr.includes(hostArtifact.manifest.name), tsc.stderr);
   });
 });

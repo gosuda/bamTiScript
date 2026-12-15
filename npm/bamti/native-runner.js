@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { pathToFileURL } from "node:url";
+import { realpath } from "node:fs/promises";
 import { run as runCli } from "bamti-cli";
 
 export async function runExecutable(
@@ -19,6 +19,18 @@ export async function runExecutable(
   return processObject.exitCode;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  void runExecutable();
+async function matchesEntryPoint(entry) {
+  if (!entry) return false;
+  if (process.execArgv.some((arg) => /^(?:-[ep]|--(?:eval|print)(?:=|$))/.test(arg))) return false;
+  if (entry === import.meta.filename) return true;
+  try {
+    return (await realpath(entry)) === import.meta.filename;
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
+if (import.meta.main ?? (await matchesEntryPoint(process.argv[1]))) {
+  await runExecutable();
 }
