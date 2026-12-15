@@ -1005,8 +1005,7 @@ fn catalog_from_cells(
     source: CatalogSource,
     cells: &[CatalogCell],
 ) -> Result<Catalog> {
-    let mut identifiers: Vec<_> = cells.iter().map(CatalogCell::rendered_identity).collect();
-    identifiers.sort();
+    let identifiers = cells.iter().map(CatalogCell::rendered_identity).collect();
     catalog_from_identifiers(id, extractor, source, identifiers)
 }
 
@@ -1673,17 +1672,14 @@ fn option_is_true(options: &BTreeMap<String, String>, name: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
-fn finalize_cells(mut cells: Vec<CatalogCell>) -> Result<Vec<CatalogCell>> {
-    cells.sort();
-    let mut previous: Option<String> = None;
-    for cell in &cells {
-        let identity = cell.rendered_identity();
-        if previous.as_deref() == Some(identity.as_str()) {
-            return Err(duplicate_identity(&identity));
+fn finalize_cells(cells: Vec<CatalogCell>) -> Result<Vec<CatalogCell>> {
+    let mut ordered = BTreeMap::new();
+    for cell in cells {
+        if let Some(duplicate) = ordered.insert(cell.rendered_identity(), cell) {
+            return Err(duplicate_identity(&duplicate.rendered_identity()));
         }
-        previous = Some(identity);
     }
-    Ok(cells)
+    Ok(ordered.into_values().collect())
 }
 
 fn walk_files(
@@ -2045,10 +2041,12 @@ mod tests {
             catalog_sha256(&first).unwrap(),
             catalog_sha256(&second).unwrap()
         );
-        let mut rendered = identities(&first);
-        rendered.sort();
-        rendered.dedup();
-        assert_eq!(rendered.len(), first.len());
+        let classified = crate::classification::validate_classifications(
+            "schema = \"bamti.cell-classification/v1\"\n",
+            &first,
+        )
+        .expect("classify the extracted multi-configuration catalog");
+        assert!(classified.keys().eq(identities(&first).iter()));
 
         let path = root.join("catalog.json");
         write_catalog_json(fs::File::create(&path).unwrap(), "typescript-7.0.2", &first).unwrap();
