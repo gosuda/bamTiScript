@@ -5,30 +5,21 @@ const NONEMPTY_OBJECT: &[u8] = br#"{"release":"typescript-7.0.2"}"#;
 
 fn release_fixture(id: &str, owns: &[&str], generated: &[&str]) -> Scratch {
     let f = fixture("PASS", None);
-    let mut program = program_text(&f).replace(
-        r#"["root:authority"]"#,
-        r#"["root:authority", "cluster:F3"]"#,
+    let mut program = program_text(&f);
+    let header = format!("id = {id:?}\ncluster = \"F3\"\n");
+    let start = program.find(&header).unwrap() + header.len();
+    let end = start + program[start..].find("catalogs = ").unwrap();
+    program.replace_range(
+        start..end,
+        &format!("owns = {owns:?}\ngenerated = {generated:?}\n"),
     );
-    program.push_str(&format!(
-        r#"[[leaf]]
-id = "{id}"
-cluster = "F3"
-owns = {owns:?}
-generated = {generated:?}
-catalogs = []
-[[node]]
-kind = "cluster"
-id = "F3"
-children = ["{id}"]
-"#
-    ));
     fs::write(f.0.join(PROGRAM_PATH), program).unwrap();
     f
 }
 
 #[test]
 fn regeneration_preserves_release_declaration_without_blocking_unrelated_leaves() {
-    let f = release_fixture("F3.2", &[], &[RELEASE_INDEX]);
+    let f = fixture("PASS", None);
     let outcome = regenerate_completion_program(&f.0, RegenerateMode::Write).unwrap();
     assert!(matches!(outcome, RegenerateOutcome::Written { .. }));
     assert_eq!(
@@ -45,45 +36,41 @@ fn regeneration_preserves_release_declaration_without_blocking_unrelated_leaves(
     assert!(release["owns"].as_array().unwrap().is_empty());
     assert!(release["catalogs"].as_array().unwrap().is_empty());
     assert!(matches!(
+        release["checks"].as_array().unwrap().as_slice(),
+        [check] if check.as_str() == Some("release-evidence")
+    ));
+    assert!(matches!(
         release["generated"].as_array().unwrap().as_slice(),
         [path] if path.as_str() == Some(RELEASE_INDEX)
     ));
     assert!(!f.0.join(RELEASE_INDEX).try_exists().unwrap());
-    let report = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap();
+    let report = verify_completion(&f.0, &CompletionScope::Leaf("B1.1".into())).unwrap();
     assert!(report.is_pass(), "{report:?}");
+    assert_eq!(report.checked_leaves, 1);
     assert_eq!(report.checked_obligations, 1);
 }
 
 fn release_reports(f: &Scratch) -> impl Iterator<Item = CompletionReport> {
+    let program: toml::Value = toml::from_str(&program_text(f)).unwrap();
+    let product_leaves = program["leaf"].as_array().unwrap().len();
     [
         (CompletionScope::Leaf("F3.2".into()), 1),
-        (CompletionScope::Cluster("F3".into()), 1),
-        (CompletionScope::Root("product".into()), 2),
+        (CompletionScope::Cluster("F3".into()), 2),
+        (CompletionScope::Root("product".into()), product_leaves),
     ]
     .into_iter()
     .map(move |(scope, leaves)| {
         let report = verify_completion(&f.0, &scope).unwrap();
+        assert_eq!(report.scope, scope);
         assert_eq!(report.checked_leaves, leaves, "{report:?}");
         report
     })
 }
 
-fn is_release_output_failure(failure: &CompletionFailure) -> bool {
-    match failure {
-        CompletionFailure::OrphanOwnership { leaf, path } => {
-            leaf == "F3.2" && path == RELEASE_INDEX
-        }
-        CompletionFailure::MissingReceipt { id } | CompletionFailure::StaleEvidence { id } => {
-            id == "F3.2" || id == RELEASE_INDEX
-        }
-        _ => false,
-    }
-}
-
-fn assert_release_output_rejected(f: &Scratch, kind: &str) {
+fn assert_release_output_rejected(f: &Scratch, kind: &str, expected: &CompletionFailure) {
     for report in release_reports(f) {
         assert!(
-            !report.is_pass() && report.failures.iter().any(is_release_output_failure),
+            !report.is_pass() && report.failures.contains(expected),
             "{kind}: {report:?}"
         );
     }
@@ -91,9 +78,11 @@ fn assert_release_output_rejected(f: &Scratch, kind: &str) {
 
 #[test]
 fn release_leaf_and_ancestors_require_nonempty_regular_output() {
-    let f = release_fixture("F3.2", &[], &[RELEASE_INDEX]);
+    let f = fixture("PASS", None);
     let output = f.0.join(RELEASE_INDEX);
-    assert_release_output_rejected(&f, "absent");
+    let missing = CompletionFailure::MissingReceipt { id: "F3.2".into() };
+    let stale = CompletionFailure::StaleEvidence { id: "F3.2".into() };
+    assert_release_output_rejected(&f, "absent", &missing);
     fs::create_dir(output.parent().unwrap()).unwrap();
     for (kind, bytes) in [
         ("empty", ""),
@@ -102,28 +91,31 @@ fn release_leaf_and_ancestors_require_nonempty_regular_output() {
         ("non-object", "[1]"),
     ] {
         fs::write(&output, bytes).unwrap();
-        assert_release_output_rejected(&f, kind);
+        assert_release_output_rejected(&f, kind, &stale);
     }
     fs::remove_file(&output).unwrap();
     fs::create_dir(&output).unwrap();
-    assert_release_output_rejected(&f, "directory");
+    assert_release_output_rejected(&f, "directory", &stale);
     fs::remove_dir(&output).unwrap();
     let wrong_case = output.with_file_name("TypeScript-7.0.2.json");
     fs::write(&wrong_case, NONEMPTY_OBJECT).unwrap();
-    for report in release_reports(&f) {
-        assert!(
-            report.failures.iter().any(|failure| {
-                matches!(failure, CompletionFailure::MissingReceipt { id } if id == "F3.2")
-            }),
-            "wrong case: {report:?}"
-        );
-    }
-    fs::remove_file(wrong_case).unwrap();
+    assert_release_output_rejected(&f, "wrong case", &missing);
+}
+
+#[test]
+fn release_leaf_and_ancestors_reject_unbound_release_object() {
+    let f = fixture("PASS", None);
+    let output = f.0.join(RELEASE_INDEX);
+    fs::create_dir(output.parent().unwrap()).unwrap();
     fs::write(&output, NONEMPTY_OBJECT).unwrap();
     for report in release_reports(&f) {
         assert!(
-            !report.failures.iter().any(is_release_output_failure),
-            "nonempty object: {report:?}"
+            !report.is_pass() && report.failures.iter().any(|failure| matches!(
+                failure,
+                CompletionFailure::MissingReceipt { id } | CompletionFailure::StaleEvidence { id }
+                    if matches!(id.as_str(), "release-evidence" | "F3.2" | RELEASE_INDEX)
+            )),
+            "unbound release object: {report:?}"
         );
     }
 }
@@ -133,8 +125,17 @@ fn release_leaf_and_ancestors_require_nonempty_regular_output() {
 fn release_leaf_and_ancestors_reject_linked_output_or_parent() {
     use std::os::unix::fs::symlink;
 
-    for link in [RELEASE_INDEX, "verification/release"] {
-        let f = release_fixture("F3.2", &[], &[RELEASE_INDEX]);
+    for (link, expected) in [
+        (
+            RELEASE_INDEX,
+            CompletionFailure::StaleEvidence { id: "F3.2".into() },
+        ),
+        (
+            "verification/release",
+            CompletionFailure::MissingReceipt { id: "F3.2".into() },
+        ),
+    ] {
+        let f = fixture("PASS", None);
         let output = f.0.join(RELEASE_INDEX);
         fs::create_dir(output.parent().unwrap()).unwrap();
         fs::write(&output, NONEMPTY_OBJECT).unwrap();
@@ -143,7 +144,7 @@ fn release_leaf_and_ancestors_reject_linked_output_or_parent() {
         fs::rename(&path, &target).unwrap();
         symlink(target.file_name().unwrap(), &path).unwrap();
         assert_eq!(fs::read(&output).unwrap(), NONEMPTY_OBJECT);
-        assert_release_output_rejected(&f, link);
+        assert_release_output_rejected(&f, link, &expected);
     }
 }
 
@@ -151,14 +152,26 @@ fn assert_invalid_release_declaration(f: &Scratch) -> [Vec<CompletionFailure>; 2
     let before = program_text(f);
     let failures = [
         regenerate_completion_program(&f.0, RegenerateMode::Write).unwrap_err(),
-        verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap_err(),
+        verify_completion(&f.0, &CompletionScope::Leaf("B1.1".into())).unwrap_err(),
     ]
     .map(|error| match error {
-        CompletionError::Invalid(failures) if !failures.is_empty() => failures,
+        CompletionError::Invalid(failures) => failures,
         other => panic!("{other:?}\n{before}"),
     });
     assert_eq!(program_text(f), before);
     failures
+}
+
+fn assert_orphan_ownership(f: &Scratch, leaf: &str, path: &str) {
+    for failures in assert_invalid_release_declaration(f) {
+        assert_eq!(
+            failures,
+            [CompletionFailure::OrphanOwnership {
+                leaf: leaf.into(),
+                path: path.into(),
+            }]
+        );
+    }
 }
 
 #[test]
@@ -167,21 +180,12 @@ fn release_source_does_not_replace_mandatory_index_registration() {
     fs::write(f.0.join("src/release.rs"), b"fn release() {}").unwrap();
     let program = program_text(&f).replace("generated = []\n", "");
     fs::write(f.0.join(PROGRAM_PATH), program).unwrap();
-
-    for failures in assert_invalid_release_declaration(&f) {
-        assert_eq!(
-            failures,
-            [CompletionFailure::OrphanOwnership {
-                leaf: "F3.2".into(),
-                path: RELEASE_INDEX.into(),
-            }]
-        );
-    }
+    assert_orphan_ownership(&f, "F3.2", RELEASE_INDEX);
 }
 
 #[test]
 fn another_leaf_cannot_claim_the_future_release_index_by_glob() {
-    let f = release_fixture("F3.2", &[], &[RELEASE_INDEX]);
+    let f = fixture("PASS", None);
     let glob = "verification/release/*.json";
     let program = program_text(&f).replace("src/x.rs", glob);
     fs::write(f.0.join(PROGRAM_PATH), program).unwrap();
@@ -189,16 +193,7 @@ fn another_leaf_cannot_claim_the_future_release_index_by_glob() {
     fs::create_dir(output.parent().unwrap()).unwrap();
     fs::write(output.with_file_name("notes.json"), b"{}").unwrap();
     assert!(!output.try_exists().unwrap());
-
-    for failures in assert_invalid_release_declaration(&f) {
-        assert_eq!(
-            failures,
-            [CompletionFailure::OrphanOwnership {
-                leaf: "X1".into(),
-                path: glob.into(),
-            }]
-        );
-    }
+    assert_orphan_ownership(&f, "B1.1", glob);
 }
 
 #[test]
@@ -212,30 +207,57 @@ fn sources_cannot_claim_the_release_index_before_or_after_generation() {
         let output = f.0.join(RELEASE_INDEX);
         fs::create_dir(output.parent().unwrap()).unwrap();
         fs::write(output.with_file_name("notes.json"), b"{}").unwrap();
-        assert_invalid_release_declaration(&f);
+        assert_orphan_ownership(&f, "F3.2", source);
         assert!(!output.try_exists().unwrap());
         fs::write(&output, NONEMPTY_OBJECT).unwrap();
-        assert_invalid_release_declaration(&f);
+        assert_orphan_ownership(&f, "F3.2", source);
         assert_eq!(fs::read(&output).unwrap(), NONEMPTY_OBJECT);
     }
 }
 
 #[test]
 fn invalid_release_declarations_fail_before_program_rewrite() {
-    let cases: &[(&str, &[&str], &[&str])] = &[
-        ("F3.1", &[], &[RELEASE_INDEX]),
-        ("F3.2", &[], &["verification/release/typescript-7.0.1.json"]),
-        ("F3.2", &[], &[RELEASE_INDEX, RELEASE_INDEX]),
-        ("F3.2", &[RELEASE_INDEX], &[RELEASE_INDEX]),
-        ("F3.2", &[RELEASE_INDEX], &[]),
-        ("F3.2", &[], &[]),
-    ];
-    for &(id, owns, generated) in cases {
+    let orphan = |leaf: &str, path: &str| CompletionFailure::OrphanOwnership {
+        leaf: leaf.into(),
+        path: path.into(),
+    };
+    let wrong = "verification/release/typescript-7.0.1.json";
+    let none: &[&str] = &[];
+    let index: &[&str] = &[RELEASE_INDEX];
+    for (id, owns, generated, expected) in [
+        ("F3.1", none, index, orphan("F3.1", RELEASE_INDEX)),
+        ("F3.2", none, &[wrong][..], orphan("F3.2", wrong)),
+        (
+            "F3.2",
+            none,
+            &[RELEASE_INDEX, RELEASE_INDEX][..],
+            CompletionFailure::OwnershipConflict {
+                path: RELEASE_INDEX.into(),
+                first: "F3.2".into(),
+                second: "F3.2".into(),
+            },
+        ),
+        ("F3.2", index, index, orphan("F3.2", RELEASE_INDEX)),
+        ("F3.2", index, none, orphan("F3.2", RELEASE_INDEX)),
+        (
+            "F3.2",
+            none,
+            none,
+            CompletionFailure::OwnershipPathGap {
+                leaf: "F3.2".into(),
+            },
+        ),
+    ] {
         let f = release_fixture(id, owns, generated);
         if !owns.is_empty() {
             fs::create_dir(f.0.join("verification/release")).unwrap();
             fs::write(f.0.join(RELEASE_INDEX), b"conflicting source").unwrap();
         }
-        assert_invalid_release_declaration(&f);
+        for failures in assert_invalid_release_declaration(&f) {
+            assert!(
+                failures.contains(&expected),
+                "{id} owns={owns:?} generated={generated:?}: {failures:?}"
+            );
+        }
     }
 }

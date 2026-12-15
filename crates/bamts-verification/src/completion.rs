@@ -5,7 +5,7 @@
 //! observation checked against that set.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fmt,
     fs::{self, File},
     io::{self, BufReader, Write},
@@ -19,9 +19,15 @@ use serde::{
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 
-use crate::{ErrorCode, VerificationError, rebuild::LEDGER_SCHEMA, schema::sha256_hex};
+use crate::{
+    ErrorCode, VerificationError, authority, catalog, diagnostic_catalog, perf,
+    rebuild::LEDGER_SCHEMA,
+    schema::{TYPESCRIPT_RELEASE, sha256_hex},
+};
 
+mod assignments;
 mod hierarchy;
+mod observations;
 mod ownership;
 
 const PROGRAM_PATH: &str = "verification/completion-program.toml";
@@ -81,6 +87,14 @@ pub enum CompletionFailure {
     },
     Cycle(String),
     Unreachable(String),
+    InvalidAssignment {
+        id: String,
+        reason: String,
+    },
+    CheckFailed {
+        id: String,
+        reason: String,
+    },
     StaleEvidence {
         id: String,
     },
@@ -128,6 +142,10 @@ impl fmt::Display for CompletionFailure {
             Self::Unreachable(id) => {
                 write!(f, "hierarchy `{id}` is unreachable from `root:product`")
             }
+            Self::InvalidAssignment { id, reason } => {
+                write!(f, "invalid assignment for `{id}`: {reason}")
+            }
+            Self::CheckFailed { id, reason } => write!(f, "check `{id}` failed: {reason}"),
             Self::StaleEvidence { id } => write!(f, "scope `{id}` has stale evidence"),
             Self::NonPassTerminal { obligation, state } => {
                 write!(f, "obligation `{obligation}` is `{state}`, not PASS")
@@ -246,6 +264,8 @@ struct Leaf {
     #[serde(default)]
     generated: Vec<String>,
     catalogs: Vec<String>,
+    #[serde(default)]
+    checks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -256,6 +276,15 @@ struct Node {
     children: Vec<String>,
 }
 
+pub fn capture_candidate_scorecard(
+    options: &perf::ScorecardOptions,
+) -> perf::Result<perf::Scorecard> {
+    let inputs = perf::scorecard_inputs(options)?;
+    let compiler = observations::assigned_bh1_compiler(&inputs.root)
+        .map_err(|error| perf::PerfError::harness(error.to_string()))?;
+    perf::capture_compiler_scorecard(inputs, compiler)
+}
+
 pub fn verify_completion(
     root: &Path,
     scope: &CompletionScope,
@@ -263,10 +292,22 @@ pub fn verify_completion(
     let program = load_program(root)?;
     let leaves = validated_leaves(root, &program, scope)?;
     let mut failures = Vec::new();
-    for leaf in &leaves {
-        ownership::verify_generated(root, leaf, &mut failures);
+    let mut checks: BTreeSet<&str> = leaves
+        .iter()
+        .flat_map(|leaf| leaf.checks.iter().map(String::as_str))
+        .collect();
+    if checks.remove("authority")
+        && let Err(error) = verify_authority(root)
+    {
+        failures.push(CompletionFailure::CheckFailed {
+            id: "authority".into(),
+            reason: error.to_string(),
+        });
     }
-    let checked_obligations = verify_obligations(root, &leaves, &mut failures)?;
+    if !checks.is_empty() {
+        observations::verify(root, &checks, &mut failures);
+    }
+    let checked_obligations = verify_obligations(root, scope, &leaves, &mut failures)?;
 
     failures.sort_by_key(ToString::to_string);
     failures.dedup();
@@ -276,6 +317,14 @@ pub fn verify_completion(
         checked_obligations,
         failures,
     })
+}
+
+fn verify_authority(root: &Path) -> crate::Result<()> {
+    authority::verify_authority(root, TYPESCRIPT_RELEASE)?;
+    catalog::regenerate_manifest(root, true)?;
+    diagnostic_catalog::check_current(root)?;
+    regenerate_completion_program(root, RegenerateMode::Check)?;
+    Ok(())
 }
 
 pub fn regenerate_completion_program(
@@ -315,7 +364,7 @@ fn validated_leaves<'a>(
 ) -> Result<Vec<&'a Leaf>, CompletionError> {
     let mut failures = Vec::new();
     if program.schema != PROGRAM_SCHEMA
-        || program.release != "typescript-7.0.2"
+        || program.release != TYPESCRIPT_RELEASE
         || program.root != "product"
     {
         failures.push(CompletionFailure::StaleEvidence {
@@ -324,6 +373,9 @@ fn validated_leaves<'a>(
     }
     let selected = hierarchy::select(program, scope);
     ownership::validate(root, program, &mut failures);
+    if failures.is_empty() && selected.is_ok() {
+        assignments::validate(program, &mut failures);
+    }
     if failures.is_empty() {
         return selected.map_err(CompletionError::Invalid);
     }
@@ -333,31 +385,73 @@ fn validated_leaves<'a>(
     Err(CompletionError::Invalid(failures))
 }
 
-#[derive(Deserialize)]
 struct RawLedgerRow {
     id: String,
     state: String,
-    #[serde(default)]
     public_surface: Option<String>,
 }
+
+#[derive(Deserialize, PartialEq, Eq, Hash)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum RowField {
+    Id,
+    State,
+    PublicSurface,
+    Catalog,
+    Other(String),
+}
+
+struct RowSeed<'a> {
+    fields: &'a mut HashSet<RowField>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for RowSeed<'_> {
+    type Value = RawLedgerRow;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RowSeed<'_> {
+    type Value = RawLedgerRow;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("ledger row object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut id = None;
+        let mut state = None;
+        let mut public_surface = None;
+        self.fields.clear();
+        while let Some(field) = map.next_key::<RowField>()? {
+            match field {
+                RowField::Id => id = Some(map.next_value()?),
+                RowField::State => state = Some(map.next_value()?),
+                RowField::PublicSurface => public_surface = map.next_value()?,
+                RowField::Catalog | RowField::Other(_) => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            if !self.fields.insert(field) {
+                return Err(serde::de::Error::custom("duplicate ledger row field"));
+            }
+        }
+        Ok(RawLedgerRow {
+            id: id.ok_or_else(|| serde::de::Error::missing_field("id"))?,
+            state: state.ok_or_else(|| serde::de::Error::missing_field("state"))?,
+            public_surface,
+        })
+    }
+}
+
 struct LedgerScan<'a> {
     catalogs: &'a BTreeSet<String>,
     failures: &'a mut Vec<CompletionFailure>,
     expected_manifest: String,
     current: bool,
     matched: usize,
-}
-
-struct LedgerSeed<'a, 'b> {
-    scan: &'a mut LedgerScan<'b>,
-}
-
-impl<'de> serde::de::DeserializeSeed<'de> for LedgerSeed<'_, '_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_map(LedgerVisitor { scan: self.scan })
-    }
 }
 
 struct LedgerVisitor<'a, 'b> {
@@ -372,23 +466,44 @@ impl<'de> Visitor<'de> for LedgerVisitor<'_, '_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let mut schema_current = false;
-        let mut manifest_current = false;
+        let mut schema_current = None;
+        let mut manifest_current = None;
+        let mut rows_seen = false;
+        let mut extra_fields = BTreeSet::new();
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "schema" => {
-                    schema_current = map.next_value::<String>()? == LEDGER_SCHEMA;
+                    if schema_current.is_some() {
+                        return Err(serde::de::Error::duplicate_field("schema"));
+                    }
+                    schema_current = Some(map.next_value::<String>()? == LEDGER_SCHEMA);
                 }
                 "manifest_sha256" => {
-                    manifest_current = map.next_value::<String>()? == self.scan.expected_manifest;
+                    if manifest_current.is_some() {
+                        return Err(serde::de::Error::duplicate_field("manifest_sha256"));
+                    }
+                    manifest_current =
+                        Some(map.next_value::<String>()? == self.scan.expected_manifest);
                 }
-                "rows" => map.next_value_seed(RowsSeed { scan: self.scan })?,
+                "rows" => {
+                    if rows_seen {
+                        return Err(serde::de::Error::duplicate_field("rows"));
+                    }
+                    map.next_value_seed(RowsSeed { scan: self.scan })?;
+                    rows_seen = true;
+                }
                 _ => {
+                    if !extra_fields.insert(key) {
+                        return Err(serde::de::Error::custom("duplicate ledger field"));
+                    }
                     map.next_value::<IgnoredAny>()?;
                 }
             }
         }
-        self.scan.current = schema_current && manifest_current;
+        if !rows_seen {
+            return Err(serde::de::Error::missing_field("rows"));
+        }
+        self.scan.current = matches!((schema_current, manifest_current), (Some(true), Some(true)));
         Ok(())
     }
 }
@@ -417,45 +532,63 @@ impl<'de> Visitor<'de> for RowsVisitor<'_, '_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while let Some(row) = seq.next_element::<RawLedgerRow>()? {
+        let mut ids = HashSet::new();
+        let mut fields = HashSet::new();
+        while let Some(row) = seq.next_element_seed(RowSeed {
+            fields: &mut fields,
+        })? {
             let catalog = row.id.split_once(':').map_or("", |value| value.0);
-            if !self.scan.catalogs.contains(catalog) {
-                continue;
-            }
-            self.scan.matched += 1;
-            if row.state == "PASS" {
-                continue;
-            }
-            let public = !matches!(
-                row.public_surface.as_deref(),
-                Some("internal-harness" | "proposal-stage" | "non-public")
-            );
-            let exact_exclusion = matches!(
-                row.state.as_str(),
-                "INAPPLICABLE_LANGUAGE_SERVICE"
-                    | "INAPPLICABLE_OUT_OF_SCOPE_HOST_FEATURE"
-                    | "INAPPLICABLE_V8_INTERNAL"
-            );
-            if exact_exclusion && public {
-                self.scan
-                    .failures
-                    .push(CompletionFailure::PublicReachabilityExclusion {
-                        obligation: row.id,
+            let selected = self.scan.catalogs.contains(catalog);
+            self.scan.matched += usize::from(selected);
+            if selected && row.state != "PASS" {
+                let public = !matches!(
+                    row.public_surface.as_deref(),
+                    Some("internal-harness" | "proposal-stage" | "non-public")
+                );
+                let exact_exclusion = matches!(
+                    row.state.as_str(),
+                    "INAPPLICABLE_LANGUAGE_SERVICE"
+                        | "INAPPLICABLE_OUT_OF_SCOPE_HOST_FEATURE"
+                        | "INAPPLICABLE_V8_INTERNAL"
+                );
+                if exact_exclusion && public {
+                    self.scan
+                        .failures
+                        .push(CompletionFailure::PublicReachabilityExclusion {
+                            obligation: row.id.clone(),
+                            state: row.state,
+                        });
+                } else if !exact_exclusion {
+                    self.scan.failures.push(CompletionFailure::NonPassTerminal {
+                        obligation: row.id.clone(),
                         state: row.state,
                     });
-            } else if !exact_exclusion {
-                self.scan.failures.push(CompletionFailure::NonPassTerminal {
-                    obligation: row.id,
-                    state: row.state,
-                });
+                }
+            }
+            if !ids.insert(row.id) {
+                return Err(serde::de::Error::custom("duplicate ledger row id"));
             }
         }
         Ok(())
     }
 }
 
+fn ledger_is_missing(root: &Path) -> bool {
+    let mut path = root.to_owned();
+    for part in Path::new(COMPLETENESS_LEDGER_PATH) {
+        path.push(part);
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return false,
+            Err(error) => return error.kind() == io::ErrorKind::NotFound,
+        }
+    }
+    false
+}
+
 fn verify_obligations(
     root: &Path,
+    scope: &CompletionScope,
     leaves: &[&Leaf],
     failures: &mut Vec<CompletionFailure>,
 ) -> Result<usize, CompletionError> {
@@ -466,16 +599,28 @@ fn verify_obligations(
     if catalogs.is_empty() {
         return Ok(0);
     }
+    let file = match ownership::open_artifact(root, COMPLETENESS_LEDGER_PATH) {
+        Ok(file) => file,
+        Err(_) if ledger_is_missing(root) => {
+            failures.push(CompletionFailure::MissingReceipt {
+                id: "completeness-ledger".into(),
+            });
+            return Ok(0);
+        }
+        Err(error) => {
+            failures.push(CompletionFailure::CheckFailed {
+                id: "completeness-ledger".into(),
+                reason: error.to_string(),
+            });
+            return Ok(0);
+        }
+    };
     let manifest_path = root.join("verification/manifest.lock.json");
     let manifest = fs::read(&manifest_path).map_err(|source| CompletionError::Io {
         path: manifest_path,
         source,
     })?;
-    let path = root.join(COMPLETENESS_LEDGER_PATH);
-    let file = File::open(&path).map_err(|source| CompletionError::Io {
-        path: path.clone(),
-        source,
-    })?;
+    let independent_failures = failures.len();
     let mut scan = LedgerScan {
         catalogs: &catalogs,
         failures,
@@ -484,19 +629,27 @@ fn verify_obligations(
         matched: 0,
     };
     let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
-    serde::de::DeserializeSeed::deserialize(LedgerSeed { scan: &mut scan }, &mut deserializer)
-        .map_err(|error| CompletionError::Parse(format!("{}: {error}", path.display())))?;
+    let result = deserializer
+        .deserialize_map(LedgerVisitor { scan: &mut scan })
+        .and_then(|()| deserializer.end());
+    if let Err(error) = result {
+        scan.failures.truncate(independent_failures);
+        scan.failures.push(CompletionFailure::CheckFailed {
+            id: "completeness-ledger".into(),
+            reason: format!("{}: {error}", root.join(COMPLETENESS_LEDGER_PATH).display()),
+        });
+        return Ok(0);
+    }
     if !scan.current {
         scan.failures.push(CompletionFailure::StaleEvidence {
             id: "completeness-ledger".into(),
         });
     }
     if scan.matched == 0 {
-        for leaf in leaves.iter().filter(|leaf| !leaf.catalogs.is_empty()) {
-            scan.failures.push(CompletionFailure::MissingReceipt {
-                id: leaf.id.clone(),
-            });
-        }
+        let (CompletionScope::Leaf(id) | CompletionScope::Cluster(id) | CompletionScope::Root(id)) =
+            scope;
+        scan.failures
+            .push(CompletionFailure::MissingReceipt { id: id.clone() });
     }
     Ok(scan.matched)
 }
@@ -521,6 +674,8 @@ fn canonical_program(p: &Program) -> String {
         }
         s.push_str("catalogs = ");
         s.push_str(&strings(&l.catalogs));
+        s.push_str("\nchecks = ");
+        s.push_str(&strings(&l.checks));
         s.push_str("\n\n");
     }
     for n in &p.node {
@@ -583,6 +738,7 @@ fn replace_atomically(path: &Path, bytes: &[u8]) -> Result<(), CompletionError> 
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    mod assignments;
     mod generated;
     mod hierarchy;
     mod ownership;
@@ -625,32 +781,39 @@ mod tests {
         let distinct: std::collections::BTreeSet<_> = scratches.iter().map(|s| &s.0).collect();
         assert_eq!(distinct.len(), THREADS);
     }
+
+    const TS_OBLIGATION: &str =
+        "typescript-7.0.2:typescript-7.0.2/compiler/case.ts#default#diagnostics";
+
     fn fixture(state: &str, public: Option<&str>) -> Scratch {
+        use std::fmt::Write;
+
         let scratch = Scratch::new("state");
-        fs::create_dir_all(scratch.0.join("src")).unwrap();
-        fs::write(scratch.0.join("src/x.rs"), "").unwrap();
-        let program = format!(
-            "schema = \"{PROGRAM_SCHEMA}\"\n\
-             release = \"typescript-7.0.2\"\n\
-             root = \"product\"\n\
-             [[leaf]]\n\
-             id = \"X1\"\n\
-             cluster = \"X\"\n\
-             owns = [\"src/x.rs\"]\n\
-             catalogs = [\"test\"]\n\
-             [[node]]\n\
-             kind = \"cluster\"\n\
-             id = \"X\"\n\
-             children = [\"X1\"]\n\
-             [[node]]\n\
-             kind = \"root\"\n\
-             id = \"product\"\n\
-             children = [\"root:authority\"]\n\
-             [[node]]\n\
-             kind = \"root\"\n\
-             id = \"authority\"\n\
-             children = [\"cluster:X\"]\n"
-        );
+        fs::create_dir(scratch.0.join("src")).unwrap();
+        fs::create_dir(scratch.0.join("owners")).unwrap();
+        let input = include_str!("../../../verification/completion-program.toml");
+        let parsed: toml::Value = toml::from_str(input).unwrap();
+        let mut program = String::with_capacity(input.len());
+        let mut remaining = input;
+        for leaf in parsed["leaf"].as_array().unwrap() {
+            let id = leaf["id"].as_str().unwrap();
+            let (prefix, owns) = remaining.split_once("\nowns = ").unwrap();
+            program.push_str(prefix);
+            remaining = owns.split_once('\n').unwrap().1;
+            if id == "F3.2" {
+                program.push_str("\nowns = []\n");
+                continue;
+            }
+            assert!(id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.'));
+            let owner = match id {
+                "B1.1" => "src/x.rs".to_owned(),
+                "B1.2" => "owners/x2.rs".to_owned(),
+                _ => format!("owners/{id}.rs"),
+            };
+            fs::write(scratch.0.join(&owner), "fn x() {}\n").unwrap();
+            writeln!(program, "\nowns = [{owner:?}]").unwrap();
+        }
+        program.push_str(remaining);
         fs::write(scratch.0.join(PROGRAM_PATH), program).unwrap();
         let manifest = b"{}";
         fs::write(scratch.0.join("verification/manifest.lock.json"), manifest).unwrap();
@@ -660,7 +823,9 @@ mod tests {
         fs::write(
             scratch.0.join(COMPLETENESS_LEDGER_PATH),
             format!(
-                "{{\"schema\":\"bamti.completeness-ledger/v2\",\"manifest_sha256\":\"{}\",\"rows\":[{{\"id\":\"test:case\",\"state\":\"{state}\"{surface}}}]}}",
+                "{{\"schema\":\"bamti.completeness-ledger/v2\",\"manifest_sha256\":\"{}\",\"rows\":[\
+                 {{\"id\":\"{TS_OBLIGATION}\",\"state\":\"{state}\"{surface}}},\
+                 {{\"id\":\"test262:test262/test262/test/a.js#default#runtime\",\"state\":\"PASS\"}}]}}",
                 sha256_hex(manifest)
             ),
         )
@@ -687,15 +852,14 @@ mod tests {
             "UNCONSUMED",
         ] {
             let f = fixture(state, Some("non-public"));
-            let report = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap();
+            let report = verify_completion(&f.0, &CompletionScope::Leaf("B1.1".into())).unwrap();
             assert!(!report.is_pass(), "{state} became complete");
-            assert!(
-                report
-                    .failures
-                    .iter()
-                    .any(|v| matches!(v, CompletionFailure::NonPassTerminal { .. })),
-                "{state}: {:?}",
-                report.failures
+            assert_eq!(
+                report.failures,
+                [CompletionFailure::NonPassTerminal {
+                    obligation: TS_OBLIGATION.into(),
+                    state: state.into(),
+                }]
             );
         }
     }
@@ -706,20 +870,22 @@ mod tests {
             "INAPPLICABLE_LANGUAGE_SERVICE",
             Some("language-service-api"),
         );
-        let report = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap();
-        assert!(
-            report
-                .failures
-                .iter()
-                .any(|v| matches!(v, CompletionFailure::PublicReachabilityExclusion { .. }))
+        let report = verify_completion(&f.0, &CompletionScope::Leaf("B1.1".into())).unwrap();
+        assert_eq!(
+            report.failures,
+            [CompletionFailure::PublicReachabilityExclusion {
+                obligation: TS_OBLIGATION.into(),
+                state: "INAPPLICABLE_LANGUAGE_SERVICE".into(),
+            }]
         );
     }
 
     #[test]
     fn exact_non_public_exclusion_is_eligible() {
         let fixture = fixture("INAPPLICABLE_OUT_OF_SCOPE_HOST_FEATURE", Some("non-public"));
-        let report = verify_completion(&fixture.0, &CompletionScope::Leaf("X1".into())).unwrap();
+        let report = verify_completion(&fixture.0, &CompletionScope::Leaf("B1.1".into())).unwrap();
         assert!(report.is_pass(), "{:?}", report.failures);
+        assert_eq!(report.checked_obligations, 1);
     }
 
     #[test]
@@ -730,12 +896,22 @@ mod tests {
             b"{\"changed\":true}",
         )
         .unwrap();
-        let report = verify_completion(&fixture.0, &CompletionScope::Leaf("X1".into())).unwrap();
+        let report = verify_completion(&fixture.0, &CompletionScope::Leaf("B1.1".into())).unwrap();
+        assert_eq!(
+            report.failures,
+            [CompletionFailure::StaleEvidence {
+                id: "completeness-ledger".into(),
+            }]
+        );
+    }
+
+    fn assert_invalid_program(f: &Scratch, expected: CompletionFailure) {
+        let leaf = verify_completion(&f.0, &CompletionScope::Leaf("B1.1".into()));
+        let regeneration = regenerate_completion_program(&f.0, RegenerateMode::Write);
         assert!(
-            report
-                .failures
-                .iter()
-                .any(|failure| matches!(failure, CompletionFailure::StaleEvidence { .. }))
+            matches!(&leaf, Err(CompletionError::Invalid(errors)) if errors.contains(&expected))
+                && matches!(&regeneration, Err(CompletionError::Invalid(errors)) if errors.contains(&expected)),
+            "expected {expected:?}, got {leaf:?} and {regeneration:?}"
         );
     }
 
@@ -743,15 +919,12 @@ mod tests {
     fn orphan_ownership_fails() {
         let f = fixture("PASS", None);
         fs::remove_file(f.0.join("src/x.rs")).unwrap();
-        let error = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap_err();
-        assert!(
-            matches!(&error, CompletionError::Invalid(failures) if failures.contains(
-                &CompletionFailure::OrphanOwnership {
-                    leaf: "X1".into(),
-                    path: "src/x.rs".into(),
-                }
-            )),
-            "{error:?}"
+        assert_invalid_program(
+            &f,
+            CompletionFailure::OrphanOwnership {
+                leaf: "B1.1".into(),
+                path: "src/x.rs".into(),
+            },
         );
     }
 
@@ -759,38 +932,47 @@ mod tests {
     fn duplicate_leaf_fails() {
         let f = fixture("PASS", None);
         let mut text = program_text(&f);
-        text.push_str(
-            "[[leaf]]\nid = \"X1\"\ncluster = \"X\"\nowns = [\"src/dup.rs\"]\ncatalogs = []\n\n",
-        );
+        let duplicate = text
+            .split("\n\n")
+            .find(|section| section.starts_with("[[leaf]]\nid = \"B1.1\"\n"))
+            .unwrap()
+            .replace("src/x.rs", "src/dup.rs");
+        fs::write(f.0.join("src/dup.rs"), "fn dup() {}\n").unwrap();
+        text.push_str(&duplicate);
+        text.push_str("\n\n");
         fs::write(f.0.join(PROGRAM_PATH), text).unwrap();
-        let error = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap_err();
-        assert!(
-            matches!(error, CompletionError::Invalid(v) if v.iter().any(|x| matches!(x, CompletionFailure::DuplicateLeaf(id) if id == "X1")))
-        );
+        assert_invalid_program(&f, CompletionFailure::DuplicateLeaf("B1.1".into()));
     }
 
     #[test]
     fn ownership_conflict_fails() {
         let f = fixture("PASS", None);
-        let mut text = program_text(&f);
-        text.push_str(
-            "[[leaf]]\nid = \"X2\"\ncluster = \"X\"\nowns = [\"src/x.rs\"]\ncatalogs = []\n\n",
-        );
+        let text = program_text(&f).replace(r#"owns = ["owners/x2.rs"]"#, r#"owns = ["src/x.rs"]"#);
         fs::write(f.0.join(PROGRAM_PATH), text).unwrap();
-        let error = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap_err();
-        assert!(
-            matches!(error, CompletionError::Invalid(v) if v.iter().any(|x| matches!(x, CompletionFailure::OwnershipConflict { .. })))
+        assert_invalid_program(
+            &f,
+            CompletionFailure::OwnershipConflict {
+                path: "src/x.rs".into(),
+                first: "B1.1".into(),
+                second: "B1.2".into(),
+            },
         );
     }
 
     #[test]
     fn hierarchy_gap_fails() {
         let f = fixture("PASS", None);
-        let text = program_text(&f).replace("cluster = \"X\"\nowns", "cluster = \"Missing\"\nowns");
+        let text = program_text(&f).replace(
+            "id = \"B1.1\"\ncluster = \"B1\"",
+            "id = \"B1.1\"\ncluster = \"Missing\"",
+        );
         fs::write(f.0.join(PROGRAM_PATH), text).unwrap();
-        let error = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap_err();
-        assert!(
-            matches!(error, CompletionError::Invalid(v) if v.iter().any(|x| matches!(x, CompletionFailure::HierarchyGap { .. })))
+        assert_invalid_program(
+            &f,
+            CompletionFailure::HierarchyGap {
+                parent: "leaf:B1.1".into(),
+                child: "cluster:Missing".into(),
+            },
         );
     }
 
@@ -808,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_receipt_fails() {
+    fn shared_ledger_failure_is_reported_once_per_scope() {
         let f = fixture("PASS", None);
         let manifest = fs::read(f.0.join("verification/manifest.lock.json")).unwrap();
         fs::write(
@@ -819,13 +1001,54 @@ mod tests {
             ),
         )
         .unwrap();
-        let report = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap();
-        assert!(
-            report
+        for (scope, expected) in [
+            (CompletionScope::Leaf("B1.1".into()), vec!["B1.1"]),
+            (CompletionScope::Root("compiler".into()), vec!["compiler"]),
+            (
+                CompletionScope::Root("native".into()),
+                vec![
+                    "native",
+                    "native-execution",
+                    "performance",
+                    "target-objects",
+                ],
+            ),
+            (
+                CompletionScope::Root("product".into()),
+                vec![
+                    "F3.2",
+                    "native-execution",
+                    "package-api",
+                    "package-ast",
+                    "package-exports",
+                    "package-install",
+                    "performance",
+                    "product",
+                    "release-runbook",
+                    "target-objects",
+                ],
+            ),
+        ] {
+            let report = verify_completion(&f.0, &scope).unwrap();
+            assert_eq!(report.checked_obligations, 0);
+            assert!(!report.is_pass());
+            let mut missing: Vec<_> = report
                 .failures
                 .iter()
-                .any(|v| matches!(v, CompletionFailure::MissingReceipt { .. }))
-        );
+                .filter_map(|failure| match failure {
+                    CompletionFailure::MissingReceipt { id } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            missing.sort_unstable();
+            assert_eq!(missing, expected, "{scope:?}: {report:?}");
+            if matches!(scope, CompletionScope::Leaf(_)) {
+                assert_eq!(
+                    report.failures,
+                    [CompletionFailure::MissingReceipt { id: "B1.1".into() }]
+                );
+            }
+        }
     }
 
     #[test]
@@ -833,7 +1056,10 @@ mod tests {
         let f = fixture("PASS", None);
         let path = f.0.join(PROGRAM_PATH);
         let before = fs::read(&path).unwrap();
-        let _ = regenerate_completion_program(&f.0, RegenerateMode::Check);
+        assert_eq!(
+            regenerate_completion_program(&f.0, RegenerateMode::Check).unwrap(),
+            RegenerateOutcome::Identical
+        );
         assert_eq!(fs::read(path).unwrap(), before);
     }
 

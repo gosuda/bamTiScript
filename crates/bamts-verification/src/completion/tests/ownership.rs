@@ -1,17 +1,17 @@
 use super::*;
 
 fn declare_owners(f: &Scratch, first: &[&str], second: &str) {
-    let mut program = program_text(f)
+    let program = program_text(f)
         .replace(r#"owns = ["src/x.rs"]"#, &format!("owns = {first:?}"))
-        .replace(r#"children = ["X1"]"#, r#"children = ["X1", "X2"]"#);
-    program.push_str(&format!(
-        "\n[[leaf]]\nid = \"X2\"\ncluster = \"X\"\nowns = [{second:?}]\ncatalogs = [\"test\"]\n"
-    ));
+        .replace(
+            r#"owns = ["owners/x2.rs"]"#,
+            &format!("owns = [{second:?}]"),
+        );
     fs::write(f.0.join(PROGRAM_PATH), program).unwrap();
 }
 
 fn assert_invalid_ownership(f: &Scratch, expected: CompletionFailure) {
-    let leaf = verify_completion(&f.0, &CompletionScope::Leaf("X1".into()));
+    let leaf = verify_completion(&f.0, &CompletionScope::Leaf("B1.1".into()));
     let regeneration = regenerate_completion_program(&f.0, RegenerateMode::Write);
     assert!(
         matches!(&leaf, Err(CompletionError::Invalid(errors)) if errors.contains(&expected))
@@ -38,7 +38,7 @@ fn every_source_must_expand_to_at_least_one_file() {
         assert_invalid_ownership(
             &f,
             CompletionFailure::OrphanOwnership {
-                leaf: "X1".into(),
+                leaf: "B1.1".into(),
                 path: path.into(),
             },
         );
@@ -65,7 +65,7 @@ fn ownership_requires_relative_paths_inside_the_root() {
         assert_invalid_ownership(
             &f,
             CompletionFailure::OrphanOwnership {
-                leaf: "X1".into(),
+                leaf: "B1.1".into(),
                 path,
             },
         );
@@ -88,7 +88,7 @@ fn a_checkout_root_may_be_a_symlink_but_its_owned_source_may_not() {
             regenerate_completion_program(root, RegenerateMode::Check).unwrap(),
             RegenerateOutcome::Identical
         );
-        let report = verify_completion(root, &CompletionScope::Leaf("X1".into())).unwrap();
+        let report = verify_completion(root, &CompletionScope::Leaf("B1.1".into())).unwrap();
         assert!(report.is_pass(), "{report:?}");
         assert_eq!(report.checked_obligations, 1);
     }
@@ -99,7 +99,7 @@ fn a_checkout_root_may_be_a_symlink_but_its_owned_source_may_not() {
     assert_invalid_ownership(
         &alias,
         CompletionFailure::OrphanOwnership {
-            leaf: "X1".into(),
+            leaf: "B1.1".into(),
             path: "src/x.rs".into(),
         },
     );
@@ -120,7 +120,7 @@ fn neither_a_source_nor_its_ancestor_may_link_outside_the_root() {
         assert_invalid_ownership(
             &f,
             CompletionFailure::OrphanOwnership {
-                leaf: "X1".into(),
+                leaf: "B1.1".into(),
                 path: path.into(),
             },
         );
@@ -139,7 +139,7 @@ fn a_nested_directory_and_a_glob_leave_nonmatching_neighbors_available() {
         regenerate_completion_program(&f.0, RegenerateMode::Check).unwrap(),
         RegenerateOutcome::Identical
     );
-    for id in ["X1", "X2"] {
+    for id in ["B1.1", "B1.2"] {
         let report = verify_completion(&f.0, &CompletionScope::Leaf(id.into())).unwrap();
         assert!(report.is_pass(), "{report:?}");
         assert_eq!(report.checked_obligations, 1);
@@ -150,7 +150,7 @@ fn a_nested_directory_and_a_glob_leave_nonmatching_neighbors_available() {
         assert_invalid_ownership(
             &f,
             CompletionFailure::OrphanOwnership {
-                leaf: "X1".into(),
+                leaf: "B1.1".into(),
                 path: "tree".into(),
             },
         );
@@ -172,7 +172,7 @@ fn a_non_utf8_neighbor_neither_invalidates_nor_satisfies_a_source_glob() {
     fs::write(f.0.join("other.txt"), "other").unwrap();
     declare_owners(&f, &["src/*.rs"], "other.txt");
     regenerate_completion_program(&f.0, RegenerateMode::Write).unwrap();
-    let report = verify_completion(&f.0, &CompletionScope::Leaf("X1".into())).unwrap();
+    let report = verify_completion(&f.0, &CompletionScope::Leaf("B1.1".into())).unwrap();
     assert!(report.is_pass(), "{report:?}");
     assert_eq!(report.checked_obligations, 1);
 
@@ -180,7 +180,7 @@ fn a_non_utf8_neighbor_neither_invalidates_nor_satisfies_a_source_glob() {
     assert_invalid_ownership(
         &f,
         CompletionFailure::OrphanOwnership {
-            leaf: "X1".into(),
+            leaf: "B1.1".into(),
             path: "src/*.rs".into(),
         },
     );
@@ -201,8 +201,8 @@ fn distinct_declarations_cannot_own_the_same_expanded_file() {
             &f,
             CompletionFailure::OwnershipConflict {
                 path: "tree/nested/item.rs".into(),
-                first: "X1".into(),
-                second: "X2".into(),
+                first: "B1.1".into(),
+                second: "B1.2".into(),
             },
         );
     }

@@ -2,15 +2,20 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ffi::{OsStr, OsString},
     fs,
-    io::BufReader,
     path::{Path, PathBuf},
 };
 
 use super::{CompletionFailure, Leaf, Program};
-use crate::rebuild::{RELEASE_INDEX_PATH, release_index_kind};
+use crate::rebuild::RELEASE_INDEX_PATH;
 
 pub(super) fn validate(root: &Path, program: &Program, failures: &mut Vec<CompletionFailure>) {
-    let mut dirs = directory_requests(program.leaf.iter().flat_map(|leaf| &leaf.owns));
+    let mut dirs = directory_requests(
+        program
+            .leaf
+            .iter()
+            .flat_map(|leaf| &leaf.owns)
+            .map(String::as_str),
+    );
     let mut owners = BTreeMap::<String, &str>::new();
     let mut files = Vec::new();
     for leaf in &program.leaf {
@@ -69,7 +74,7 @@ struct Directory<'a> {
 }
 
 fn directory_requests<'a>(
-    paths: impl Iterator<Item = &'a String>,
+    paths: impl Iterator<Item = &'a str>,
 ) -> BTreeMap<&'a str, Directory<'a>> {
     let mut dirs = BTreeMap::new();
     for source in paths {
@@ -135,6 +140,24 @@ fn resolve(
         start += part.len() + 1;
     }
     Some((path, kind))
+}
+
+pub(super) fn open_artifact(root: &Path, relative: &str) -> crate::Result<fs::File> {
+    let invalid = || {
+        crate::VerificationError::new(
+            crate::ErrorCode::SetMismatch,
+            format!("expected a regular repository artifact at `{relative}`"),
+        )
+    };
+    if relative.is_empty() || relative.ends_with('/') {
+        return Err(invalid());
+    }
+    let mut dirs = directory_requests(std::iter::once(relative));
+    let (path, kind) = resolve(root, relative, &mut dirs).ok_or_else(invalid)?;
+    if !kind.is_file() {
+        return Err(invalid());
+    }
+    fs::File::open(&path).map_err(|error| crate::schema::io_error(&path, error))
 }
 
 fn expand(
@@ -221,30 +244,4 @@ fn expand_directory(root: &Path, path: PathBuf, files: &mut Vec<String>) -> Opti
         }
     }
     Some(())
-}
-
-pub(super) fn verify_generated(root: &Path, leaf: &Leaf, failures: &mut Vec<CompletionFailure>) {
-    if leaf.generated.is_empty() {
-        return;
-    }
-    let is_file = match release_index_kind(root) {
-        Ok(None) => {
-            failures.push(CompletionFailure::MissingReceipt {
-                id: leaf.id.clone(),
-            });
-            return;
-        }
-        Ok(Some(kind)) => kind.is_file(),
-        Err(_) => false,
-    };
-    if !is_file
-        || !fs::File::open(root.join(RELEASE_INDEX_PATH)).is_ok_and(|file| {
-            matches!(serde_json::from_reader(BufReader::new(file)),
-                Ok(serde_json::Value::Object(object)) if !object.is_empty())
-        })
-    {
-        failures.push(CompletionFailure::StaleEvidence {
-            id: leaf.id.clone(),
-        });
-    }
 }
