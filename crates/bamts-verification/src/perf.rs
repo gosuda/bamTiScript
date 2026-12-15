@@ -1718,6 +1718,10 @@ fn budget_breach(name: &str, ratio: f64, ceiling: f64) -> PerfError {
 }
 
 #[cfg(test)]
+#[path = "../../bamts-platform/src/peak_window_probe.rs"]
+mod peak_window_probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2542,34 +2546,22 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Whether this host can open a peak-memory window.
-    ///
-    /// On Linux the window resets the kernel high-water mark through
-    /// `/proc/self/clear_refs`, which a sandbox may deny while leaving
-    /// `VmHWM` readable. The probe checks that capability directly by opening
-    /// the file for write, without running the production open-and-close path,
-    /// so a `PeakWindow::start` regression on a capable host flips the tests to
-    /// the measuring branch and fails instead of silently taking the
-    /// unavailable branch. Hosts that sample instead of resetting are assumed
-    /// capable.
-    fn peak_window_available() -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open("/proc/self/clear_refs")
-                .is_ok()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            true
-        }
+    fn assert_reset_denied_before_work(source: &str, denial: &std::io::Error) {
+        let error = measure_peak::<()>(|| panic!("work ran despite a denied peak reset"))
+            .expect_err("a denied peak reset must prevent measurement");
+        let expected = bamts_platform::PlatformError::Read {
+            source: source.to_owned(),
+            detail: denial.to_string(),
+        };
+        assert_eq!(error.code, PerfErrorCode::HarnessError);
+        assert_eq!(error.detail, expected.to_string());
     }
 
     #[test]
     fn the_peak_window_reports_a_touched_allocation() {
         const BYTES: usize = 64 * 1024 * 1024;
         const BEFORE_BYTES: usize = 256 * 1024 * 1024;
+        const HOLD_FOR_SAMPLER: Duration = Duration::from_millis(150);
         const TEST_NAME: &str = "perf::tests::the_peak_window_reports_a_touched_allocation";
         const CHILD: &str = "BAMTS_PEAK_WINDOW_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -2587,9 +2579,9 @@ mod tests {
             );
             return;
         }
-        if peak_window_available() {
-            // Reset property: a large allocation made and dropped before the
-            // window opens must not raise the window's peak.
+        if let Some((source, denial)) = peak_window_probe::reset_denial() {
+            assert_reset_denied_before_work(source, &denial);
+        } else {
             {
                 let block = vec![1_u8; BEFORE_BYTES];
                 assert_eq!(
@@ -2599,8 +2591,7 @@ mod tests {
             }
             let (marker, peak) = measure_peak(|| {
                 let block = vec![1_u8; BYTES];
-                // Hold it long enough for the 1 ms macOS sampler to see it.
-                thread::sleep(Duration::from_millis(150));
+                thread::sleep(HOLD_FOR_SAMPLER);
                 assert_eq!(block.iter().filter(|byte| **byte == 1).count(), BYTES);
                 Ok("done")
             })
@@ -2611,40 +2602,17 @@ mod tests {
                 peak < BEFORE_BYTES as u64,
                 "peak {peak} still includes the allocation made before the window"
             );
-        } else {
-            let error = measure_peak(|| Ok("done")).unwrap_err();
-            assert_eq!(error.code, PerfErrorCode::HarnessError);
-            #[cfg(target_os = "linux")]
-            assert!(
-                error.detail.contains("clear_refs"),
-                "the precondition names the missing capability: {error}"
-            );
         }
     }
 
     #[test]
     fn a_failed_measurement_returns_the_work_error() {
-        if peak_window_available() {
-            let error = measure_peak(|| -> Result<()> { Err(PerfError::harness("work failed")) })
-                .unwrap_err();
-            assert!(error.detail.contains("work failed"));
+        if let Some((source, denial)) = peak_window_probe::reset_denial() {
+            assert_reset_denied_before_work(source, &denial);
         } else {
-            // The window cannot start, so the work must never run: the setup
-            // error is the correct result, not the work error.
-            let error = measure_peak(|| -> Result<()> {
-                panic!("work ran although the peak window could not start")
-            })
-            .unwrap_err();
+            let error = measure_peak::<()>(|| Err(PerfError::harness("work failed"))).unwrap_err();
             assert_eq!(error.code, PerfErrorCode::HarnessError);
-            #[cfg(target_os = "linux")]
-            assert!(
-                error.detail.contains("clear_refs"),
-                "the precondition names the missing capability: {error}"
-            );
-            assert!(
-                !error.detail.contains("work failed"),
-                "unstarted work reports no work error: {error}"
-            );
+            assert_eq!(error.detail, "work failed");
         }
     }
 

@@ -469,56 +469,72 @@ pub fn host_triple() -> String {
 }
 
 #[cfg(test)]
+mod peak_window_probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// On Linux a window resets a mark shared by the whole process, so tests that
-    /// open one run one at a time.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    static WINDOW_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn assert_peak_window_contract(measure: impl FnOnce()) {
+        static SERIALIZE_LINUX_PEAK_WINDOWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _serial = SERIALIZE_LINUX_PEAK_WINDOWS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match peak_window_probe::reset_denial() {
+            Some((source, error)) => assert_eq!(
+                PeakWindow::start().err(),
+                Some(PlatformError::Read {
+                    source: source.into(),
+                    detail: error.to_string(),
+                })
+            ),
+            None => measure(),
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_window_does_not_count_an_earlier_peak() {
-        const BYTES: usize = 64 * 1024 * 1024;
-        let _serial = WINDOW_TESTS
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let block = vec![1_u8; BYTES];
-        assert_eq!(block.iter().filter(|byte| **byte == 1).count(), BYTES);
-        drop(block);
-        let peak = PeakWindow::start().unwrap().finish().unwrap();
-        assert!(
-            peak < BYTES as u64,
-            "peak {peak} still includes the allocation made before the window"
-        );
+        assert_peak_window_contract(|| {
+            const BYTES: usize = 64 * 1024 * 1024;
+            let block = vec![1_u8; BYTES];
+            assert_eq!(block.iter().filter(|byte| **byte == 1).count(), BYTES);
+            drop(block);
+            let peak = PeakWindow::start().unwrap().finish().unwrap();
+            assert!(
+                peak < BYTES as u64,
+                "peak {peak} still includes the allocation made before the window"
+            );
+        });
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     #[test]
     fn a_touched_allocation_raises_the_peak_window() {
-        const BYTES: usize = 64 * 1024 * 1024;
-        let _serial = WINDOW_TESTS
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let idle = PeakWindow::start().unwrap();
-        let baseline = idle.finish().unwrap();
+        assert_peak_window_contract(|| {
+            const BYTES: usize = 64 * 1024 * 1024;
+            const HOLD_FOR_SAMPLER: std::time::Duration = std::time::Duration::from_millis(150);
+            let idle = PeakWindow::start().unwrap();
+            let baseline = idle.finish().unwrap();
 
-        let window = PeakWindow::start().unwrap();
-        let block = vec![1_u8; BYTES];
-        // Hold the allocation live long enough for the 1 ms macOS sampler to
-        // be scheduled and see it, even on a busy machine.
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        assert_eq!(block.iter().filter(|byte| **byte == 1).count(), BYTES);
-        drop(block);
-        let peak = window.finish().unwrap();
+            let window = PeakWindow::start().unwrap();
+            let live_allocation = vec![1_u8; BYTES];
+            std::thread::sleep(HOLD_FOR_SAMPLER);
+            assert_eq!(
+                live_allocation.iter().filter(|byte| **byte == 1).count(),
+                BYTES
+            );
+            drop(live_allocation);
+            let peak = window.finish().unwrap();
 
-        let margin = 16 * 1024 * 1024;
-        assert!(
-            peak >= baseline + (BYTES - margin) as u64,
-            "peak {peak} did not rise from the idle {baseline} by the allocation"
-        );
-        assert!(peak >= BYTES as u64, "peak {peak} is below the allocation");
+            let margin = 16 * 1024 * 1024;
+            assert!(
+                peak >= baseline + (BYTES - margin) as u64,
+                "peak {peak} did not rise from the idle {baseline} by the allocation"
+            );
+            assert!(peak >= BYTES as u64, "peak {peak} is below the allocation");
+        });
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
