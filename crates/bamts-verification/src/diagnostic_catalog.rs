@@ -10,6 +10,15 @@ use std::{
     path::Path,
 };
 
+use crate::{ErrorCode, VerificationError};
+
+/// Repo-relative pinned diagnostic source; doubles as its source label so the
+/// generated module stays host-independent.
+pub const DIAGNOSTIC_SOURCE: &str =
+    "target/authority/typescript-7.0.2-tests/src/compiler/diagnosticMessages.json";
+/// Repo-relative destination of the generated diagnostic catalog module.
+const DIAGNOSTIC_GENERATED: &str = "crates/bamts-compiler/src/generated/diagnostic_messages.rs";
+
 #[derive(Debug)]
 pub enum CatalogError {
     Io(io::Error),
@@ -40,6 +49,39 @@ impl fmt::Display for CatalogError {
 }
 
 impl std::error::Error for CatalogError {}
+
+fn current_catalog_error(error: CatalogError) -> VerificationError {
+    match error {
+        CatalogError::Io(source) => {
+            VerificationError::new(ErrorCode::Io, format!("diagnostic catalog: {source}"))
+        }
+        CatalogError::Json(source) => {
+            VerificationError::new(ErrorCode::Json, format!("diagnostic catalog: {source}"))
+        }
+        CatalogError::Mismatch { path } => VerificationError::new(
+            ErrorCode::SetMismatch,
+            format!("generated diagnostic catalog drifted from {DIAGNOSTIC_SOURCE}: {path}"),
+        ),
+    }
+}
+
+pub fn check_current(root: &Path) -> crate::Result<()> {
+    check(
+        &root.join(DIAGNOSTIC_SOURCE),
+        DIAGNOSTIC_SOURCE,
+        &root.join(DIAGNOSTIC_GENERATED),
+    )
+    .map_err(current_catalog_error)
+}
+
+pub fn write_current(root: &Path) -> crate::Result<()> {
+    write_generated(
+        &root.join(DIAGNOSTIC_SOURCE),
+        DIAGNOSTIC_SOURCE,
+        &root.join(DIAGNOSTIC_GENERATED),
+    )
+    .map_err(current_catalog_error)
+}
 
 #[derive(Debug, serde::Deserialize, Clone)]
 struct RawEntry {

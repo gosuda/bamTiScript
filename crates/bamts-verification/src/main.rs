@@ -16,7 +16,7 @@ use bamts_verification::{
         CompletionReport, CompletionScope, RegenerateMode, RegenerateOutcome,
         regenerate_completion_program, verify_completion,
     },
-    diagnostic_catalog::{self, CatalogError},
+    diagnostic_catalog::{self, DIAGNOSTIC_SOURCE},
     evidence::{ExecutionBinding, PublishMode},
     formal_bridge::{
         LaneStatus, audit_formal_artifacts, qualify_replay_canary, ready_lane_records,
@@ -38,13 +38,6 @@ use bamts_verification::{
     unicode,
     workspace_guard::audit_workspace,
 };
-
-/// Repo-relative pinned diagnostic source; doubles as its source label so the
-/// generated module stays host-independent.
-const DIAGNOSTIC_SOURCE: &str =
-    "target/authority/typescript-7.0.2-tests/src/compiler/diagnosticMessages.json";
-/// Repo-relative destination of the generated diagnostic catalog module.
-const DIAGNOSTIC_GENERATED: &str = "crates/bamts-compiler/src/generated/diagnostic_messages.rs";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -947,36 +940,16 @@ fn rebuild_ledger_command(root: &Path, check: bool) -> Result<()> {
 }
 
 fn regenerate_diagnostics(root: &Path, check: bool) -> Result<()> {
-    let json = root.join(DIAGNOSTIC_SOURCE);
-    let generated = root.join(DIAGNOSTIC_GENERATED);
-    if check {
-        diagnostic_catalog::check(&json, DIAGNOSTIC_SOURCE, &generated)
-            .map_err(diagnostic_catalog_error)?;
-        emit(&format!(
-            "DIAGNOSTICS PASS mode=check source={DIAGNOSTIC_SOURCE}\n"
-        ))
+    let mode = if check {
+        diagnostic_catalog::check_current(root)?;
+        "check"
     } else {
-        diagnostic_catalog::write_generated(&json, DIAGNOSTIC_SOURCE, &generated)
-            .map_err(diagnostic_catalog_error)?;
-        emit(&format!(
-            "DIAGNOSTICS PASS mode=write source={DIAGNOSTIC_SOURCE}\n"
-        ))
-    }
-}
-
-fn diagnostic_catalog_error(error: CatalogError) -> VerificationError {
-    match error {
-        CatalogError::Io(source) => {
-            VerificationError::new(ErrorCode::Io, format!("diagnostic catalog: {source}"))
-        }
-        CatalogError::Json(source) => {
-            VerificationError::new(ErrorCode::Json, format!("diagnostic catalog: {source}"))
-        }
-        CatalogError::Mismatch { path } => VerificationError::new(
-            ErrorCode::SetMismatch,
-            format!("generated diagnostic catalog drifted from {DIAGNOSTIC_SOURCE}: {path}"),
-        ),
-    }
+        diagnostic_catalog::write_current(root)?;
+        "write"
+    };
+    emit(&format!(
+        "DIAGNOSTICS PASS mode={mode} source={DIAGNOSTIC_SOURCE}\n"
+    ))
 }
 
 fn ordered_report_checks(reports: Vec<GateReport>, expected: &[Gate]) -> Result<Vec<usize>> {
