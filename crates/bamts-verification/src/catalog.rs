@@ -1087,6 +1087,44 @@ pub(crate) fn is_fourslash_input(path: &str) -> bool {
     })
 }
 
+pub(crate) fn internal_fourslash_digest(root: &Path, cell: &CatalogCell) -> Result<String> {
+    let mismatch = || {
+        VerificationError::new(
+            ErrorCode::SetMismatch,
+            format!("stale internal fourslash cell `{cell}`"),
+        )
+    };
+    if !is_fourslash_input(&cell.case) {
+        return Err(mismatch());
+    }
+    let relative = format!("target/authority/{}-tests/{}", cell.authority, cell.case);
+    let mut path = root.to_owned();
+    for part in relative.split('/') {
+        path.push(part);
+        let kind = fs::symlink_metadata(&path)
+            .map_err(|error| io_error(&path, &error))?
+            .file_type();
+        if kind.is_symlink() {
+            return Err(mismatch());
+        }
+    }
+    if !path.is_file() {
+        return Err(mismatch());
+    }
+    let bytes = fs::read(&path).map_err(|error| io_error(&path, &error))?;
+    let mut current = Vec::new();
+    push_fourslash_cells(
+        &mut current,
+        &cell.authority,
+        &cell.case,
+        crate::suite::decode_case_source(&bytes),
+    )?;
+    if !current.contains(cell) {
+        return Err(mismatch());
+    }
+    Ok(sha256_hex(&bytes))
+}
+
 pub(crate) fn parse_fourslash(source: String) -> Result<SourceFile> {
     let text = SourceText::new(source)
         .map_err(|error| VerificationError::new(ErrorCode::Schema, error.to_string()))?;

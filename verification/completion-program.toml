@@ -33,7 +33,7 @@ checks = ["authority"]
 [[leaf]]
 id = "A1.5"
 cluster = "A1"
-owns = ["crates/bamts-verification/src/classification.rs", "verification/classification/*.toml"]
+owns = ["crates/bamts-verification/src/classification.rs", "crates/bamts-verification/src/classification/", "verification/classification/*.toml"]
 catalogs = []
 checks = ["authority"]
 

@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    sync::Arc,
 };
 
 use serde::Deserialize;
@@ -17,9 +18,12 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ErrorCode, Result, VerificationError,
-    catalog::{CatalogCell, PublicSurface, RunnerKind},
+    catalog::{CatalogCell, ObservableKind, PublicSurface, RunnerKind},
     schema::CLASSIFICATION_DIR,
 };
+
+mod claims;
+pub(crate) use claims::{LockedPolicy, catalog_policies, validate_policy_row};
 
 /// Schema version accepted by this validator.
 pub const SCHEMA_VERSION: &str = "bamti.cell-classification/v1";
@@ -88,6 +92,31 @@ impl ClassificationState {
     }
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct CellAssignment {
+    pub(crate) surface: PublicSurface,
+    pub(crate) policy: Option<Arc<PolicyEvidence>>,
+}
+
+impl CellAssignment {
+    pub(crate) fn state(&self) -> ClassificationState {
+        match &self.policy {
+            None => ClassificationState::Pass,
+            Some(policy) => ClassificationState::NonPass(policy.state),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct PolicyEvidence {
+    pub(crate) state: NonPassState,
+    pub(crate) matcher: Option<String>,
+    pub(crate) citation: String,
+    pub(crate) owner: String,
+    pub(crate) reason: String,
+    pub(crate) evidence_sha256: String,
+}
+
 /// Validated policy document. Selectors are already resolved to exact cell IDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassificationDocument {
@@ -136,12 +165,7 @@ struct RawPolicy {
     public_surface: PublicSurfaceDisposition,
 }
 
-/// Parses TOML policy records, validates them against a sorted `CatalogCell`
-/// universe, and returns the exact cell-id → state mapping.
-pub fn validate_classifications(
-    toml: &str,
-    universe: &[CatalogCell],
-) -> Result<BTreeMap<String, ClassificationState>> {
+fn parse_document(toml: &str) -> Result<RawDocument> {
     let raw: RawDocument = toml::from_str(toml).map_err(|error| {
         VerificationError::new(ErrorCode::Toml, format!("classification policy: {error}"))
     })?;
@@ -151,7 +175,18 @@ pub fn validate_classifications(
             format!("expected schema `{SCHEMA_VERSION}`, found `{}`", raw.schema),
         ));
     }
-    apply_classifications(&raw.policies, universe)
+    Ok(raw)
+}
+
+/// Parses TOML policy records, validates them against a sorted `CatalogCell`
+/// universe, and returns the exact cell-id → state mapping.
+pub fn validate_classifications(
+    toml: &str,
+    universe: &[CatalogCell],
+) -> Result<BTreeMap<String, ClassificationState>> {
+    let raw = parse_document(toml)?;
+    let assignments = assign_cells(&raw.policies, universe, None)?;
+    Ok(states_projection(assignments))
 }
 
 /// Loads one optional `<catalog>.toml` record per catalog and returns one exact
@@ -160,6 +195,13 @@ pub fn load_classifications(
     root: &Path,
     universes: &BTreeMap<String, Vec<CatalogCell>>,
 ) -> Result<BTreeMap<String, ClassificationState>> {
+    Ok(states_projection(load_assignments(root, universes)?))
+}
+
+pub(crate) fn load_assignments(
+    root: &Path,
+    universes: &BTreeMap<String, Vec<CatalogCell>>,
+) -> Result<BTreeMap<String, CellAssignment>> {
     let directory = root.join(CLASSIFICATION_DIR);
     let expected_files: BTreeSet<String> = universes
         .keys()
@@ -204,68 +246,202 @@ pub fn load_classifications(
 
     let mut classifications = BTreeMap::new();
     for (catalog, universe) in universes {
-        let path = directory.join(format!("{catalog}.toml"));
-        let catalog_classifications = if path.exists() {
-            let source = fs::read_to_string(&path).map_err(|error| {
-                VerificationError::new(ErrorCode::Io, format!("{}: {error}", path.display()))
-            })?;
-            validate_classifications(&source, universe)?
-        } else {
-            apply_classifications(&[], universe)?
-        };
-        for (id, state) in catalog_classifications {
-            if classifications.insert(id.clone(), state).is_some() {
-                return Err(VerificationError::new(
-                    ErrorCode::Duplicate,
-                    format!("classification universe contains duplicate `{id}`"),
-                ));
+        for (id, assignment) in load_catalog_assignments(root, catalog, universe)? {
+            match classifications.entry(id) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(assignment);
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    return Err(VerificationError::new(
+                        ErrorCode::Duplicate,
+                        format!(
+                            "classification universe contains duplicate `{}`",
+                            slot.key()
+                        ),
+                    ));
+                }
             }
         }
     }
     Ok(classifications)
 }
 
-fn apply_classifications(
-    policies: &[RawPolicy],
+pub(crate) fn load_catalog_assignments(
+    root: &Path,
+    catalog: &str,
     universe: &[CatalogCell],
-) -> Result<BTreeMap<String, ClassificationState>> {
-    let index = universe_index(universe)?;
-    let mut assigned: BTreeMap<String, (String, NonPassState)> = BTreeMap::new();
+) -> Result<BTreeMap<String, CellAssignment>> {
+    if catalog.is_empty()
+        || catalog == "."
+        || catalog == ".."
+        || catalog.contains('/')
+        || catalog.contains(':')
+        || catalog.contains('\\')
+        || catalog.contains('\0')
+    {
+        return Err(VerificationError::new(
+            ErrorCode::Schema,
+            format!("invalid catalog name `{catalog}`"),
+        ));
+    }
+    if universe.iter().any(|cell| cell.authority != catalog) {
+        return Err(VerificationError::new(
+            ErrorCode::SetMismatch,
+            format!("foreign cell in catalog `{catalog}`"),
+        ));
+    }
+    let path = root
+        .join(CLASSIFICATION_DIR)
+        .join(format!("{catalog}.toml"));
+    let policies = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            let source = fs::read_to_string(&path).map_err(|error| {
+                VerificationError::new(ErrorCode::Io, format!("{}: {error}", path.display()))
+            })?;
+            parse_document(&source)?.policies
+        }
+        Ok(_) => {
+            return Err(VerificationError::new(
+                ErrorCode::Schema,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            return Err(VerificationError::new(
+                ErrorCode::Io,
+                format!("{}: {error}", path.display()),
+            ));
+        }
+    };
+    assign_cells(&policies, universe, Some(root))
+}
+
+type ExplicitPolicies<'a> = BTreeMap<String, (&'a str, Arc<PolicyEvidence>)>;
+
+fn explicit_policies<'a>(
+    policies: &'a [RawPolicy],
+    universe: &[CatalogCell],
+    index: &BTreeMap<String, usize>,
+) -> Result<ExplicitPolicies<'a>> {
+    let mut assigned: BTreeMap<String, (&str, Arc<PolicyEvidence>)> = BTreeMap::new();
     let mut seen_policy_ids = BTreeSet::new();
 
     for raw in policies {
-        let policy = validate_policy(raw, universe, &index)?;
-        if !seen_policy_ids.insert(policy.id.clone()) {
+        let policy = validate_policy(raw, universe, index)?;
+        if !seen_policy_ids.insert(raw.id.as_str()) {
             return Err(VerificationError::new(
                 ErrorCode::Duplicate,
                 format!("duplicate policy `{}`", policy.id),
             ));
         }
-        for cell_id in &policy.cells {
-            if let Some((owner, _)) =
-                assigned.insert(cell_id.clone(), (policy.id.clone(), policy.state))
-            {
-                return Err(VerificationError::new(
-                    ErrorCode::Duplicate,
-                    format!(
-                        "duplicate policy for cell `{cell_id}` (`{owner}` and `{}`)",
-                        policy.id
-                    ),
-                ));
+        let evidence = Arc::new(PolicyEvidence {
+            state: policy.state,
+            matcher: raw.matcher.clone(),
+            citation: policy.citation,
+            owner: policy.owner,
+            reason: policy.reason,
+            evidence_sha256: policy.evidence_sha256,
+        });
+        for cell_id in policy.cells {
+            match assigned.entry(cell_id) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((raw.id.as_str(), Arc::clone(&evidence)));
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    return Err(VerificationError::new(
+                        ErrorCode::Duplicate,
+                        format!(
+                            "duplicate policy for cell `{}` (`{}` and `{}`)",
+                            slot.key(),
+                            slot.get().0,
+                            raw.id
+                        ),
+                    ));
+                }
             }
         }
     }
 
-    Ok(index
-        .into_keys()
-        .map(|identity| {
-            let state = match assigned.get(&identity) {
-                Some((_, state)) => ClassificationState::NonPass(*state),
-                None => ClassificationState::Pass,
-            };
-            (identity, state)
-        })
-        .collect())
+    Ok(assigned)
+}
+
+fn assign_cells(
+    policies: &[RawPolicy],
+    universe: &[CatalogCell],
+    source_root: Option<&Path>,
+) -> Result<BTreeMap<String, CellAssignment>> {
+    let index = universe_index(universe)?;
+    let mut assigned = explicit_policies(policies, universe, &index)?;
+
+    let mut assignments: BTreeMap<String, CellAssignment> = BTreeMap::new();
+    for (identity, offset) in index {
+        let cell = &universe[offset];
+        let explicit = assigned.remove(&identity).map(|(_, record)| record);
+        let policy = if let Some(root) = source_root
+            && is_internal_fourslash_parse(cell)
+        {
+            let digest = crate::catalog::internal_fourslash_digest(root, cell)?;
+            validate_evidence(&digest)?;
+            match explicit {
+                Some(record)
+                    if !matches!(
+                        record.state,
+                        NonPassState::InapplicableLanguageService | NonPassState::BlockingFail
+                    ) =>
+                {
+                    return Err(VerificationError::new(
+                        ErrorCode::Transition,
+                        format!("unrelated exemption for internal fourslash cell `{identity}`"),
+                    ));
+                }
+                Some(record) if record.evidence_sha256 != digest => {
+                    return Err(VerificationError::new(
+                        ErrorCode::Digest,
+                        format!("stale classification evidence for `{identity}`"),
+                    ));
+                }
+                Some(record) => Some(record),
+                None => Some(Arc::new(PolicyEvidence {
+                    state: NonPassState::InapplicableLanguageService,
+                    matcher: None,
+                    citation: cell.case.clone(),
+                    owner: "compiler".to_owned(),
+                    reason: "Internal fourslash DSL has no public operation.".to_owned(),
+                    evidence_sha256: digest,
+                })),
+            }
+        } else {
+            explicit
+        };
+        assignments.insert(
+            identity,
+            CellAssignment {
+                surface: cell.public_surface,
+                policy,
+            },
+        );
+    }
+    Ok(assignments)
+}
+
+fn states_projection(
+    assignments: BTreeMap<String, CellAssignment>,
+) -> BTreeMap<String, ClassificationState> {
+    assignments
+        .into_iter()
+        .map(|(id, assignment)| (id, assignment.state()))
+        .collect()
+}
+
+fn is_internal_fourslash_parse(cell: &CatalogCell) -> bool {
+    cell.runner == RunnerKind::Fourslash
+        && cell.observable == ObservableKind::Parse
+        && cell.public_surface == PublicSurface::InternalHarness
+        && matches!(
+            cell.authority.as_str(),
+            "typescript-7.0.2" | "typescript-6.0.2" | "typescript-5.9.3"
+        )
 }
 
 fn universe_index(universe: &[CatalogCell]) -> Result<BTreeMap<String, usize>> {
@@ -1325,6 +1501,130 @@ mod tests {
                 reversed.as_ref().err().map(VerificationError::code)
             ),
             (Some(ErrorCode::Duplicate), Some(ErrorCode::Schema))
+        );
+    }
+
+    #[test]
+    fn public_calls_replace_only_the_exact_internal_fourslash_exclusion() {
+        let workspace = crate::suite::TempDir::new("fourslash-policy").expect("workspace");
+        let root = workspace.path();
+        let catalog = "typescript-7.0.2";
+        let inputs = root.join("target/authority/typescript-7.0.2-tests/tests/cases/fourslash");
+        fs::create_dir_all(&inputs).expect("cases");
+        let classify = |operation: &str| {
+            fs::write(inputs.join("first.ts"), operation).expect("first operation");
+            let cells = crate::catalog::extract_catalog_cells(root, catalog).expect("extract");
+            load_classifications(root, &BTreeMap::from([(catalog.to_owned(), cells)]))
+                .expect("policy")
+        };
+        fs::write(inputs.join("next.ts"), "verify.noErrors();").expect("public operation");
+        let key = |case: &str, facet: &str| {
+            format!("{catalog}/fourslash/tests/cases/fourslash/{case}.ts#default#{facet}")
+        };
+        let public = (key("next", "diagnostics"), ClassificationState::Pass);
+        assert_eq!(
+            classify("goTo.marker('1');"),
+            BTreeMap::from([
+                (
+                    key("first", "parse"),
+                    ClassificationState::NonPass(NonPassState::InapplicableLanguageService)
+                ),
+                public.clone(),
+            ])
+        );
+        assert_eq!(
+            classify("verify.noErrors();"),
+            BTreeMap::from([
+                (key("first", "diagnostics"), ClassificationState::Pass),
+                public
+            ])
+        );
+    }
+
+    #[test]
+    fn stale_internal_fourslash_cell_turned_public_is_set_mismatch() {
+        let temp = crate::suite::TempDir::new("stale-fourslash").expect("workspace");
+        let root = temp.path();
+        let catalog = "typescript-7.0.2";
+        let path =
+            root.join("target/authority/typescript-7.0.2-tests/tests/cases/fourslash/first.ts");
+        fs::create_dir_all(path.parent().expect("case directory")).expect("inputs");
+        fs::write(&path, "goTo.marker('1');").expect("internal");
+        let cells = crate::catalog::extract_catalog_cells(root, catalog).expect("extract");
+        let stale = BTreeMap::from([(catalog.to_owned(), cells)]);
+        fs::write(&path, "verify.noErrors();").expect("public");
+        assert_eq!(
+            load_classifications(root, &stale)
+                .expect_err("stale exclusion")
+                .code(),
+            ErrorCode::SetMismatch
+        );
+        #[cfg(unix)]
+        {
+            let sibling = crate::suite::TempDir::new("other-fourslash").expect("other owner");
+            let outside = sibling.path().join("first.ts");
+            fs::write(&outside, "goTo.marker('1');").expect("matching bytes");
+            fs::remove_file(&path).expect("replace test input");
+            std::os::unix::fs::symlink(outside, path).expect("external link");
+            assert_eq!(
+                load_classifications(root, &stale)
+                    .expect_err("outside input")
+                    .code(),
+                ErrorCode::SetMismatch
+            );
+        }
+    }
+
+    #[test]
+    fn internal_dsl_cannot_borrow_an_unrelated_exemption() {
+        let temp = crate::suite::TempDir::new("wrong-policy-basis").expect("workspace");
+        let root = temp.path();
+        let catalog = "typescript-7.0.2";
+        let path =
+            root.join("target/authority/typescript-7.0.2-tests/tests/cases/fourslash/first.ts");
+        let source = "goTo.marker('1');";
+        fs::create_dir_all(path.parent().expect("case directory")).expect("inputs");
+        fs::write(path, source).expect("source");
+        let cells = crate::catalog::extract_catalog_cells(root, catalog).expect("extract");
+        let id = cells[0].rendered_identity();
+        let universe = BTreeMap::from([(catalog.to_owned(), cells)]);
+        let directory = root.join(CLASSIFICATION_DIR);
+        fs::create_dir_all(&directory).expect("policies");
+        for (state, valid) in [
+            ("INAPPLICABLE_LANGUAGE_SERVICE", true),
+            ("INAPPLICABLE_V8_INTERNAL", false),
+            ("INAPPLICABLE_OUT_OF_SCOPE_HOST_FEATURE", false),
+        ] {
+            let toml = format!(
+                "schema = '{SCHEMA_VERSION}'\n[[policy]]\nid = 'internal'\nstate = '{state}'\ncells = ['{id}']\ncitation = 'first.ts'\nreason = 'internal only'\nevidence_sha256 = '{}'\nowner = 'compiler'\npublic_surface = 'non_public'\n",
+                sha(source)
+            );
+            fs::write(directory.join(format!("{catalog}.toml")), toml).expect("policy");
+            let result = load_classifications(root, &universe);
+            if valid {
+                assert_eq!(
+                    result.expect("language service")[&id],
+                    ClassificationState::NonPass(NonPassState::InapplicableLanguageService)
+                );
+            } else {
+                assert_eq!(
+                    result.expect_err("wrong exemption").code(),
+                    ErrorCode::Transition
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_authority_cell_under_catalog_key_is_rejected_without_policy() {
+        let temp = crate::suite::TempDir::new("wrong-authority").expect("workspace");
+        let cell = cell(PUBLIC_API, false, true);
+        let foreign = BTreeMap::from([("typescript-5.9.3".to_owned(), vec![cell])]);
+        assert_eq!(
+            load_classifications(temp.path(), &foreign)
+                .expect_err("wrong catalog")
+                .code(),
+            ErrorCode::SetMismatch
         );
     }
 

@@ -38,8 +38,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ErrorCode, Result, VerificationError,
-    catalog::{extract_test262_cells, extract_typescript_cells},
-    classification::{ClassificationState, NonPassState, load_classifications},
+    catalog::extract_catalog_cells,
+    classification::{ClassificationState, LockedPolicy, NonPassState, load_assignments},
     evidence::{EvidenceReader, EvidenceRow, RunBinding, TerminalState},
     ledger_wiring::FORMAL_CATALOGS,
     schema::{
@@ -178,12 +178,19 @@ pub struct LedgerProse {
 
 impl LedgerProse {
     fn validate(&self, row_id: &str) -> Result<()> {
-        for (field, value) in [
-            ("citation", &self.citation),
-            ("owner", &self.owner),
-            ("reason", &self.reason),
-            ("matcher", &self.matcher),
-        ] {
+        Self::validate_fields(
+            row_id,
+            [
+                ("citation", &self.citation),
+                ("owner", &self.owner),
+                ("reason", &self.reason),
+                ("matcher", &self.matcher),
+            ],
+        )
+    }
+
+    fn validate_fields(row_id: &str, fields: [(&str, &str); 4]) -> Result<()> {
+        for (field, value) in fields {
             if value.trim().is_empty() {
                 return Err(VerificationError::new(
                     ErrorCode::Transition,
@@ -340,6 +347,8 @@ pub struct ObligationIndex {
     /// The row each lane cell proves.  Mode and platform are not part of a cell:
     /// they are checked against the slot, so a wrong one reads as stale.
     rows: BTreeMap<String, String>,
+    /// Sparse, keyed by row id, holding only non-PASS bound policies.
+    policies: BTreeMap<String, LockedPolicy>,
 }
 
 /// A lane cell as one string.  Key tokens cannot contain NUL, so this is injective.
@@ -391,7 +400,11 @@ impl ObligationIndex {
                 },
             );
         }
-        Ok(Self { slots, rows })
+        Ok(Self {
+            slots,
+            rows,
+            policies: BTreeMap::new(),
+        })
     }
 
     /// The manifest row a receipt key proves, if it proves one.
@@ -402,7 +415,7 @@ impl ObligationIndex {
 
     fn attach_classifications(
         &mut self,
-        classifications: BTreeMap<String, ClassificationState>,
+        decisions: impl IntoIterator<Item = (String, ClassificationState, Option<LockedPolicy>)>,
     ) -> Result<()> {
         const CLASSIFIED_CATALOGS: [&str; 4] = [
             "typescript-7.0.2",
@@ -410,21 +423,46 @@ impl ObligationIndex {
             "typescript-5.9.3",
             "test262",
         ];
-        for (identifier, state) in classifications {
+        for (identifier, state, policy) in decisions {
             let catalog = identifier.split('/').next().ok_or_else(|| {
                 VerificationError::new(
                     ErrorCode::Schema,
                     format!("classification `{identifier}` has no catalog authority"),
                 )
             })?;
+            if FORMAL_CATALOGS.contains(&catalog) {
+                return Err(VerificationError::new(
+                    ErrorCode::Schema,
+                    format!("formal catalog `{catalog}` cannot carry a classification policy"),
+                ));
+            }
             let row_id = format!("{catalog}:{identifier}");
+            match (&state, &policy) {
+                (ClassificationState::Pass, None) => {}
+                (ClassificationState::NonPass(_), Some(policy))
+                    if classification_matches(state, policy.state) => {}
+                _ => {
+                    return Err(VerificationError::new(
+                        ErrorCode::Schema,
+                        format!("classification `{identifier}` state and policy do not agree"),
+                    ));
+                }
+            }
             let slot = self.slots.get_mut(&row_id).ok_or_else(|| {
                 VerificationError::new(
                     ErrorCode::SetMismatch,
                     format!("classification names unknown manifest obligation `{row_id}`"),
                 )
             })?;
-            slot.classification = Some(state);
+            if slot.classification.replace(state).is_some() {
+                return Err(VerificationError::new(
+                    ErrorCode::Duplicate,
+                    format!("duplicate classification for `{row_id}`"),
+                ));
+            }
+            if let Some(policy) = policy {
+                self.policies.insert(row_id, policy);
+            }
         }
         if let Some((row_id, _)) = self.slots.iter().find(|(_, slot)| {
             CLASSIFIED_CATALOGS.contains(&slot.catalog.as_str()) && slot.classification.is_none()
@@ -483,6 +521,31 @@ pub fn rebuild_ledger_with_policies(
     prose: &BTreeMap<String, LedgerProse>,
 ) -> Result<RebuildReport> {
     let (index, manifest_sha256) = load_projection_inputs(root)?;
+    for (row_id, override_prose) in prose {
+        if !index.slots.contains_key(row_id) {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!("policy override names unknown obligation `{row_id}`"),
+            ));
+        }
+        let Some(policy) = index.policies.get(row_id) else {
+            return Err(VerificationError::new(
+                ErrorCode::Transition,
+                format!("policy override for `{row_id}` has no current policy"),
+            ));
+        };
+        override_prose.validate(row_id)?;
+        if override_prose.citation != policy.citation
+            || override_prose.owner != policy.owner
+            || override_prose.reason != policy.reason
+            || override_prose.matcher != policy.matcher
+        {
+            return Err(VerificationError::new(
+                ErrorCode::Transition,
+                format!("policy override for `{row_id}` disagrees with current policy"),
+            ));
+        }
+    }
     let bindings = current_run_bindings(root, &index.catalogs())?;
     rebuild_projection(
         root,
@@ -491,7 +554,7 @@ pub fn rebuild_ledger_with_policies(
         receipts,
         mode,
         &bindings,
-        prose,
+        &BTreeMap::new(),
     )
 }
 
@@ -582,30 +645,21 @@ fn load_projection_inputs(root: &Path) -> Result<(ObligationIndex, String)> {
     let mut index = ObligationIndex::from_row_ids(&row_ids)?;
 
     let mut universes = BTreeMap::new();
-    for (catalog, relative_root) in [
-        (
-            "typescript-7.0.2",
-            "target/authority/typescript-7.0.2-tests",
-        ),
-        (
-            "typescript-6.0.2",
-            "target/authority/typescript-6.0.2-tests",
-        ),
-        (
-            "typescript-5.9.3",
-            "target/authority/typescript-5.9.3-tests",
-        ),
+    for catalog in [
+        "typescript-7.0.2",
+        "typescript-6.0.2",
+        "typescript-5.9.3",
+        "test262",
     ] {
-        universes.insert(
-            catalog.to_owned(),
-            extract_typescript_cells(&root.join(relative_root), catalog)?,
-        );
+        universes.insert(catalog.to_owned(), extract_catalog_cells(root, catalog)?);
     }
-    universes.insert(
-        "test262".to_owned(),
-        extract_test262_cells(&root.join("target/authority/test262"), "test262")?,
-    );
-    index.attach_classifications(load_classifications(root, &universes)?)?;
+    index.attach_classifications(load_assignments(root, &universes)?.into_iter().map(
+        |(identifier, assignment)| {
+            let state = assignment.state();
+            let policy = assignment.into_policy(&identifier);
+            (identifier, state, policy)
+        },
+    ))?;
 
     Ok((index, manifest_sha256))
 }
@@ -740,6 +794,7 @@ pub(crate) fn rebuild_projection(
             if !outcome.state.is_pass()
                 && outcome.rejection.is_none()
                 && !prose.contains_key(row_id)
+                && !index.policies.contains_key(row_id)
             {
                 outcome.rejection = Some(RejectionReason::MissingPolicyProse {
                     state: outcome.state,
@@ -820,13 +875,7 @@ fn record_outcome(
         });
         return;
     };
-    let reason = admit(
-        slot,
-        row.key(),
-        row.state(),
-        row.observables(),
-        row.artifacts(),
-    );
+    let reason = admit(slot, index.policies.get(row_id), row);
     let recorded = outcomes.entry(row_id.to_owned()).or_default();
     match recorded.entry(row.key().mode()) {
         Entry::Vacant(slot) => {
@@ -846,11 +895,13 @@ fn record_outcome(
 
 fn admit(
     slot: &ObligationSlot,
-    key: &ObligationKey,
-    state: TerminalState,
-    observables: &BTreeSet<String>,
-    artifacts: &BTreeMap<String, String>,
+    policy: Option<&LockedPolicy>,
+    row: &EvidenceRow,
 ) -> Option<RejectionReason> {
+    let key = row.key();
+    let state = row.state();
+    let observables = row.observables();
+    let artifacts = row.artifacts();
     for (field, matches) in [
         ("execution_mode", slot.modes.contains(&key.mode())),
         ("platform", key.platform() == slot.platform),
@@ -882,8 +933,18 @@ fn admit(
     } else {
         classification_or_blocking.or_else(observable_rejection)
     };
-    if rejection.is_some() || !state.is_pass() {
+    if rejection.is_some() {
         return rejection;
+    }
+    if let Some(policy) = policy
+        && !policy.accepts(row)
+    {
+        return Some(RejectionReason::StaleBinding {
+            field: "classification_evidence".to_owned(),
+        });
+    }
+    if !state.is_pass() {
+        return None;
     }
     observables
         .iter()
@@ -1101,14 +1162,25 @@ impl Projection<'_> {
             let Some(state) = ledger_state(settled) else {
                 continue;
             };
-            let empty = LedgerProse {
-                citation: String::new(),
-                owner: String::new(),
-                reason: String::new(),
-                matcher: String::new(),
-            };
-            let prose = if settled.is_pass() {
-                &empty
+            let (citation, matcher, owner, reason): (&str, &str, &str, &str) = if settled.is_pass()
+            {
+                ("", "", "", "")
+            } else if let Some(policy) = self.index.policies.get(row_id) {
+                LedgerProse::validate_fields(
+                    row_id,
+                    [
+                        ("citation", &policy.citation),
+                        ("owner", &policy.owner),
+                        ("reason", &policy.reason),
+                        ("matcher", &policy.matcher),
+                    ],
+                )?;
+                (
+                    &policy.citation,
+                    &policy.matcher,
+                    &policy.owner,
+                    &policy.reason,
+                )
             } else {
                 let prose = self.prose.get(row_id).ok_or_else(|| {
                     VerificationError::new(
@@ -1117,17 +1189,17 @@ impl Projection<'_> {
                     )
                 })?;
                 prose.validate(row_id)?;
-                prose
+                (&prose.citation, &prose.matcher, &prose.owner, &prose.reason)
             };
 
             // One row is live at a time: encoded, written, and dropped.
             let row = LedgerRowOut {
                 catalog: &slot.catalog,
-                citation: &prose.citation,
+                citation,
                 id: row_id,
-                matcher: &prose.matcher,
-                owner: &prose.owner,
-                reason: &prose.reason,
+                matcher,
+                owner,
+                reason,
                 state,
             };
             max_live_rows = max_live_rows.max(1);
@@ -1250,6 +1322,7 @@ fn io_path(path: &Path, error: io::Error) -> VerificationError {
 mod tests {
     use super::*;
     use crate::{
+        catalog::PublicSurface,
         evidence::{PublishMode, ToolchainPin, WorkingDirectoryPolicy, publish_evidence},
         shard::{ExecutionMode, ShardIdentity, ShardSpec},
         suite::completion::{SuiteRunner, logical_obligation, materialize_obligations},
@@ -1552,10 +1625,19 @@ mod tests {
         // Exact classification policy also owns whether PASS is admissible.
         let mut classified_index = index_of(std::slice::from_ref(&declared));
         classified_index
-            .attach_classifications(BTreeMap::from([(
+            .attach_classifications([(
                 declared.clone(),
                 ClassificationState::NonPass(NonPassState::ExternalBlocked),
-            )]))
+                Some(LockedPolicy {
+                    state: TerminalState::ExternalBlocked,
+                    matcher: "matcher".to_owned(),
+                    owner: "owner".to_owned(),
+                    reason: "reason".to_owned(),
+                    citation: "citation".to_owned(),
+                    evidence_sha256: DIGEST.to_owned(),
+                    surface: PublicSurface::CompilerApi,
+                }),
+            )])
             .expect("classification");
         for facet in ["diagnostics", "javascript"] {
             let classified = root.join(format!("classified-{facet}.jsonl"));
@@ -2401,6 +2483,77 @@ mod tests {
             "a PASS row carries nothing the id does not already say"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classified_exclusions_publish_only_the_current_proof_and_preserve_prior_bytes() {
+        let workspace = crate::suite::TempDir::new("proof-policy").expect("workspace");
+        let root = workspace.path();
+        let path = "tests/cases/fourslash/input.ts";
+        let id = format!("{CATALOG}/fourslash/{path}#default#parse");
+        let input = root.join(format!("target/authority/{CATALOG}-tests/{path}"));
+        let source = b"//// const x = 1;\ngoTo.marker();\n";
+        fs::create_dir_all(input.parent().expect("case parent")).expect("authority");
+        fs::write(&input, source).expect("case");
+        let cells = extract_catalog_cells(root, CATALOG).expect("extract");
+        let records =
+            load_assignments(root, &BTreeMap::from([(CATALOG.to_owned(), cells)])).expect("policy");
+        let mut index = index_of(std::slice::from_ref(&id));
+        index
+            .attach_classifications(records.into_iter().map(|(key, cell)| {
+                let state = cell.state();
+                let policy = cell.into_policy(&key);
+                (key, state, policy)
+            }))
+            .expect("classify");
+        let reason = "Internal fourslash DSL has no public operation.";
+        let detail = serde_json::json!({"citation":path, "matcher":id, "owner":"compiler", "public_surface":"internal-harness", "reason":reason}).to_string();
+        let digest = sha256_hex(source);
+        let receipt = root.join("policy.jsonl");
+        let publish = |proof: &str, text: &str| {
+            let row = EvidenceRow::new(
+                key_for(&id),
+                vec!["bamts".to_owned()],
+                WorkingDirectoryPolicy::RepositoryRoot,
+                BTreeSet::from(["parse".to_owned()]),
+                BTreeMap::from([("parse".to_owned(), proof.to_owned())]),
+                TerminalState::InapplicableLanguageService,
+                1,
+                text,
+            )
+            .expect("receipt row");
+            write_receipt(&receipt, &[row], binding());
+            project(
+                root,
+                &index,
+                std::slice::from_ref(&receipt),
+                RebuildMode::Write,
+            )
+            .expect("project")
+        };
+        let report = publish(&digest, &detail);
+        assert!(report.is_clean(), "{:?}", report.rejections);
+        let prior = fs::read(&report.ledger_path).expect("published ledger");
+        let ledger: serde_json::Value = serde_json::from_slice(&prior).expect("decode");
+        let row = &ledger["rows"][0];
+        assert_eq!(row["id"], format!("{CATALOG}:{id}"));
+        assert_eq!(row["state"], "INAPPLICABLE_LANGUAGE_SERVICE");
+        assert_eq!(row["owner"], "compiler");
+        assert_eq!(row["citation"], path);
+        assert_eq!(row["reason"], reason);
+        assert_eq!(row["matcher"], id);
+        let foreign = detail.replace("compiler", "foreign");
+        for (proof, text) in [
+            (OTHER, detail.as_str()),
+            (digest.as_str(), foreign.as_str()),
+        ] {
+            let rejected = publish(proof, text);
+            assert!(
+                matches!(rejected.rejections.as_slice(), [RebuildRejection { reason: RejectionReason::StaleBinding { field }, .. }] if field == "classification_evidence"),
+                "{rejected:?}"
+            );
+            assert_eq!(fs::read(&report.ledger_path).expect("prior ledger"), prior);
+        }
     }
 
     #[test]
