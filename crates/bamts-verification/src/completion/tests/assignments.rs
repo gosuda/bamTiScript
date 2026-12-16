@@ -51,7 +51,7 @@ fn reject_values(
 }
 
 #[test]
-fn regeneration_preserves_all_assignments_and_seven_catalogs_then_checks_without_writing() {
+fn regeneration_preserves_all_assignments_and_five_catalogs_then_checks_without_writing() {
     let (f, program) = valid_program();
     let noncanonical = format!("\n{}", program_text(&f));
     fs::write(f.0.join(PROGRAM_PATH), &noncanonical).unwrap();
@@ -80,8 +80,6 @@ fn regeneration_preserves_all_assignments_and_seven_catalogs_then_checks_without
         catalogs,
         BTreeSet::from([
             "typescript-7.0.2",
-            "typescript-6.0.2",
-            "typescript-5.9.3",
             "test262",
             "formal-lean",
             "formal-quint",
@@ -140,7 +138,12 @@ fn catalog_bindings_reject_missing_extra_duplicate_and_mixed_obligations() {
         &mut program,
         "B7.2",
         "catalogs",
-        &[&["typescript-6.0.2"], &["typescript-5.9.3"]],
+        &[
+            &[],
+            &["typescript-7.0.2", "test262"],
+            &["typescript-7.0.2", "typescript-7.0.2"],
+            &["test262"],
+        ],
     );
     reject_values(&f, &mut program, "C9", "catalogs", &[&[]]);
     reject_values(

@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     ErrorCode, Result, VerificationError,
     catalog::{CatalogCell, ObservableKind, PublicSurface, RunnerKind},
-    schema::CLASSIFICATION_DIR,
+    schema::{CLASSIFICATION_DIR, TYPESCRIPT_RELEASE},
 };
 
 mod claims;
@@ -438,10 +438,7 @@ fn is_internal_fourslash_parse(cell: &CatalogCell) -> bool {
     cell.runner == RunnerKind::Fourslash
         && cell.observable == ObservableKind::Parse
         && cell.public_surface == PublicSurface::InternalHarness
-        && matches!(
-            cell.authority.as_str(),
-            "typescript-7.0.2" | "typescript-6.0.2" | "typescript-5.9.3"
-        )
+        && cell.authority == TYPESCRIPT_RELEASE
 }
 
 fn universe_index(universe: &[CatalogCell]) -> Result<BTreeMap<String, usize>> {
@@ -1619,7 +1616,7 @@ mod tests {
     fn wrong_authority_cell_under_catalog_key_is_rejected_without_policy() {
         let temp = crate::suite::TempDir::new("wrong-authority").expect("workspace");
         let cell = cell(PUBLIC_API, false, true);
-        let foreign = BTreeMap::from([("typescript-5.9.3".to_owned(), vec![cell])]);
+        let foreign = BTreeMap::from([("test262".to_owned(), vec![cell])]);
         assert_eq!(
             load_classifications(temp.path(), &foreign)
                 .expect_err("wrong catalog")

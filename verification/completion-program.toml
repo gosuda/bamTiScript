@@ -264,8 +264,8 @@ checks = []
 [[leaf]]
 id = "B7.2"
 cluster = "B7"
-owns = ["crates/bamts-verification/src/historical.rs", "crates/bamts-verification/src/historical/", "crates/bamts-verification/src/bin/ts_lane_worker.rs"]
-catalogs = ["typescript-6.0.2", "typescript-5.9.3"]
+owns = ["crates/bamts-verification/src/bin/ts_lane_worker.rs"]
+catalogs = ["typescript-7.0.2"]
 checks = []
 
 [[leaf]]

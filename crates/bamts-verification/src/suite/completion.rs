@@ -142,17 +142,15 @@ impl SuiteRunner {
 
 /// Workflow-declared runner allowlist for one catalog.
 fn allowed_runners(catalog: &str) -> Result<&'static [SuiteRunner]> {
-    if catalog.starts_with("typescript-") {
-        return Ok(&[SuiteRunner::Compiler]);
-    }
     match catalog {
+        schema::TYPESCRIPT_RELEASE => Ok(&[SuiteRunner::Compiler]),
         "test262" => Ok(&[SuiteRunner::Interpreter, SuiteRunner::Jit, SuiteRunner::Aot]),
         "formal-quint" => Ok(&[SuiteRunner::Quint]),
         "formal-lean" => Ok(&[SuiteRunner::Lean]),
         "formal-redex" => Ok(&[SuiteRunner::Redex]),
         _ => Err(VerificationError::new(
             ErrorCode::Usage,
-            format!("unknown catalog `{catalog}` for suite selection"),
+            format!("unknown catalog `{catalog}`"),
         )),
     }
 }
@@ -162,13 +160,6 @@ fn allowed_runners(catalog: &str) -> Result<&'static [SuiteRunner]> {
 /// An empty runner selects the catalog's sole declared runner; catalogs
 /// with several declared runners require an explicit `BAMTS_MODE`.
 pub fn resolve_runner(catalog: &str, runner: &str) -> Result<SuiteRunner> {
-    // Reject names outside the locked manifest's catalogue before aliases.
-    if !schema::CATALOG_NAMES.contains(&catalog) {
-        return Err(VerificationError::new(
-            ErrorCode::Usage,
-            format!("unknown catalog `{catalog}`"),
-        ));
-    }
     let allowed = allowed_runners(catalog)?;
     if runner.is_empty() {
         return match allowed {
@@ -372,7 +363,7 @@ pub(crate) fn logical_obligation(
             format!("catalog `{catalog}` has a malformed logical identifier `{identifier}`"),
         )
     };
-    if !catalog.starts_with("typescript-") && catalog != "test262" {
+    if !matches!(catalog, schema::TYPESCRIPT_RELEASE | "test262") {
         return Err(reject());
     }
     let (path, configuration) = identifier.split_once('#').ok_or_else(reject)?;
@@ -802,12 +793,12 @@ fn checked_baseline(
 /// the same lane executor and `derive_row` as a sweep, so a rerun cannot mint a
 /// `PASS` that a sweep could not.
 pub fn recount_suite(root: &Path, request: &SuiteRecountRequest) -> Result<SuiteRecount> {
+    let runner = resolve_runner(&request.catalog, &request.runner)?;
     let mut reader = EvidenceReader::open(&request.baseline)?;
     let first = reader
         .next_row()?
         .ok_or_else(|| VerificationError::new(ErrorCode::Schema, "empty baseline"))?;
     let platform = canonical_platform(first.key().platform())?;
-    let runner = resolve_runner(&request.catalog, &request.runner)?;
     let catalog = load_catalog_manifest(root, &request.catalog)?;
     let obligations =
         materialize_obligations(&request.catalog, &catalog.identifiers, runner, &platform)?;
@@ -1109,9 +1100,7 @@ pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteRepo
 /// Authority directories under `target/authority` that this catalog reads.
 fn authority_dirs(catalog: &str) -> &'static [&'static str] {
     match catalog {
-        "typescript-7.0.2" => &["typescript-7.0.2", "typescript-7.0.2-tests"],
-        "typescript-6.0.2" => &["typescript-6.0.2-tests"],
-        "typescript-5.9.3" => &["typescript-5.9.3-tests"],
+        schema::TYPESCRIPT_RELEASE => &["typescript-7.0.2", "typescript-7.0.2-tests"],
         "test262" => &["test262"],
         _ => &[],
     }
@@ -1772,12 +1761,10 @@ fn current_run_snapshot(root: &Path) -> Result<RunSnapshot> {
 /// harness would leave stale receipts verifying.
 ///
 /// A catalog whose runners resolve to different workers has no single
-/// executing binary, so this refuses rather than silently choosing one. A
-/// catalog with no declared runners can name no worker, so the harness stands;
-/// an unrecognized catalog is rejected downstream, where the receipt is read.
+/// executing binary, so this refuses rather than silently choosing one.
+/// Only declared in-process runners use the harness as their executable.
 fn candidate_binary(root: &Path, catalog: &str) -> Result<PathBuf> {
-    let programs: BTreeSet<PathBuf> = allowed_runners(catalog)
-        .unwrap_or(&[])
+    let programs: BTreeSet<PathBuf> = allowed_runners(catalog)?
         .iter()
         .filter_map(|runner| lane_program(root, *runner))
         .collect();
@@ -2015,12 +2002,12 @@ mod tests {
     fn current_run_bindings_scope_authority_but_share_run_identity() {
         let (scratch, _) = manifest_root("binding-map", &["jit.a"]);
         scratch.write(
-            "verification/classification/catalog-a.toml",
-            b"catalog = \"a\"\n",
+            "verification/classification/formal-lean.toml",
+            b"catalog = \"formal-lean\"\n",
         );
         scratch.write(
-            "verification/classification/catalog-b.toml",
-            b"catalog = \"b\"\n",
+            "verification/classification/formal-quint.toml",
+            b"catalog = \"formal-quint\"\n",
         );
         let run_git = |args: &[&str]| {
             let status = std::process::Command::new("git")
@@ -2040,15 +2027,15 @@ mod tests {
             "-qm",
             "classification fixtures",
         ]);
-        let catalogs = BTreeSet::from(["catalog-b".to_owned(), "catalog-a".to_owned()]);
+        let catalogs = BTreeSet::from(["formal-quint".to_owned(), "formal-lean".to_owned()]);
 
         let bindings = current_run_bindings(&scratch.root, &catalogs).expect("bindings");
         assert_eq!(
             bindings.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["catalog-a", "catalog-b"]
+            ["formal-lean", "formal-quint"]
         );
-        let first = &bindings["catalog-a"];
-        let second = &bindings["catalog-b"];
+        let first = &bindings["formal-lean"];
+        let second = &bindings["formal-quint"];
         assert_ne!(first.authority_digest(), second.authority_digest());
         assert!(first.same_run_as(second));
     }
@@ -2220,10 +2207,38 @@ mod tests {
     }
 
     #[test]
+    fn compiler_selection_rejects_every_unpinned_release_before_reading_inputs() {
+        for catalog in [
+            "typescript-5.9.3",
+            "typescript-6.0.2",
+            "typescript-7.0.1",
+            "typescript-7.0.2-extra",
+        ] {
+            for runner in ["", "compiler"] {
+                let error = resolve_runner(catalog, runner).expect_err("unbound compiler release");
+                assert_eq!(error.code(), ErrorCode::Usage, "{catalog}/{runner}");
+            }
+            let error = load_catalog_manifest(Path::new(""), catalog)
+                .expect_err("unbound catalog must not reach the manifest");
+            assert_eq!(error.code(), ErrorCode::Usage, "{catalog}");
+            let request = SuiteRecountRequest {
+                catalog: catalog.to_owned(),
+                runner: "compiler".to_owned(),
+                baseline: PathBuf::new(),
+                selector: SuiteRecountSelector::Directory {
+                    directory: "compiler".to_owned(),
+                },
+            };
+            let error = recount_suite(Path::new(""), &request)
+                .expect_err("unbound catalog must not open the baseline");
+            assert_eq!(error.code(), ErrorCode::Usage, "{catalog}");
+        }
+    }
+
+    #[test]
     fn runner_allowlist_accepts_declared_and_rejects_mismatch() {
         let declared = [
             ("typescript-7.0.2", "compiler", SuiteRunner::Compiler),
-            ("typescript-6.0.2", "compiler", SuiteRunner::Compiler),
             ("test262", "interpreter", SuiteRunner::Interpreter),
             ("test262", "jit", SuiteRunner::Jit),
             ("test262", "aot", SuiteRunner::Aot),
@@ -2373,18 +2388,17 @@ mod tests {
         ] {
             assert_eq!(runner_for_mode("test262", mode), Some(runner));
         }
-        for catalog in ["typescript-7.0.2", "typescript-6.0.2", "typescript-5.9.3"] {
-            assert_eq!(
-                required_modes(catalog).expect("compiler mode"),
-                [ExecutionMode::Aot]
-            );
-            assert_eq!(
-                runner_for_mode(catalog, ExecutionMode::Aot),
-                Some(SuiteRunner::Compiler)
-            );
-            for mode in [ExecutionMode::Interpreter, ExecutionMode::Jit] {
-                assert_eq!(runner_for_mode(catalog, mode), None, "{catalog}/{mode:?}");
-            }
+        let catalog = schema::TYPESCRIPT_RELEASE;
+        assert_eq!(
+            required_modes(catalog).expect("compiler mode"),
+            [ExecutionMode::Aot]
+        );
+        assert_eq!(
+            runner_for_mode(catalog, ExecutionMode::Aot),
+            Some(SuiteRunner::Compiler)
+        );
+        for mode in [ExecutionMode::Interpreter, ExecutionMode::Jit] {
+            assert_eq!(runner_for_mode(catalog, mode), None, "{catalog}/{mode:?}");
         }
     }
 
@@ -3468,10 +3482,11 @@ mod tests {
         }
 
         fn assert_source_commit(root: &Path, path: &str, baseline: &RunBinding) {
-            let untracked = current_run_binding(root, "catalog-a").expect_err("untracked source");
+            let untracked =
+                current_run_binding(root, "formal-redex").expect_err("untracked source");
             assert_eq!(untracked.code(), ErrorCode::Schema, "{path}");
             commit_path(root, path);
-            let committed = current_run_binding(root, "catalog-a").expect("committed source");
+            let committed = current_run_binding(root, "formal-redex").expect("committed source");
             assert_eq!(
                 baseline.first_mismatch_field(&committed),
                 Some("candidate_tree_digest"),
@@ -3484,7 +3499,7 @@ mod tests {
             let scratch = candidate("release-index-directory");
             let root = &scratch.root;
             install_index_rules(&scratch);
-            let baseline = current_run_binding(root, "catalog-a").expect("clean candidate");
+            let baseline = current_run_binding(root, "formal-redex").expect("clean candidate");
             let child = format!("{INDEX}/child.ts");
             scratch.write(&child, b"export const value = 1;");
             assert_source_commit(root, &child, &baseline);
@@ -3543,7 +3558,7 @@ mod tests {
             let scratch = candidate("release-index-link-ancestor");
             let root = &scratch.root;
             install_index_rules(&scratch);
-            let baseline = current_run_binding(root, "catalog-a").expect("clean candidate");
+            let baseline = current_run_binding(root, "formal-redex").expect("clean candidate");
             let path = "verification/release";
             let link = root.join(path);
             std::os::unix::fs::symlink("../vendor", &link).expect("link to fixture directory");
@@ -3560,7 +3575,7 @@ mod tests {
             let root = &scratch.root;
             enable_case_folding(root);
             install_index_rules(&scratch);
-            let baseline = current_run_binding(root, "catalog-a").expect("clean candidate");
+            let baseline = current_run_binding(root, "formal-redex").expect("clean candidate");
             scratch.write(CASE_VARIANT, br#"{"attempt":1}"#);
             git_probe(root, &["check-ignore", "-q", "--", CASE_VARIANT])
                 .expect("Git ignores the alias");
@@ -3774,14 +3789,14 @@ mod tests {
             ]);
         };
         let stale_binding =
-            current_run_binding(&scratch.root, "catalog-a").expect("binding before change");
+            current_run_binding(&scratch.root, "formal-redex").expect("binding before change");
 
         scratch.write("src/feature.ts", b"// source changed");
         run_git(&["add", "src/feature.ts"]);
         commit("source change");
 
         let fresh_binding =
-            current_run_binding(&scratch.root, "catalog-a").expect("binding after change");
+            current_run_binding(&scratch.root, "formal-redex").expect("binding after change");
         assert_eq!(
             stale_binding.first_mismatch_field(&fresh_binding),
             Some("candidate_tree_digest"),
@@ -4182,7 +4197,7 @@ mod tests {
 
         let mut snapshot = current_run_snapshot(&scratch.root).expect("current snapshot");
         let real_binding =
-            binding_from_snapshot(&scratch.root, "catalog-a", &snapshot).expect("real binding");
+            binding_from_snapshot(&scratch.root, "formal-redex", &snapshot).expect("real binding");
 
         let tree_bytes = git_probe(&scratch.root, &["rev-parse", "HEAD^{tree}"])
             .expect("resolve committed tree");
@@ -4194,7 +4209,7 @@ mod tests {
         );
 
         snapshot.candidate_tree_digest = legacy_digest;
-        let legacy_binding = binding_from_snapshot(&scratch.root, "catalog-a", &snapshot)
+        let legacy_binding = binding_from_snapshot(&scratch.root, "formal-redex", &snapshot)
             .expect("legacy-namespace binding");
 
         assert_eq!(

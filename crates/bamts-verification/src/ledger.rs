@@ -1413,7 +1413,7 @@ mod tests {
 
     #[test]
     fn a_row_id_must_name_a_case_in_its_catalog() {
-        for id in ["typescript-6.0.2:elsewhere", "typescript-7.0.2:"] {
+        for id in ["test262:elsewhere", "typescript-7.0.2:"] {
             let fixture = fixture();
             mutate_ledger(&fixture, |ledger| {
                 let row = &mut ledger["rows"].as_array_mut().unwrap()[0];

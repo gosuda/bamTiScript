@@ -6,9 +6,9 @@ use super::snapshot::{
     verify_snapshot,
 };
 use super::{
-    AOT_SCRATCH_CAP_BYTES, AssetKind, BackendFilter, COMPILER_CATALOG, CellResult, FailureClass,
-    IndexEntry, OUTPUT_CAP_BYTES, RunFilterOptions, RunState, SnapshotAssets, StatusFilter,
-    SuiteRunReport, SuiteSnapshot,
+    AOT_SCRATCH_CAP_BYTES, AssetKind, BackendFilter, CellResult, FailureClass, IndexEntry,
+    OUTPUT_CAP_BYTES, RunFilterOptions, RunState, SnapshotAssets, StatusFilter, SuiteRunReport,
+    SuiteSnapshot,
 };
 use crate::catalog::{self, ObservableKind};
 use crate::check_cells::{self, CasePragmas, CheckContext};
@@ -18,7 +18,7 @@ use crate::corpus::{
 };
 use crate::facets;
 use crate::lane::{LaneOutcome, LaneRequest};
-use crate::schema::sha256_hex;
+use crate::schema::{TYPESCRIPT_RELEASE, sha256_hex};
 use crate::shard::{ExecutionMode, ObligationKey};
 use crate::ts_ledger::{Backend, Entry, Facet, Status, TimeoutClass, TsLedger};
 use crate::{ErrorCode, Result, VerificationError};
@@ -918,7 +918,7 @@ pub fn observe_compiler_lane(
             "compiler lane request is missing snapshot binding",
         );
     }
-    if request.binding().snapshot_catalog() != Some(COMPILER_CATALOG) {
+    if request.binding().snapshot_catalog() != Some(TYPESCRIPT_RELEASE) {
         return CompilerLaneObservation::blocking(
             "",
             "",
@@ -937,13 +937,13 @@ pub fn observe_compiler_lane(
             "compiler snapshot binding root does not match loaded snapshot",
         );
     }
-    if key.catalog() != COMPILER_CATALOG {
+    if key.catalog() != TYPESCRIPT_RELEASE {
         return CompilerLaneObservation::blocking(
             "",
             "",
             "",
             BTreeMap::new(),
-            format!("catalog `{}` is not `{COMPILER_CATALOG}`", key.catalog()),
+            format!("catalog `{}` is not `{TYPESCRIPT_RELEASE}`", key.catalog()),
         );
     }
     if key.mode() != ExecutionMode::Aot {
@@ -2303,7 +2303,7 @@ fn project_diagnostic_actual(
     Ok(actual)
 }
 
-pub(crate) fn merged_fixture_config(
+fn merged_fixture_config(
     on_disk: &str,
     fixture: &serde_json::Value,
     module: Option<&str>,

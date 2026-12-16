@@ -13,15 +13,15 @@ pub use self::ci::{
     audit_ledger, build_classified_ledger, build_provisional_ledger, classify_cell, run_ci,
     write_suite_ledger,
 };
+pub(crate) use self::runner::PlannedCell;
 pub use self::runner::{
     CompilerLaneObservation, backend_name, budget_for, classify_truncation, compute_shard_key,
     enforce_aot_scratch_cap, enforce_aot_scratch_size, observe_compiler_lane, parse_shards,
     run_suite, run_suite_with_telemetry, shard_index,
 };
-pub(crate) use self::runner::{PlannedCell, merged_fixture_config};
 pub(crate) use self::snapshot::{
-    TempDir, compiler_snapshot_input, extract_archive, fetch_archive, is_safe_logical_path,
-    observable_kind, read_verified_snapshot_asset, single_archive_root, split_configuration,
+    TempDir, extract_archive, fetch_archive, is_safe_logical_path, read_verified_snapshot_asset,
+    single_archive_root,
 };
 pub use self::snapshot::{
     classify_logical_path, decode_case_source, load_bound_compiler_snapshot,
@@ -30,6 +30,7 @@ pub use self::snapshot::{
 };
 use crate::Result;
 use crate::lane::LaneBinding;
+use crate::schema::TYPESCRIPT_RELEASE;
 use crate::ts_ledger::{Backend, Facet, Partition, TsLedger};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -300,7 +301,7 @@ impl VerifiedSuite {
     /// Bind a parent-issued run identity to the exact retained metadata bytes.
     pub fn bind_compiler_lane(&self, run: LaneBinding) -> Result<LaneBinding> {
         run.with_snapshot(
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             &self.snapshot.root,
             &self.pin_bytes,
             &self.index_bytes,
@@ -319,7 +320,6 @@ pub struct ImportedAsset {
     pub partition: Option<Partition>,
 }
 
-pub(crate) const COMPILER_CATALOG: &str = "typescript-7.0.2";
 #[cfg(test)]
 mod tests {
     use super::ci::{classify_s2_entry, provisional_entry};
@@ -333,7 +333,7 @@ mod tests {
     use crate::check_cells::{self, CheckContext};
     use crate::corpus::{ArtifactDirectory, ExecutionMode as CorpusExecutionMode, bounded_output};
     use crate::lane::{LaneOutcome, LaneRequest};
-    use crate::schema::sha256_hex;
+    use crate::schema::{TYPESCRIPT_RELEASE, sha256_hex};
     use crate::shard::ExecutionMode;
     use crate::ts_ledger::{ReasonCode, Status, TimeoutClass, TsLedgerReader, TsLedgerWriter};
     use std::collections::BTreeSet;
@@ -1410,7 +1410,7 @@ var s: string = \"hi\";\n\
         let ledger = fs::read(snapshot.root().join("ledger.json")).expect("ledger");
         LaneBinding::unbound(COMPILER_TEST_RUN_ID)
             .expect("run")
-            .with_snapshot(COMPILER_CATALOG, snapshot.root(), &pin, &index, &ledger)
+            .with_snapshot(TYPESCRIPT_RELEASE, snapshot.root(), &pin, &index, &ledger)
             .expect("bind")
     }
 
@@ -1478,7 +1478,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/targetVary.ts",
             "target=es2015#types",
             &["types"],
@@ -1515,7 +1515,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "conformance/tests/cases/compiler/scalarPin.ts",
             "default#types",
             &["types"],
@@ -1537,7 +1537,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/scalarPin.ts",
             "target=es5#types",
             &["types"],
@@ -1559,7 +1559,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/scalarPin.ts",
             "default",
             &["types"],
@@ -1597,7 +1597,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "conformance/tests/cases/conformance/es6/functionExpressions/FunctionExpression1_es6.ts",
             "default#diagnostics",
             &["diagnostics"],
@@ -1622,7 +1622,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/scalarPin.ts",
             "default#source-map",
             &["source-map"],
@@ -1703,7 +1703,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/ClassDeclaration10.ts",
             "default#javascript",
             &["javascript"],
@@ -1727,7 +1727,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/scalarPin.ts",
             "default#javascript",
             &["javascript"],
@@ -1753,7 +1753,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            "typescript-6.0.2",
+            "test262",
             "compiler/tests/cases/compiler/scalarPin.ts",
             "default#types",
             &["types"],
@@ -1775,7 +1775,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/scalarPin.ts",
             "default#types",
             &["types", "symbols"],
@@ -1797,7 +1797,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/scalarPin.ts",
             "default#types",
             &["types"],
@@ -1860,7 +1860,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/declLane.ts",
             "declaration=true#declaration",
             &["declaration"],
@@ -1894,7 +1894,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/declLane.ts",
             "declaration=true#declaration",
             &["declaration"],
@@ -1921,7 +1921,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/declLane.ts",
             "declaration=true#declaration",
             &["declaration"],
@@ -1965,7 +1965,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/mapLane.ts",
             "sourcemap=true#source-map",
             &["source-map"],
@@ -1989,7 +1989,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &mismatch_fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/mapLane.ts",
             "sourcemap=true#source-map",
             &["source-map"],
@@ -2016,7 +2016,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/inlineMapLane.ts",
             "inlinesourcemap=true#source-map",
             &["source-map"],
@@ -2042,7 +2042,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/mapLane.ts",
             "sourcemap=true#source-map",
             &["source-map"],
@@ -2071,7 +2071,7 @@ var s: string = \"hi\";\n\
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/traceLane.ts",
             "traceresolution=true#trace",
             &["trace"],
@@ -2145,7 +2145,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         let fixture = project_trace_fixture("project-trace-pass", Some(PROJECT_TRACE_BASELINE));
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "project/tests/cases/project/traceFix.json",
             "default#trace",
             &["trace"],
@@ -2166,7 +2166,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         // route; symbols do not yet).
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "project/tests/cases/project/traceFix.json",
             "default#symbols",
             &["symbols"],
@@ -2251,7 +2251,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         let fixture = project_declaration_fixture("project-decl-route");
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "project/tests/cases/project/declFix.json",
             "default#declaration",
             &["declaration"],
@@ -2318,7 +2318,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         let fixture = project_diagnostic_fixture("project-diag-route");
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "project/tests/cases/project/diagFix.json",
             "default#diagnostics",
             &["diagnostics"],
@@ -2346,7 +2346,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         let fixture = project_trace_fixture("project-trace-missing", None);
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "project/tests/cases/project/traceFix.json",
             "default#trace",
             &["trace"],
@@ -2377,7 +2377,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         );
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "project/tests/cases/project/traceFix.json",
             "default#trace",
             &["trace"],
@@ -2431,7 +2431,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         };
         let request = compiler_lane_request(
             &verified.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "project/tests/cases/project/noInputFiles.json",
             "default#trace",
             &["trace"],
@@ -2481,7 +2481,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         };
         let request = compiler_lane_request(
             &verified.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "project/tests/cases/project/badJson.json",
             "default#trace",
             &["trace"],
@@ -2539,7 +2539,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         };
         let request = compiler_lane_request(
             &verified.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "project/tests/cases/project/compileFail.json",
             "default#trace",
             &["trace"],
@@ -2594,7 +2594,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         };
         let request = compiler_lane_request(
             &verified.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "project/tests/cases/project/unsafeInput.json",
             "default#trace",
             &["trace"],
@@ -2665,7 +2665,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
             load_bound_compiler_snapshot(&fixture.snapshot.root, &binding).expect("fast load");
         let request = compiler_lane_request(
             &loaded,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/scalarPin.ts",
             "default#types",
             &["types"],
@@ -2716,7 +2716,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         assert_eq!(error.code(), ErrorCode::Digest);
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/scalarPin.ts",
             "default#types",
             &["types"],
@@ -2745,7 +2745,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         .expect("tamper baseline");
         let request = compiler_lane_request(
             &fixture.snapshot,
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/scalarPin.ts",
             "default#types",
             &["types"],
@@ -2788,7 +2788,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
         let binding = LaneBinding::unbound(COMPILER_TEST_RUN_ID)
             .expect("run")
             .with_snapshot(
-                COMPILER_CATALOG,
+                TYPESCRIPT_RELEASE,
                 &fixture.snapshot.root,
                 &pin,
                 &index,
@@ -2813,7 +2813,7 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
             SCALAR_TYPES_BASELINE,
         );
         let key = crate::shard::ObligationKey::new(
-            COMPILER_CATALOG,
+            TYPESCRIPT_RELEASE,
             "compiler/tests/cases/compiler/scalarPin.ts",
             "default#types",
             ExecutionMode::Aot,

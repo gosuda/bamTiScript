@@ -9,10 +9,10 @@
 use crate::{
     ErrorCode, Result, VerificationError, fsync,
     schema::{
-        CATALOG_NAMES, Catalog, CatalogSource, MANIFEST_PATH, TYPESCRIPT_SUITE_SOURCE,
-        VerificationManifest, catalog_source_from_pin, encode_manifest, identifiers_sha256,
-        load_sources, parse_json, reject_duplicate_json_keys, required_source, sha256_hex,
-        validate_manifest,
+        CATALOG_NAMES, Catalog, CatalogSource, MANIFEST_PATH, TYPESCRIPT_RELEASE,
+        TYPESCRIPT_SUITE_SOURCE, VerificationManifest, catalog_source_from_pin, encode_manifest,
+        identifiers_sha256, load_sources, parse_json, reject_duplicate_json_keys, required_source,
+        sha256_hex, validate_manifest,
     },
 };
 use bamts_compiler::{
@@ -41,6 +41,7 @@ use std::{ops::ControlFlow, sync::Arc};
 const DEFAULT_CONFIGURATION: &str = "default";
 const CATALOG_INPUTS_PATH: &str = "verification/catalog-inputs.json";
 const LOCAL_CATALOG_NAMES: [&str; 3] = ["formal-quint", "formal-lean", "formal-redex"];
+const TYPESCRIPT_TESTS_ROOT: &str = "target/authority/typescript-7.0.2-tests";
 static MANIFEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const IDENTITY_SEPARATOR: char = '#';
 
@@ -514,18 +515,7 @@ pub struct ManifestRegeneration {
 /// Extracts one upstream logical catalog from its pinned materialized source.
 pub fn extract_catalog_cells(root: &Path, catalog: &str) -> Result<Vec<CatalogCell>> {
     match catalog {
-        "typescript-7.0.2" => extract_typescript_cells(
-            &root.join("target/authority/typescript-7.0.2-tests"),
-            catalog,
-        ),
-        "typescript-6.0.2" => extract_typescript_cells(
-            &root.join("target/authority/typescript-6.0.2-tests"),
-            catalog,
-        ),
-        "typescript-5.9.3" => extract_typescript_cells(
-            &root.join("target/authority/typescript-5.9.3-tests"),
-            catalog,
-        ),
+        TYPESCRIPT_RELEASE => extract_typescript_cells(&root.join(TYPESCRIPT_TESTS_ROOT)),
         "test262" => extract_test262_cells(&root.join("target/authority/test262"), catalog),
         _ => Err(VerificationError::new(
             ErrorCode::Usage,
@@ -534,11 +524,11 @@ pub fn extract_catalog_cells(root: &Path, catalog: &str) -> Result<Vec<CatalogCe
     }
 }
 
-pub fn extract_typescript_cells(root: &Path, authority: &str) -> Result<Vec<CatalogCell>> {
+pub fn extract_typescript_cells(root: &Path) -> Result<Vec<CatalogCell>> {
     let mut cells = Vec::new();
     extract_compiler_tree(
         root,
-        authority,
+        TYPESCRIPT_RELEASE,
         RunnerKind::Compiler,
         "tests/cases/compiler",
         PublicSurface::CompilerApi,
@@ -546,16 +536,26 @@ pub fn extract_typescript_cells(root: &Path, authority: &str) -> Result<Vec<Cata
     )?;
     extract_compiler_tree(
         root,
-        authority,
+        TYPESCRIPT_RELEASE,
         RunnerKind::Conformance,
         "tests/cases/conformance",
         PublicSurface::CompilerApi,
         &mut cells,
     )?;
-    extract_project_tree(root, authority, &mut cells)?;
-    extract_transpile_tree(root, authority, &mut cells)?;
-    extract_fourslash_tree(root, authority, "tests/cases/fourslash", &mut cells)?;
-    extract_fourslash_tree(root, authority, "tests/cases/fourslash/server", &mut cells)?;
+    extract_project_tree(root, TYPESCRIPT_RELEASE, &mut cells)?;
+    extract_transpile_tree(root, TYPESCRIPT_RELEASE, &mut cells)?;
+    extract_fourslash_tree(
+        root,
+        TYPESCRIPT_RELEASE,
+        "tests/cases/fourslash",
+        &mut cells,
+    )?;
+    extract_fourslash_tree(
+        root,
+        TYPESCRIPT_RELEASE,
+        "tests/cases/fourslash/server",
+        &mut cells,
+    )?;
     finalize_cells(cells)
 }
 
@@ -659,36 +659,17 @@ fn generate_manifest(root: &Path) -> Result<VerificationManifest> {
     let (sources, source_ledger_sha256) = load_sources(root)?;
     let mut catalogs = BTreeMap::new();
 
-    let typescript_catalogs = [
-        (
-            "typescript-7.0.2",
-            TYPESCRIPT_SUITE_SOURCE,
-            "target/authority/typescript-7.0.2-tests",
-        ),
-        (
-            "typescript-6.0.2",
-            "typescript-6.0-tests",
-            "target/authority/typescript-6.0.2-tests",
-        ),
-        (
-            "typescript-5.9.3",
-            "typescript-compat-tests",
-            "target/authority/typescript-5.9.3-tests",
-        ),
-    ];
-    for (id, source_name, relative_root) in typescript_catalogs {
-        let cells = extract_catalog_cells(root, id)?;
-        let extractor = json!({
-            "identity": "authority/runner/case#configuration#observable",
-            "kind": "typescript-logical-cell/v1",
-            "source_root": relative_root,
-        });
-        let source = catalog_source_from_pin(required_source(&sources, source_name)?);
-        insert_catalog(
-            &mut catalogs,
-            catalog_from_cells(id, extractor, source, &cells)?,
-        )?;
-    }
+    let cells = extract_catalog_cells(root, TYPESCRIPT_RELEASE)?;
+    let extractor = json!({
+        "identity": "authority/runner/case#configuration#observable",
+        "kind": "typescript-logical-cell/v1",
+        "source_root": TYPESCRIPT_TESTS_ROOT,
+    });
+    let source = catalog_source_from_pin(required_source(&sources, TYPESCRIPT_SUITE_SOURCE)?);
+    insert_catalog(
+        &mut catalogs,
+        catalog_from_cells(TYPESCRIPT_RELEASE, extractor, source, &cells)?,
+    )?;
 
     let test262_root = "target/authority/test262";
     let cells = extract_test262_cells(&root.join(test262_root), "test262")?;
@@ -1588,9 +1569,7 @@ fn compiler_observables(options: &BTreeMap<String, String>) -> BTreeSet<Observab
     observables
 }
 
-pub(crate) fn transpile_observables(
-    options: &BTreeMap<String, String>,
-) -> BTreeSet<ObservableKind> {
+fn transpile_observables(options: &BTreeMap<String, String>) -> BTreeSet<ObservableKind> {
     let mut observables = BTreeSet::new();
     if !option_is_true(options, "emitdeclarationonly") {
         observables.insert(ObservableKind::JavaScript);
@@ -1722,7 +1701,7 @@ fn read_text(path: &Path) -> Result<String> {
     Ok(crate::suite::decode_case_source(&bytes))
 }
 
-pub(crate) fn is_ts_source(path: &str) -> bool {
+fn is_ts_source(path: &str) -> bool {
     path.ends_with(".ts") || path.ends_with(".tsx")
 }
 
@@ -1738,7 +1717,7 @@ fn is_js_file(path: &str) -> bool {
     path.ends_with(".js")
 }
 
-pub(crate) fn is_transpile_file(path: &str) -> bool {
+fn is_transpile_file(path: &str) -> bool {
     extension(path).is_some_and(|ext| {
         matches!(
             ext,
@@ -1926,7 +1905,7 @@ mod tests {
     #[test]
     fn typescript_cells_are_logical_obligations() {
         let root = typescript_fixture();
-        let cells = extract_typescript_cells(&root, "typescript-7.0.2").unwrap();
+        let cells = extract_typescript_cells(&root).unwrap();
         assert!(!cells.is_empty());
         for cell in &cells {
             let identity = cell.rendered_identity();
@@ -1978,8 +1957,8 @@ mod tests {
     #[test]
     fn typescript_catalog_is_deterministic() {
         let root = typescript_fixture();
-        let first = extract_typescript_cells(&root, "typescript-7.0.2").unwrap();
-        let second = extract_typescript_cells(&root, "typescript-7.0.2").unwrap();
+        let first = extract_typescript_cells(&root).unwrap();
+        let second = extract_typescript_cells(&root).unwrap();
         assert_eq!(first, second);
         assert_eq!(
             catalog_sha256(&first).unwrap(),
@@ -2009,7 +1988,7 @@ mod tests {
     #[test]
     fn source_mutation_invalidates_catalog() {
         let root = typescript_fixture();
-        let original = extract_typescript_cells(&root, "typescript-7.0.2").unwrap();
+        let original = extract_typescript_cells(&root).unwrap();
         let original_sha = catalog_sha256(&original).unwrap();
         let path = root.join("catalog.json");
         write_catalog_json(
@@ -2024,7 +2003,7 @@ mod tests {
             "tests/cases/compiler/added.ts",
             "export const added = 1;\n",
         );
-        let added = extract_typescript_cells(&root, "typescript-7.0.2").unwrap();
+        let added = extract_typescript_cells(&root).unwrap();
         assert_ne!(catalog_sha256(&added).unwrap(), original_sha);
         assert_eq!(
             check_catalog_json(&path, "typescript-7.0.2", &added)
@@ -2035,7 +2014,7 @@ mod tests {
 
         fs::remove_file(root.join("tests/cases/compiler/added.ts")).unwrap();
         fs::remove_file(root.join("tests/cases/compiler/simple.ts")).unwrap();
-        let removed = extract_typescript_cells(&root, "typescript-7.0.2").unwrap();
+        let removed = extract_typescript_cells(&root).unwrap();
         assert_ne!(catalog_sha256(&removed).unwrap(), original_sha);
         assert!(cells_for(&removed, "tests/cases/compiler/simple.ts").is_empty());
 
@@ -2049,7 +2028,7 @@ mod tests {
             root.join("tests/cases/compiler/renamed.ts"),
         )
         .unwrap();
-        let renamed = extract_typescript_cells(&root, "typescript-7.0.2").unwrap();
+        let renamed = extract_typescript_cells(&root).unwrap();
         assert!(cells_for(&renamed, "tests/cases/compiler/simple.ts").is_empty());
         assert!(!cells_for(&renamed, "tests/cases/compiler/renamed.ts").is_empty());
         assert_ne!(catalog_sha256(&renamed).unwrap(), original_sha);
@@ -2058,7 +2037,7 @@ mod tests {
     #[test]
     fn classifies_fourslash_by_public_reachability() {
         let root = typescript_fixture();
-        let cells = extract_typescript_cells(&root, "typescript-7.0.2").unwrap();
+        let cells = extract_typescript_cells(&root).unwrap();
 
         let public_cells = cells_for(&cells, "tests/cases/fourslash/publicCompletions.ts");
         assert!(!public_cells.is_empty());
@@ -2117,7 +2096,7 @@ mod tests {
         "#;
         write_file(&root, call, active);
         write_file(&root, inert, lookalikes);
-        let cells = extract_typescript_cells(&root, "typescript-7.0.2").expect("extract");
+        let cells = extract_typescript_cells(&root).expect("extract");
         let actual = cells_for(&cells, call);
         assert_eq!(
             actual
@@ -2170,7 +2149,7 @@ mod tests {
             "test.getSemanticDiagnostics();",
         ] {
             write_file(&root, case, input);
-            let cells = extract_typescript_cells(&root, "typescript-7.0.2").expect("extract");
+            let cells = extract_typescript_cells(&root).expect("extract");
             let calls = cells_for(&cells, case);
             assert_eq!(calls.len(), 1, "{input}");
             assert_eq!(calls[0].observable, ObservableKind::Diagnostics, "{input}");
@@ -2199,8 +2178,7 @@ mod tests {
             "verify.something.noErrors();",
         ] {
             write_file(&root, "tests/cases/fourslash/unresolved.ts", input);
-            let error = extract_typescript_cells(&root, "typescript-7.0.2")
-                .expect_err("unresolved operation");
+            let error = extract_typescript_cells(&root).expect_err("unresolved operation");
             assert_eq!(error.code(), ErrorCode::Schema);
         }
     }
@@ -2242,9 +2220,7 @@ mod tests {
             "// @notARealFlag: true\nexport {};\n",
         );
         assert_eq!(
-            extract_typescript_cells(&root, "typescript-7.0.2")
-                .unwrap_err()
-                .code(),
+            extract_typescript_cells(&root).unwrap_err().code(),
             ErrorCode::Schema
         );
     }
@@ -2261,7 +2237,7 @@ mod tests {
     #[test]
     fn hash_is_newline_delimited_identities() {
         let root = typescript_fixture();
-        let cells = extract_typescript_cells(&root, "typescript-7.0.2").unwrap();
+        let cells = extract_typescript_cells(&root).unwrap();
         let mut hasher = Sha256::new();
         for cell in &cells {
             hasher.update(cell.rendered_identity().as_bytes());

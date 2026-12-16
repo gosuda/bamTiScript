@@ -15,14 +15,14 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     ErrorCode, Result, VerificationError,
-    corpus::{OracleLimits, OracleOutcome, ProcessGroup},
+    corpus::{OracleLimits, OracleOutcome},
     oracle_pins,
     oracles::{
         AuthorityProbe, NormalizationPolicy, PathPolicy, ProcessBoundary, ProcessInvocation,
@@ -171,7 +171,7 @@ pub enum ObservableKind {
 }
 
 impl ObservableKind {
-    pub(crate) fn as_artifact(self) -> Option<ArtifactKind> {
+    fn as_artifact(self) -> Option<ArtifactKind> {
         match self {
             Self::Diagnostics => None,
             Self::JavaScript => Some(ArtifactKind::JavaScript),
@@ -346,13 +346,6 @@ pub struct VirtualFile {
     pub text: String,
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct CaseProject {
-    pub files: Vec<VirtualFile>,
-    pub root_files: Vec<String>,
-    pub options: serde_json::Map<String, serde_json::Value>,
-}
-
 /// Public-API driver request. Both oracle and candidate receive this object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -392,7 +385,7 @@ pub struct ArtifactDigests {
 }
 
 impl ArtifactDigests {
-    pub(crate) fn table(&self, kind: ArtifactKind) -> Option<&BTreeMap<String, String>> {
+    fn table(&self, kind: ArtifactKind) -> Option<&BTreeMap<String, String>> {
         match kind {
             ArtifactKind::JavaScript => Some(&self.javascript),
             ArtifactKind::Declaration => Some(&self.declaration),
@@ -662,32 +655,21 @@ fn require_compiler_digest(digest: &str) -> Result<()> {
     Ok(())
 }
 
-impl ProcessBoundary for ProcessGroup {
-    fn invoke(&self, invocation: &ProcessInvocation) -> Result<OracleOutcome> {
-        self.run(
-            "TypeScript oracle",
-            std::process::Command::new(&invocation.program)
-                .current_dir(&invocation.cwd)
-                .args(&invocation.argv),
-            &invocation.environment,
-            &invocation.limits,
-        )
-    }
-}
-
 impl TypeScriptOracle {
     pub fn installed(root: &Path) -> Result<Self> {
-        Self::installed_in(root, ProcessGroup::Isolated)
-    }
-
-    pub(crate) fn installed_in(root: &Path, group: ProcessGroup) -> Result<Self> {
         let root = super::canonical_path(root)?;
         let pins = oracle_pins::verify_oracle_pins(&root)?;
         let compiler = compiler_pin()?.program(&root, &pins.compiler_commit)?;
         let driver = root.join("crates/bamts-verification/src/oracles/tsc_driver.mjs");
-        let node = crate::corpus::locate_node()?;
-        group.verify_node_version(&node)?;
-        Self::bind(Arc::new(group), node, driver, Some(compiler))
+        let node = crate::corpus::NodeOracle::discover(&root)?
+            .node()
+            .to_owned();
+        Self::bind(
+            Arc::new(super::CorpusProcessBoundary),
+            node,
+            driver,
+            Some(compiler),
+        )
     }
 
     /// Verifies version and digest through `probe`. Never searches `PATH` for `tsc`.
@@ -820,48 +802,9 @@ impl TypeScriptOracle {
                 "oracle request does not match the declared cell",
             ));
         }
-        self.run_driver(&plan.request.files, plan.cell.phase, &plan.request, None)
-    }
-
-    pub(crate) fn observe_project(
-        &self,
-        project: &CaseProject,
-        facet: ObservableKind,
-        deadline: Instant,
-    ) -> Result<OracleObservation> {
-        #[derive(Serialize)]
-        struct Request<'a> {
-            protocol: &'static str,
-            phase: CompilationPhase,
-            observables: [ObservableKind; 1],
-            #[serde(flatten)]
-            project: &'a CaseProject,
-        }
-
-        let request = Request {
-            protocol: PROTOCOL,
-            phase: CompilationPhase::Check,
-            observables: [facet],
-            project,
-        };
-        self.run_driver(&project.files, request.phase, &request, Some(deadline))
-    }
-
-    fn run_driver(
-        &self,
-        files: &[VirtualFile],
-        phase: CompilationPhase,
-        request: &impl Serialize,
-        deadline: Option<Instant>,
-    ) -> Result<OracleObservation> {
-        if deadline.is_some_and(|end| Instant::now() >= end) {
-            return Ok(OracleObservation {
-                kind: ObservationKind::TimedOut,
-            });
-        }
-        let project = self.materialize(files)?;
+        let project = self.materialize(&plan.request.files)?;
         let request_path = project.root.join(REQUEST_FILE);
-        let encoded = serde_json::to_vec(request).map_err(|error| {
+        let encoded = serde_json::to_vec(&plan.request).map_err(|error| {
             VerificationError::new(
                 ErrorCode::Json,
                 format!("cannot encode driver request: {error}"),
@@ -892,7 +835,7 @@ impl TypeScriptOracle {
         } else {
             project.root()
         };
-        let mut invocation = ProcessInvocation {
+        let invocation = ProcessInvocation {
             program: self.node.clone(),
             argv,
             cwd: cwd.to_owned(),
@@ -900,17 +843,9 @@ impl TypeScriptOracle {
             limits: self.limits,
         };
         self.verify_files()?;
-        if let Some(end) = deadline {
-            invocation.limits.timeout = end.saturating_duration_since(Instant::now());
-            if invocation.limits.timeout.is_zero() {
-                return Ok(OracleObservation {
-                    kind: ObservationKind::TimedOut,
-                });
-            }
-        }
         let outcome = self.process.invoke(&invocation)?;
         self.verify_files()?;
-        Ok(observation_from_outcome(outcome, phase))
+        Ok(observation_from_outcome(outcome, plan.cell.phase))
     }
 
     /// Compares two observations on the cell's declared observables.
@@ -1504,7 +1439,7 @@ pub mod tests {
             respond: Box::new(|_| panic!("process must not run for a rejected oracle")),
         });
         let wrong_version = ReportedAuthority {
-            version: "6.0.2".to_owned(),
+            version: "wrong-pin".to_owned(),
             digest: oracle_pins::host_compiler()
                 .expect("supported host")
                 .sha256

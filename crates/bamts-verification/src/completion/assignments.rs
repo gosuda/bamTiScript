@@ -53,7 +53,6 @@ struct Root {
 }
 
 const PRIMARY: Binding = Catalogs(&["typescript-7.0.2"]);
-const HISTORICAL: Binding = Catalogs(&["typescript-6.0.2", "typescript-5.9.3"]);
 const TEST262: Binding = Catalogs(&["test262"]);
 const FORMAL: Binding = Catalogs(&["formal-lean", "formal-quint", "formal-redex"]);
 
@@ -74,7 +73,7 @@ const ROOTS: &[Root] = &[
             ("B4", &[PRIMARY; 5]),
             ("B5", &[PRIMARY; 4]),
             ("B6", &[PRIMARY; 2]),
-            ("B7", &[PRIMARY, HISTORICAL]),
+            ("B7", &[PRIMARY; 2]),
         ],
     },
     Root {

@@ -2535,9 +2535,9 @@ fn for_init_suspending_binding_signals_refusal() {
 }
 
 /// B1: a suspending computed class key hoists out of the class
-/// IIFE in statement contexts - the arrow is a plain function and
-/// tsc 6.0.2 itself emits a SyntaxError for the in-IIFE form. The
-/// machine splits the hoisted key temp and the arrow stays clean.
+/// IIFE in statement contexts: the arrow is a plain function, so
+/// it cannot contain a `yield`. The machine splits the hoisted
+/// key temp and the arrow stays clean.
 #[test]
 fn class_computed_key_suspension_hoists_out_of_the_iife() {
     let out = emit_es5_clean(

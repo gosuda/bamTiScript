@@ -27,10 +27,8 @@ const VERIFIER: &str = "target/release/bamts-verification";
 const COMPILER: &str = "target/release/ts_lane_worker";
 const RUNTIME: &str = "target/release/runtime_lane_worker";
 const CONFORMANCE: &str = "target/release/ts_conformance";
-const RECEIPTS: [(&str, SuiteRunner); 9] = [
+const RECEIPTS: [(&str, SuiteRunner); 7] = [
     ("typescript-7.0.2", SuiteRunner::Compiler),
-    ("typescript-6.0.2", SuiteRunner::Compiler),
-    ("typescript-5.9.3", SuiteRunner::Compiler),
     ("test262", SuiteRunner::Interpreter),
     ("test262", SuiteRunner::Jit),
     ("test262", SuiteRunner::Aot),
@@ -254,7 +252,7 @@ impl Verification<'_> {
             || self.ledger.catalogs.len() != schema::CATALOG_NAMES.len()
         {
             return Err(invalid(
-                "release requires exactly the nine canonical catalog receipts",
+                "release requires exactly the canonical catalog receipts",
             ));
         }
         Ok(())

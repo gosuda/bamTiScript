@@ -1688,66 +1688,45 @@ fn corpus_stage_error(stage: CorpusStage, error: VerificationError) -> Verificat
     )
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ProcessGroup {
-    Isolated,
-    #[cfg(unix)]
-    Worker,
-}
-
 /// Verifies that `node` runs and reports exactly [`NODE_VERSION_OUTPUT`].
 pub fn verify_node_version(node: &Path) -> Result<()> {
-    ProcessGroup::Isolated.verify_node_version(node)
-}
-
-impl ProcessGroup {
-    pub(crate) fn for_worker() -> Self {
-        #[cfg(unix)]
-        if rustix::process::getpgrp() == rustix::process::getpid() {
-            return Self::Worker;
-        }
-        Self::Isolated
+    let limits = OracleLimits {
+        timeout: NODE_VERSION_TIMEOUT,
+        max_output_bytes: NODE_VERSION_OUTPUT_CAP,
+    };
+    let outcome = run_process(
+        "Node oracle",
+        node,
+        &env::temp_dir(),
+        &normalized_env(),
+        &[OsString::from("--version")],
+        &limits,
+    )?;
+    if outcome.timed_out {
+        return Err(VerificationError::new(
+            ErrorCode::ToolFailed,
+            format!("`{} --version` timed out", node.display()),
+        ));
     }
-
-    pub(crate) fn verify_node_version(self, node: &Path) -> Result<()> {
-        let limits = OracleLimits {
-            timeout: NODE_VERSION_TIMEOUT,
-            max_output_bytes: NODE_VERSION_OUTPUT_CAP,
-        };
-        let outcome = self.run(
-            "Node oracle",
-            Command::new(node)
-                .current_dir(env::temp_dir())
-                .arg("--version"),
-            &normalized_env(),
-            &limits,
-        )?;
-        if outcome.timed_out {
-            return Err(VerificationError::new(
-                ErrorCode::ToolFailed,
-                format!("`{} --version` timed out", node.display()),
-            ));
-        }
-        if outcome.exit_code != Some(0) {
-            return Err(VerificationError::new(
-                ErrorCode::ToolFailed,
-                format!(
-                    "`{} --version` exited with {:?}",
-                    node.display(),
-                    outcome.exit_code
-                ),
-            ));
-        }
-        let reported = String::from_utf8_lossy(&outcome.stdout);
-        let reported = reported.trim();
-        if reported != NODE_VERSION_OUTPUT {
-            return Err(VerificationError::new(
-                ErrorCode::ToolFailed,
-                format!("Node oracle reported `{reported}`, expected `{NODE_VERSION_OUTPUT}`"),
-            ));
-        }
-        Ok(())
+    if outcome.exit_code != Some(0) {
+        return Err(VerificationError::new(
+            ErrorCode::ToolFailed,
+            format!(
+                "`{} --version` exited with {:?}",
+                node.display(),
+                outcome.exit_code
+            ),
+        ));
     }
+    let reported = String::from_utf8_lossy(&outcome.stdout);
+    let reported = reported.trim();
+    if reported != NODE_VERSION_OUTPUT {
+        return Err(VerificationError::new(
+            ErrorCode::ToolFailed,
+            format!("Node oracle reported `{reported}`, expected `{NODE_VERSION_OUTPUT}`"),
+        ));
+    }
+    Ok(())
 }
 
 fn run_node(
@@ -1768,93 +1747,77 @@ pub(crate) fn run_process(
     args: &[OsString],
     limits: &OracleLimits,
 ) -> Result<OracleOutcome> {
-    ProcessGroup::Isolated.run(
-        label,
-        Command::new(program).current_dir(cwd).args(args),
-        environment,
-        limits,
-    )
-}
-
-impl ProcessGroup {
-    pub(crate) fn run(
-        self,
-        label: &str,
-        command: &mut Command,
-        environment: &[(String, String)],
-        limits: &OracleLimits,
-    ) -> Result<OracleOutcome> {
-        command.env_clear();
-        for (key, value) in environment {
-            command.env(key, value);
-        }
-        forward_host_runtime_env(command);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        if matches!(self, Self::Isolated) {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-
-        let mut child = command
-            .spawn()
-            .map_err(|error| spawn_error(label, Path::new(command.get_program()), &error))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| self.process_pipe_error(&mut child, label, "stdout"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| self.process_pipe_error(&mut child, label, "stderr"))?;
-        let cap = limits.max_output_bytes;
-        let readers = [drain_stream(stdout, cap), drain_stream(stderr, cap)];
-        let deadline = Instant::now() + limits.timeout;
-        wait_for_readers(&readers, deadline);
-        let (status, timed_out, [stdout, stderr]) =
-            self.wait_for_process_output(&mut child, label, readers, deadline)?;
-        let output = |stream: &str, result: Option<std::io::Result<(Vec<u8>, bool)>>| {
-            result
-                .transpose()
-                .map(Option::unwrap_or_default)
-                .map_err(|error| {
-                    VerificationError::new(
-                        ErrorCode::Io,
-                        format!("cannot read {label} {stream}: {error}"),
-                    )
-                })
-        };
-        let (stdout, stdout_truncated) = output("stdout", stdout)?;
-        let (stderr, stderr_truncated) = output("stderr", stderr)?;
-
-        Ok(OracleOutcome {
-            timed_out,
-            // A child the harness killed has no exit code of its own: Unix reports
-            // the signal, and Windows would report the 1 that `TerminateProcess` sets.
-            exit_code: if timed_out { None } else { status.code() },
-            signal: termination_signal(&status),
-            stdout,
-            stdout_truncated,
-            stderr,
-            stderr_truncated,
-            compile_stderr: Vec::new(),
-            compile_stderr_truncated: false,
-        })
+    let mut command = Command::new(program);
+    command
+        .current_dir(cwd)
+        .args(args)
+        .env_clear()
+        .envs(environment.iter().map(|(k, v)| (k, v)));
+    forward_host_runtime_env(&mut command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
     }
 
-    pub(crate) fn process_pipe_error(
-        self,
-        child: &mut Child,
-        label: &str,
-        stream: &str,
-    ) -> VerificationError {
-        match self.wait_for_process(child, label, Instant::now()) {
-            Ok(_) => pipe_error(label, stream),
-            Err(error) => error,
-        }
+    let mut child = command
+        .spawn()
+        .map_err(|error| spawn_error(label, program, &error))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| process_pipe_error(&mut child, label, "stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| process_pipe_error(&mut child, label, "stderr"))?;
+    let cap = limits.max_output_bytes;
+    let readers = [drain_stream(stdout, cap), drain_stream(stderr, cap)];
+    let deadline = Instant::now() + limits.timeout;
+    wait_for_readers(&readers, deadline);
+    let (status, timed_out, [stdout, stderr]) =
+        wait_for_process_output(&mut child, label, readers, deadline)?;
+    let output = |stream: &str, result: Option<std::io::Result<(Vec<u8>, bool)>>| {
+        result
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(|error| {
+                VerificationError::new(
+                    ErrorCode::Io,
+                    format!("cannot read {label} {stream}: {error}"),
+                )
+            })
+    };
+    let (stdout, stdout_truncated) = output("stdout", stdout)?;
+    let (stderr, stderr_truncated) = output("stderr", stderr)?;
+
+    Ok(OracleOutcome {
+        timed_out,
+        // A child the harness killed has no exit code of its own: Unix reports
+        // the signal, and Windows would report the 1 that `TerminateProcess` sets.
+        exit_code: if timed_out { None } else { status.code() },
+        signal: termination_signal(&status),
+        stdout,
+        stdout_truncated,
+        stderr,
+        stderr_truncated,
+        compile_stderr: Vec::new(),
+        compile_stderr_truncated: false,
+    })
+}
+
+pub(crate) fn process_pipe_error(
+    child: &mut Child,
+    label: &str,
+    stream: &str,
+) -> VerificationError {
+    match wait_for_process(child, label, Instant::now()) {
+        Ok(_) => pipe_error(label, stream),
+        Err(error) => error,
     }
 }
 
@@ -1877,73 +1840,63 @@ pub(crate) fn process_exited(child: &mut Child) -> std::io::Result<bool> {
     Ok(child.try_wait()?.is_some())
 }
 
-impl ProcessGroup {
-    fn wait_for_process(
-        self,
-        child: &mut Child,
-        label: &str,
-        deadline: Instant,
-    ) -> Result<(ExitStatus, bool)> {
-        let timed_out = loop {
-            if Instant::now() >= deadline {
-                break true;
+fn wait_for_process(
+    child: &mut Child,
+    label: &str,
+    deadline: Instant,
+) -> Result<(ExitStatus, bool)> {
+    let timed_out = loop {
+        if Instant::now() >= deadline {
+            break true;
+        }
+        if process_exited(child).map_err(|error| wait_error(label, error))? {
+            break false;
+        }
+        sleep_before_poll(deadline);
+    };
+    let termination = terminate_process_group(child, label);
+    let reap_deadline = Instant::now() + DRAIN_GRACE;
+    let reaped = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < reap_deadline => sleep_before_poll(reap_deadline),
+            Ok(None) => {
+                break Err(VerificationError::new(
+                    ErrorCode::ToolFailed,
+                    format!("cannot reap {label} after termination before the deadline"),
+                ));
             }
-            if process_exited(child).map_err(|error| wait_error(label, error))? {
-                break false;
-            }
-            sleep_before_poll(deadline);
-        };
-        let termination = match self {
-            Self::Isolated => terminate_process_group(child, label),
-            #[cfg(unix)]
-            Self::Worker if timed_out => child.kill().map_err(|error| wait_error(label, error)),
-            #[cfg(unix)]
-            Self::Worker => Ok(()),
-        };
-        let reap_deadline = Instant::now() + DRAIN_GRACE;
-        let reaped = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) if Instant::now() < reap_deadline => sleep_before_poll(reap_deadline),
-                Ok(None) => {
-                    break Err(VerificationError::new(
-                        ErrorCode::ToolFailed,
-                        format!("cannot reap {label} after termination before the deadline"),
-                    ));
-                }
-                Err(error) => break Err(wait_error(label, error)),
-            }
-        };
-        termination?;
-        Ok((reaped?, timed_out))
-    }
+            Err(error) => break Err(wait_error(label, error)),
+        }
+    };
+    termination?;
+    Ok((reaped?, timed_out))
+}
 
-    pub(crate) fn wait_for_process_output<T>(
-        self,
-        child: &mut Child,
-        label: &str,
-        readers: [thread::JoinHandle<T>; 2],
-        deadline: Instant,
-    ) -> Result<(ExitStatus, bool, [Option<T>; 2])> {
-        let exit = self.wait_for_process(child, label, deadline);
-        wait_for_readers(&readers, Instant::now().min(deadline) + DRAIN_GRACE);
-        let (status, timed_out) = exit?;
-        let collect = |reader: thread::JoinHandle<T>, stream: &str| {
-            if !reader.is_finished() {
-                return Ok(None);
-            }
-            reader
-                .join()
-                .map(Some)
-                .map_err(|_| thread_error(label, stream))
-        };
-        let [stdout, stderr] = readers;
-        Ok((
-            status,
-            timed_out,
-            [collect(stdout, "stdout")?, collect(stderr, "stderr")?],
-        ))
-    }
+pub(crate) fn wait_for_process_output<T>(
+    child: &mut Child,
+    label: &str,
+    readers: [thread::JoinHandle<T>; 2],
+    deadline: Instant,
+) -> Result<(ExitStatus, bool, [Option<T>; 2])> {
+    let exit = wait_for_process(child, label, deadline);
+    wait_for_readers(&readers, Instant::now().min(deadline) + DRAIN_GRACE);
+    let (status, timed_out) = exit?;
+    let collect = |reader: thread::JoinHandle<T>, stream: &str| {
+        if !reader.is_finished() {
+            return Ok(None);
+        }
+        reader
+            .join()
+            .map(Some)
+            .map_err(|_| thread_error(label, stream))
+    };
+    let [stdout, stderr] = readers;
+    Ok((
+        status,
+        timed_out,
+        [collect(stdout, "stdout")?, collect(stderr, "stderr")?],
+    ))
 }
 
 fn wait_for_readers<T>(readers: &[thread::JoinHandle<T>; 2], deadline: Instant) {
@@ -2056,7 +2009,7 @@ pub(crate) fn forward_host_runtime_env(command: &mut Command) {
 #[cfg(not(windows))]
 pub(crate) fn forward_host_runtime_env(_command: &mut Command) {}
 
-pub(crate) fn locate_node() -> Result<PathBuf> {
+fn locate_node() -> Result<PathBuf> {
     let path = env::var_os("PATH").ok_or_else(|| {
         VerificationError::new(
             ErrorCode::ToolMissing,

@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 const CATALOG: &str = "typescript-7.0.2";
 const INTERNAL: &str = "typescript-7.0.2/fourslash/tests/cases/fourslash/a.ts#default#parse";
 const PUBLIC: &str = "typescript-7.0.2/fourslash/tests/cases/fourslash/b.ts#default#diagnostics";
-const HISTORICAL: [&str; 2] = ["typescript-6.0.2", "typescript-5.9.3"];
 
 fn install_inputs(root: &Path) {
     let pins = include_bytes!("../../../../../vendor/sources.toml");
@@ -19,16 +18,12 @@ fn install_inputs(root: &Path) {
         fs::create_dir_all(root.join(path)).unwrap();
     }
     fs::write(root.join(schema::SOURCES_PATH), pins).unwrap();
-    for catalog in [CATALOG, HISTORICAL[0], HISTORICAL[1]] {
-        let cases = root.join(format!(
-            "target/authority/{catalog}-tests/tests/cases/fourslash"
-        ));
-        fs::create_dir_all(&cases).unwrap();
-        fs::write(cases.join("b.ts"), "//// const b = 2;\nverify.noErrors();").unwrap();
-        if catalog == CATALOG {
-            fs::write(cases.join("a.ts"), "//// const a = 1;\ngoTo.marker();").unwrap();
-        }
-    }
+    let cases = root.join(format!(
+        "target/authority/{CATALOG}-tests/tests/cases/fourslash"
+    ));
+    fs::create_dir_all(&cases).unwrap();
+    fs::write(cases.join("b.ts"), "//// const b = 2;\nverify.noErrors();").unwrap();
+    fs::write(cases.join("a.ts"), "//// const a = 1;\ngoTo.marker();").unwrap();
     let tests = root.join("target/authority/test262/test/built-ins/Array");
     fs::create_dir_all(&tests).unwrap();
     fs::write(tests.join("one.js"), "assert.sameValue([1].length, 1);").unwrap();
@@ -76,9 +71,6 @@ fn catalog_fixture() -> (Scratch, Value) {
         json!({"catalog":CATALOG,"id":format!("{CATALOG}:{INTERNAL}"),"state":"INAPPLICABLE_LANGUAGE_SERVICE","owner":"compiler","citation":"tests/cases/fourslash/a.ts","reason":"Internal fourslash DSL has no public operation.","matcher":INTERNAL}),
         json!({"catalog":CATALOG,"id":format!("{CATALOG}:{PUBLIC}"),"state":"PASS"}),
     ];
-    for id in HISTORICAL {
-        rows.push(json!({"catalog":id,"id":format!("{id}:{id}/fourslash/tests/cases/fourslash/b.ts#default#diagnostics"),"state":"PASS"}));
-    }
     rows.push(json!({"catalog":"test262","id":"test262:test262/test262/test/built-ins/Array/one.js#default#runtime","state":"PASS"}));
     rows.push(json!({"catalog":"test262","id":"test262:test262/test262/test/built-ins/Array/two.js#default#runtime","state":"PASS"}));
     let authority: Value = serde_json::from_slice(include_bytes!(
@@ -202,7 +194,7 @@ fn an_inconsistent_pass_names_the_offending_key_in_each_scope() {
     let (scratch, ledger) = catalog_fixture();
     let id = format!("{CATALOG}:{PUBLIC}");
     for (name, value) in [
-        ("catalog", HISTORICAL[0]),
+        ("catalog", "test262"),
         ("citation", "borrowed"),
         ("reason", ""),
         ("public_surface", "internal-harness"),
@@ -274,11 +266,10 @@ fn losing_one_key_fails_its_own_scope_and_product() {
 }
 
 #[test]
-fn unselected_catalog_state_does_not_change_selected_leaf_evidence() {
+fn unrelated_test262_state_does_not_change_compiler_evidence() {
     let (scratch, ledger) = catalog_fixture();
     let compiler = inspect(&scratch, &ledger, &CompletionScope::Root("compiler".into()));
-    let expected = [HISTORICAL[1], HISTORICAL[0], CATALOG]
-        .map(|id| CompletionFailure::MissingReceipt { id: id.into() });
+    let expected = [CATALOG].map(|id| CompletionFailure::MissingReceipt { id: id.into() });
     assert_eq!(compiler.failures, expected);
     let leaf = CompletionScope::Leaf("B1.1".into());
     let genuine = inspect(&scratch, &ledger, &leaf);
@@ -287,15 +278,53 @@ fn unselected_catalog_state_does_not_change_selected_leaf_evidence() {
         [CompletionFailure::MissingReceipt { id: CATALOG.into() }]
     );
     let mut blocked = ledger.clone();
-    blocked["rows"][2]["state"] = json!("BLOCKING_FAIL");
+    let test262_id = "test262:test262/test262/test/built-ins/Array/one.js#default#runtime";
+    let duplicate = {
+        let rows = blocked["rows"].as_array_mut().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|row| row["id"].as_str() == Some(test262_id))
+            .expect("declared test262 key");
+        row["state"] = json!("BLOCKING_FAIL");
+        row.clone()
+    };
     assert_eq!(inspect(&scratch, &blocked, &leaf), genuine);
-    let duplicate = blocked["rows"][2].clone();
+    assert_eq!(
+        inspect(
+            &scratch,
+            &blocked,
+            &CompletionScope::Root("compiler".into())
+        ),
+        compiler
+    );
+    for name in ["runtime", "product"] {
+        let report = inspect(&scratch, &blocked, &CompletionScope::Root(name.into()));
+        assert!(
+            !report.is_pass()
+                && report
+                    .failures
+                    .contains(&CompletionFailure::NonPassTerminal {
+                        obligation: test262_id.into(),
+                        state: "BLOCKING_FAIL".into()
+                    }),
+            "{report:?}"
+        );
+    }
     blocked["rows"].as_array_mut().unwrap().push(duplicate);
     assert_eq!(inspect(&scratch, &blocked, &leaf), genuine);
-    let affected = inspect(
-        &scratch,
-        &blocked,
-        &CompletionScope::Root("compiler".into()),
+    assert_eq!(
+        inspect(
+            &scratch,
+            &blocked,
+            &CompletionScope::Root("compiler".into())
+        ),
+        compiler
     );
-    rejection(&affected, ErrorCode::SetMismatch, "duplicate");
+    for name in ["runtime", "product"] {
+        rejection(
+            &inspect(&scratch, &blocked, &CompletionScope::Root(name.into())),
+            ErrorCode::SetMismatch,
+            "duplicate",
+        );
+    }
 }

@@ -358,7 +358,7 @@ fn push_directive_refs(comment: &str, refs: &mut Vec<String>) {
     }
 }
 
-pub(crate) fn directive_attributes(line: &str) -> Vec<(&str, &str, usize)> {
+fn directive_attributes(line: &str) -> Vec<(&str, &str, usize)> {
     let mut pairs = Vec::new();
     let Some(tag) = line.find("<reference") else {
         return pairs;

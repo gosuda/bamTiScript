@@ -22,17 +22,11 @@ pub const TYPESCRIPT_COMPILER_SOURCE: &str = "typescript-7-compiler";
 pub const TYPESCRIPT_SUITE_SOURCE: &str = "typescript-primary-tests";
 pub const TYPESCRIPT_NPM_INTEGRITY: &str =
     "8FYau96o3NKOhbjKi/qNvG/W5jhzxkbdm5sj9AbZ/5T5sWqn3hJgLfGx27sRKZWTvyzCP8dLRBTf5tBTSRVUNA==";
-pub const COMPAT_SOURCE: &str = "typescript-compat";
-pub const COMPAT_TESTS_SOURCE: &str = "typescript-compat-tests";
-pub const LEGACY_SOURCE: &str = "typescript-6.0";
-pub const LEGACY_TESTS_SOURCE: &str = "typescript-6.0-tests";
 
-pub const SOURCE_NAMES: [&str; 27] = [
+pub const SOURCE_NAMES: [&str; 23] = [
     "rust",
-    "typescript-primary",
-    "typescript-7-compiler",
-    "typescript-6.0",
-    "typescript-compat",
+    TYPESCRIPT_NPM_SOURCE,
+    TYPESCRIPT_COMPILER_SOURCE,
     "node-source",
     "node-headers",
     "libuv",
@@ -48,19 +42,15 @@ pub const SOURCE_NAMES: [&str; 27] = [
     "racket",
     "redex",
     "quint-connect",
-    "typescript-primary-tests",
-    "typescript-6.0-tests",
-    "typescript-compat-tests",
+    TYPESCRIPT_SUITE_SOURCE,
     "unicode-emoji-sequences",
     "unicode-emoji-zwj-sequences",
     "icu-properties",
     "icu-properties-data",
 ];
 
-pub const CATALOG_NAMES: [&str; 7] = [
-    "typescript-7.0.2",
-    "typescript-6.0.2",
-    "typescript-5.9.3",
+pub const CATALOG_NAMES: [&str; 5] = [
+    TYPESCRIPT_RELEASE,
     "test262",
     "formal-quint",
     "formal-lean",
@@ -447,9 +437,7 @@ pub fn required_source<'a>(
 
 pub fn upstream_source_name(catalog_id: &str) -> Option<&'static str> {
     match catalog_id {
-        "typescript-7.0.2" => Some(TYPESCRIPT_SUITE_SOURCE),
-        "typescript-6.0.2" => Some("typescript-6.0-tests"),
-        "typescript-5.9.3" => Some("typescript-compat-tests"),
+        TYPESCRIPT_RELEASE => Some(TYPESCRIPT_SUITE_SOURCE),
         "test262" => Some("test262"),
         _ => None,
     }

@@ -14,53 +14,37 @@ const FILE_FAMILIES = ["javascript", "declaration", "source_map", "build_info"];
 const MAX_OUTPUT = 1 << 20;
 const OPTIONS = new Map();
 
-function accept(names, valid) {
-  for (const name of names.trim().split(/\s+/)) {
-    const key = name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
-    const rule = { key, valid };
-    OPTIONS.set(name, rule).set(key, rule);
-  }
+function accept(name, key, valid) {
+  OPTIONS.set(name, { key, valid });
 }
 
 function choice(values) {
   const allowed = new Set(values.split(" "));
-  return (value) => typeof value === "string" && allowed.has(value.toLowerCase());
+  return (value) => typeof value === "string" && allowed.has(value);
 }
 
-function localPath(value) {
-  return typeof value === "string" && value.length > 0 && !value.startsWith("/")
-    && !/[\0\r\n\\:]|\$\{/.test(value)
-    && !value.split("/").some((part) => part !== "." && /[. ]$/.test(part));
-}
-
-accept(`strict no_implicit_any strict_null_checks always_strict declaration source_map declaration_map
-  no_emit no_lib skip_lib_check isolated_modules es_module_interop allow_js check_js incremental composite pretty
-  allowArbitraryExtensions allowImportingTsExtensions allowSyntheticDefaultImports allowUnreachableCode
-  allowUnusedLabels allowUmdGlobalAccess downlevelIteration emitBOM emitDeclarationOnly emitDecoratorMetadata erasableSyntaxOnly exactOptionalPropertyTypes
-  experimentalDecorators forceConsistentCasingInFileNames importHelpers inlineSourceMap inlineSources
-  isolatedDeclarations libReplacement noCheck noEmitHelpers noEmitOnError noErrorTruncation noFallthroughCasesInSwitch
-  noImplicitOverride noImplicitReturns noImplicitThis noPropertyAccessFromIndexSignature noResolve
-  noUncheckedIndexedAccess noUncheckedSideEffectImports noUnusedLocals noUnusedParameters preserveConstEnums
-  preserveSymlinks removeComments resolveJsonModule resolvePackageJsonExports resolvePackageJsonImports
-  rewriteRelativeImportExtensions skipDefaultLibCheck strictBindCallApply strictBuiltinIteratorReturn
-  strictFunctionTypes strictPropertyInitialization stripInternal traceResolution useDefineForClassFields
-  useUnknownInCatchVariables verbatimModuleSyntax`, (value) => typeof value === "boolean");
-accept("target", choice("es3 es5 es6 es2015 es2016 es2017 es2018 es2019 es2020 es2021 es2022 es2023 es2024 es2025 esnext"));
-accept("module", choice("none commonjs amd umd system es6 es2015 es2020 es2022 esnext node16 node18 node20 nodenext preserve"));
-accept("jsx", choice("preserve react react-native react-jsx react-jsxdev"));
-accept("module_resolution", choice("classic node node10 node16 nodenext bundler"));
-accept("moduleDetection", choice("auto legacy force"));
-accept("newLine", choice("lf crlf"));
-accept("outDir declarationDir rootDir sourceRoot mapRoot jsxImportSource baseUrl outFile", localPath);
-accept("paths", (value) => value !== null && typeof value === "object" && !Array.isArray(value)
-  && Object.entries(value).every(([key, targets]) => key.length > 0 && Array.isArray(targets) && targets.length > 0 && targets.every(localPath)));
-accept("tsBuildInfoFile", (value) => localPath(value) && value.endsWith(".tsbuildinfo"));
-accept("jsxFactory jsxFragmentFactory", (value) => typeof value === "string" && value.length > 0);
-accept("lib", (value) => Array.isArray(value) && value.every((name) => typeof name === "string" && /^[\w.]+$/.test(name)));
-accept("types typeRoots rootDirs", (value) => Array.isArray(value) && value.every(localPath));
-accept("customConditions moduleSuffixes", (value) => Array.isArray(value)
-  && value.every((item) => typeof item === "string" && !/[\0\r\n\\/:]/.test(item)));
-accept("maxNodeModuleJsDepth", (value) => Number.isSafeInteger(value) && value >= 0);
+const isBoolean = (value) => typeof value === "boolean";
+accept("strict", "strict", isBoolean);
+accept("no_implicit_any", "noImplicitAny", isBoolean);
+accept("strict_null_checks", "strictNullChecks", isBoolean);
+accept("always_strict", "alwaysStrict", isBoolean);
+accept("declaration", "declaration", isBoolean);
+accept("source_map", "sourceMap", isBoolean);
+accept("declaration_map", "declarationMap", isBoolean);
+accept("no_emit", "noEmit", isBoolean);
+accept("no_lib", "noLib", isBoolean);
+accept("skip_lib_check", "skipLibCheck", isBoolean);
+accept("isolated_modules", "isolatedModules", isBoolean);
+accept("es_module_interop", "esModuleInterop", isBoolean);
+accept("allow_js", "allowJs", isBoolean);
+accept("check_js", "checkJs", isBoolean);
+accept("incremental", "incremental", isBoolean);
+accept("composite", "composite", isBoolean);
+accept("pretty", "pretty", isBoolean);
+accept("target", "target", choice("es3 es5 es2015 es2016 es2017 es2018 es2019 es2020 es2021 es2022 es2023 es2024 es2025 esnext"));
+accept("module", "module", choice("none commonjs amd umd system es2015 es2020 es2022 esnext node16 node18 node20 nodenext preserve"));
+accept("jsx", "jsx", choice("preserve react react-native react-jsx react-jsxdev"));
+accept("module_resolution", "moduleResolution", choice("classic node10 node16 nodenext bundler"));
 
 function compilerOptions(options) {
   if (!options || typeof options !== "object" || Array.isArray(options)) {
@@ -109,7 +93,13 @@ async function projectFiles(cwd) {
 function projectPaths(requestName, files) {
   const sources = new Set();
   const folded = new Set([requestName.toLowerCase(), "tsconfig.json"]);
-  for (const { path, text } of files) {
+  for (const file of files) {
+    if (!file || typeof file !== "object" || Array.isArray(file)
+      || (Object.getPrototypeOf(file) !== Object.prototype && Object.getPrototypeOf(file) !== null)
+      || Object.keys(file).length !== 2 || !Object.hasOwn(file, "path") || !Object.hasOwn(file, "text")) {
+      throw new Error(`invalid or conflicting project file: ${file?.path}`);
+    }
+    const { path, text } = file;
     if (typeof path !== "string" || typeof text !== "string" || /[\0\r\n\\:]/.test(path)
       || path.split("/").some((part) => !part || part === "." || part === "..")
       || folded.has(path.toLowerCase())) {
@@ -119,14 +109,6 @@ function projectPaths(requestName, files) {
     folded.add(path.toLowerCase());
   }
   return { sources, folded };
-}
-
-function projectRoots(sources, roots = [...sources]) {
-  if (!Array.isArray(roots) || !roots.length || new Set(roots).size !== roots.length
-    || roots.some((path) => !sources.has(path))) {
-    throw new Error("invalid project roots");
-  }
-  return roots;
 }
 
 async function rejectAncestorPackages(cwd) {
@@ -148,13 +130,26 @@ async function prepareProject(requestPath) {
   const cwd = await realpath(dirname(resolve(requestPath)));
   const requestName = basename(requestPath);
   const request = JSON.parse(await readFile(requestPath, "utf8"));
+  if (!request || typeof request !== "object" || Array.isArray(request)) {
+    throw new Error("invalid TypeScript oracle request");
+  }
+  const expectedKeys = ["protocol", "phase", "files", "options", "observables"];
+  const actualKeys = Object.keys(request);
+  const extraKeys = actualKeys.filter((key) => !expectedKeys.includes(key));
+  const missingKeys = expectedKeys.filter((key) => !actualKeys.includes(key));
+  if (extraKeys.length || missingKeys.length) {
+    const details = [];
+    if (extraKeys.length) details.push(`unexpected keys: ${extraKeys.join(", ")}`);
+    if (missingKeys.length) details.push(`missing keys: ${missingKeys.join(", ")}`);
+    throw new Error(`invalid TypeScript oracle request: ${details.join("; ")}`);
+  }
   const { files, phase } = request;
   if (request.protocol !== PROTOCOL || !["parse", "check"].includes(phase)
     || !Array.isArray(files) || !files.length) throw new Error("invalid TypeScript oracle request");
   const declared = requestedArtifacts(request.observables);
   const options = compilerOptions(request.options);
   const { sources, folded } = projectPaths(requestName, files);
-  const roots = projectRoots(sources, request.root_files);
+  const roots = [...sources];
   const inputs = await projectFiles(cwd);
   if (!inputs.delete(requestName) || sources.symmetricDifference(inputs).size) {
     throw new Error("unexpected project files");
@@ -180,24 +175,20 @@ function checkOutput(path, { cwd, folded }) {
 
 function checkOutputs(path, project) {
   if (/\.d\.[cm]?ts$/i.test(path)) return;
-  const { cwd, options } = project;
+  const { options } = project;
   const source = /\.([cm]?)[jt]s(x?)$/i.exec(path);
   if (!source) throw new Error(`unsupported program input: ${path}`);
   const [, module, jsx] = source;
-  const local = relative(resolve(cwd, options.rootDir ?? "."), join(cwd, path));
-  if (!local || local.startsWith(`..${sep}`)) throw new Error("program input outside rootDir");
-  function output(directory, extension) {
-    const file = (directory ? join(directory, local) : path).slice(0, -source[0].length) + extension;
+  function output(extension) {
+    const file = path.slice(0, -source[0].length) + extension;
     checkOutput(file, project);
     return file;
   }
-  if (!options.emitDeclarationOnly) {
-    const suffix = jsx && options.jsx?.toLowerCase() === "preserve" ? "x" : "";
-    const js = output(options.outDir, `.${module}js${suffix}`);
-    if (options.sourceMap) checkOutput(`${js}.map`, project);
-  }
-  if (options.declaration || options.composite || options.declarationMap || options.emitDeclarationOnly) {
-    const declaration = output(options.declarationDir ?? options.outDir, `.d.${module}ts`);
+  const suffix = jsx && options.jsx === "preserve" ? "x" : "";
+  const js = output(`.${module}js${suffix}`);
+  if (options.sourceMap) checkOutput(`${js}.map`, project);
+  if (options.declaration || options.composite || options.declarationMap) {
+    const declaration = output(`.d.${module}ts`);
     if (options.declarationMap) checkOutput(`${declaration}.map`, project);
   }
 }
@@ -465,14 +456,11 @@ function traceLine(line, prefix) {
 
 async function runCompiler(project, tsserverPath) {
   const { cwd, config, declared, options } = project;
-  if (options.incremental || options.composite || options.tsBuildInfoFile) {
-    const info = join(cwd, "tsconfig.tsbuildinfo");
-    const root = resolve(cwd, options.rootDir ?? ".");
-    checkOutput(options.tsBuildInfoFile ?? (options.outDir ? join(options.outDir, relative(root, info)) : info), project);
+  if (options.incremental || options.composite) {
+    checkOutput(join(cwd, "tsconfig.tsbuildinfo"), project);
   }
   const args = ["--project", config, "--pretty", "false", "--listEmittedFiles"];
   if (declared.has("trace")) args.push("--traceResolution");
-  else if (options.traceResolution) args.push("--traceResolution", "false");
   let output;
   try {
     output = await promisify(execFile)(tsserverPath, args, { cwd, maxBuffer: MAX_OUTPUT });

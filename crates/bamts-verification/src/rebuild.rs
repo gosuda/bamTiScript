@@ -43,8 +43,8 @@ use crate::{
     evidence::{EvidenceReader, EvidenceRow, RunBinding, TerminalState},
     ledger_wiring::{self, FORMAL_CATALOGS},
     schema::{
-        MANIFEST_PATH, VerificationManifest, load_sources, parse_json, read_bytes, sha256_hex,
-        validate_manifest,
+        MANIFEST_PATH, TYPESCRIPT_RELEASE, VerificationManifest, load_sources, parse_json,
+        read_bytes, sha256_hex, validate_manifest,
     },
     shard::{ExecutionMode, ObligationKey},
     suite::completion::{current_run_bindings, logical_obligation, required_modes},
@@ -68,6 +68,10 @@ pub(crate) const RECEIPT_SET_DIRS: [&str; 5] = [
 ];
 
 pub(crate) const RELEASE_INDEX_PATH: &str = "verification/release/typescript-7.0.2.json";
+
+/// The only catalogs carrying classifications; decisions for any other
+/// catalog fail the slot lookup in `attach_classifications`.
+pub(crate) const CLASSIFIED_CATALOGS: [&str; 2] = [TYPESCRIPT_RELEASE, "test262"];
 
 pub(crate) fn release_index_kind(root: &Path) -> io::Result<Option<fs::FileType>> {
     let mut kind = match fs::metadata(root) {
@@ -511,12 +515,6 @@ impl ObligationIndex {
         &mut self,
         decisions: impl IntoIterator<Item = (String, ClassificationState, Option<LockedPolicy>)>,
     ) -> Result<()> {
-        const CLASSIFIED_CATALOGS: [&str; 4] = [
-            "typescript-7.0.2",
-            "typescript-6.0.2",
-            "typescript-5.9.3",
-            "test262",
-        ];
         for (identifier, state, policy) in decisions {
             let catalog = identifier.split('/').next().ok_or_else(|| {
                 VerificationError::new(
@@ -740,12 +738,7 @@ fn load_projection_inputs(root: &Path) -> Result<(ObligationIndex, String)> {
     index.bind_formal_proofs(root)?;
 
     let mut universes = BTreeMap::new();
-    for catalog in [
-        "typescript-7.0.2",
-        "typescript-6.0.2",
-        "typescript-5.9.3",
-        "test262",
-    ] {
+    for catalog in CLASSIFIED_CATALOGS {
         universes.insert(catalog.to_owned(), extract_catalog_cells(root, catalog)?);
     }
     index.attach_classifications(load_assignments(root, &universes)?.into_iter().map(
@@ -1485,13 +1478,9 @@ mod tests {
         BTreeMap::from([(CATALOG.to_owned(), binding())])
     }
 
-    const CATALOG_A: &str = "typescript-a";
-    const CATALOG_B: &str = "typescript-b";
+    const CATALOG_A: &str = "formal-lean";
+    const CATALOG_B: &str = "formal-quint";
     const THIRD: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-
-    fn catalog_identity(catalog: &str, index: usize) -> String {
-        format!("{catalog}/case-{index:04}.ts#default#diagnostics")
-    }
 
     fn multi_index(entries: &[(&str, &str)]) -> ObligationIndex {
         let row_ids = entries
@@ -1501,33 +1490,25 @@ mod tests {
         ObligationIndex::from_row_ids(&row_ids).expect("multi-catalog index")
     }
 
-    fn pass_row_for_catalog(catalog: &str, identity: &str) -> EvidenceRow {
-        EvidenceRow::new(
-            lane_key(catalog, identity, ExecutionMode::Aot),
-            vec!["bamts".to_owned()],
-            WorkingDirectoryPolicy::RepositoryRoot,
-            BTreeSet::from(["diagnostics".to_owned()]),
-            BTreeMap::from([("diagnostics".to_owned(), DIGEST.to_owned())]),
-            TerminalState::Pass,
-            1,
-            "receipt",
-        )
-        .expect("catalog row")
-    }
-
     fn run_binding(authority: &str, tree: &str) -> RunBinding {
         RunBinding::new(authority, tree, DIGEST, DIGEST, toolchain_pin()).expect("run binding")
     }
 
-    fn two_catalog_fixture() -> (
+    fn two_catalog_fixture(
+        root: &Path,
+    ) -> (
         ObligationIndex,
-        String,
-        String,
+        EvidenceRow,
+        EvidenceRow,
         BTreeMap<String, RunBinding>,
     ) {
-        let first = catalog_identity(CATALOG_A, 0);
-        let second = catalog_identity(CATALOG_B, 1);
-        let index = multi_index(&[(CATALOG_A, &first), (CATALOG_B, &second)]);
+        let mut rows = formal_proof_rows(root).into_iter();
+        let first = rows.next().expect("Lean proof");
+        let second = rows.next().expect("Quint proof");
+        let mut index = multi_index(&FORMAL_CASES[..2]);
+        index
+            .bind_formal_proofs(root)
+            .expect("named formal artifacts");
         let expected = BTreeMap::from([
             (CATALOG_A.to_owned(), run_binding(DIGEST, DIGEST)),
             (CATALOG_B.to_owned(), run_binding(OTHER, DIGEST)),
@@ -1920,7 +1901,7 @@ mod tests {
     #[test]
     fn accepts_distinct_current_authorities_per_catalog() {
         let root = scratch("two-catalog-accept");
-        let (index, first, second, expected) = two_catalog_fixture();
+        let (index, first, second, expected) = two_catalog_fixture(&root);
         assert_ne!(
             expected[CATALOG_A].authority_digest(),
             expected[CATALOG_B].authority_digest()
@@ -1929,16 +1910,8 @@ mod tests {
 
         let first_receipt = root.join("a.jsonl");
         let second_receipt = root.join("b.jsonl");
-        write_receipt(
-            &first_receipt,
-            &[pass_row_for_catalog(CATALOG_A, &first)],
-            expected[CATALOG_A].clone(),
-        );
-        write_receipt(
-            &second_receipt,
-            &[pass_row_for_catalog(CATALOG_B, &second)],
-            expected[CATALOG_B].clone(),
-        );
+        write_receipt(&first_receipt, &[first], expected[CATALOG_A].clone());
+        write_receipt(&second_receipt, &[second], expected[CATALOG_B].clone());
         let forward = project_with_bindings(
             &root,
             &index,
@@ -1970,19 +1943,11 @@ mod tests {
     #[test]
     fn rejects_authority_swapped_between_catalogs() {
         let root = scratch("authority-swapped");
-        let (index, first, second, expected) = two_catalog_fixture();
+        let (index, first, second, expected) = two_catalog_fixture(&root);
         let first_receipt = root.join("a.jsonl");
         let second_receipt = root.join("b.jsonl");
-        write_receipt(
-            &first_receipt,
-            &[pass_row_for_catalog(CATALOG_A, &first)],
-            expected[CATALOG_B].clone(),
-        );
-        write_receipt(
-            &second_receipt,
-            &[pass_row_for_catalog(CATALOG_B, &second)],
-            expected[CATALOG_A].clone(),
-        );
+        write_receipt(&first_receipt, &[first], expected[CATALOG_B].clone());
+        write_receipt(&second_receipt, &[second], expected[CATALOG_A].clone());
         let report = project_with_bindings(
             &root,
             &index,
@@ -2009,19 +1974,11 @@ mod tests {
     #[test]
     fn rejects_one_stale_catalog_authority() {
         let root = scratch("one-stale-authority");
-        let (index, first, second, expected) = two_catalog_fixture();
+        let (index, first, second, expected) = two_catalog_fixture(&root);
         let first_receipt = root.join("a.jsonl");
         let second_receipt = root.join("b.jsonl");
-        write_receipt(
-            &first_receipt,
-            &[pass_row_for_catalog(CATALOG_A, &first)],
-            expected[CATALOG_A].clone(),
-        );
-        write_receipt(
-            &second_receipt,
-            &[pass_row_for_catalog(CATALOG_B, &second)],
-            run_binding(THIRD, DIGEST),
-        );
+        write_receipt(&first_receipt, &[first], expected[CATALOG_A].clone());
+        write_receipt(&second_receipt, &[second], run_binding(THIRD, DIGEST));
         let report = project_with_bindings(
             &root,
             &index,
@@ -2043,19 +2000,11 @@ mod tests {
     #[test]
     fn rejects_shared_stale_global_run() {
         let root = scratch("shared-stale-global");
-        let (index, first, second, expected) = two_catalog_fixture();
+        let (index, first, second, expected) = two_catalog_fixture(&root);
         let first_receipt = root.join("a.jsonl");
         let second_receipt = root.join("b.jsonl");
-        write_receipt(
-            &first_receipt,
-            &[pass_row_for_catalog(CATALOG_A, &first)],
-            run_binding(DIGEST, OTHER),
-        );
-        write_receipt(
-            &second_receipt,
-            &[pass_row_for_catalog(CATALOG_B, &second)],
-            run_binding(OTHER, OTHER),
-        );
+        write_receipt(&first_receipt, &[first], run_binding(DIGEST, OTHER));
+        write_receipt(&second_receipt, &[second], run_binding(OTHER, OTHER));
         let report = project_with_bindings(
             &root,
             &index,
@@ -2082,19 +2031,11 @@ mod tests {
     #[test]
     fn rejects_mixed_run_across_catalogs() {
         let root = scratch("mixed-global-run");
-        let (index, first, second, expected) = two_catalog_fixture();
+        let (index, first, second, expected) = two_catalog_fixture(&root);
         let first_receipt = root.join("a.jsonl");
         let second_receipt = root.join("b.jsonl");
-        write_receipt(
-            &first_receipt,
-            &[pass_row_for_catalog(CATALOG_A, &first)],
-            expected[CATALOG_A].clone(),
-        );
-        write_receipt(
-            &second_receipt,
-            &[pass_row_for_catalog(CATALOG_B, &second)],
-            run_binding(OTHER, OTHER),
-        );
+        write_receipt(&first_receipt, &[first], expected[CATALOG_A].clone());
+        write_receipt(&second_receipt, &[second], run_binding(OTHER, OTHER));
         let report = project_with_bindings(
             &root,
             &index,
@@ -2116,16 +2057,9 @@ mod tests {
     #[test]
     fn rejects_mixed_catalog_rows_in_one_receipt() {
         let root = scratch("mixed-catalog-document");
-        let (index, first, second, expected) = two_catalog_fixture();
+        let (index, first, second, expected) = two_catalog_fixture(&root);
         let receipt = root.join("mixed.jsonl");
-        write_receipt(
-            &receipt,
-            &[
-                pass_row_for_catalog(CATALOG_A, &first),
-                pass_row_for_catalog(CATALOG_B, &second),
-            ],
-            expected[CATALOG_A].clone(),
-        );
+        write_receipt(&receipt, &[first, second], expected[CATALOG_A].clone());
         let report =
             project_with_bindings(&root, &index, &[receipt], &expected, RebuildMode::Write)
                 .expect("rejection report");
@@ -2140,9 +2074,8 @@ mod tests {
     #[test]
     fn rejects_unknown_catalog_before_binding_admission() {
         let root = scratch("unknown-catalog");
-        let identity = catalog_identity(CATALOG_A, 0);
-        let index = multi_index(&[(CATALOG_A, &identity)]);
-        let expected = BTreeMap::from([(CATALOG_A.to_owned(), run_binding(DIGEST, DIGEST))]);
+        let index = index_of(&[identity(0, "diagnostics")]);
+        let expected = expected_bindings();
         let foreign_catalog = "catalog-foreign";
         let foreign_key = ObligationKey::new(
             foreign_catalog,

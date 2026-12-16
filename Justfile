@@ -59,8 +59,6 @@ ci-accounting:
 authority:
     cargo run --locked -p bamts-verification -- source fetch typescript-7-compiler --dest target/authority/typescript-7.0.2
     cargo run --locked -p bamts-verification -- source fetch typescript-primary-tests --dest target/authority/typescript-7.0.2-tests
-    cargo run --locked -p bamts-verification -- source fetch typescript-6.0-tests --dest target/authority/typescript-6.0.2-tests
-    cargo run --locked -p bamts-verification -- source fetch typescript-compat-tests --dest target/authority/typescript-5.9.3-tests
     cargo run --locked -p bamts-verification -- source fetch test262 --dest target/authority/test262
 
 ci-catalog: authority
@@ -114,8 +112,6 @@ family-show family catalog="typescript-7.0.2" runner="compiler" receipt="":
     set -euo pipefail
     case "{{catalog}}" in
       typescript-7.0.2) root=target/authority/typescript-7.0.2-tests ;;
-      typescript-6.0.2) root=target/authority/typescript-6.0.2-tests ;;
-      typescript-5.9.3) root=target/authority/typescript-5.9.3-tests ;;
       test262) root=target/authority/test262 ;;
       *) echo "family-show: no authority tree is known for catalog {{catalog}}"; exit 1 ;;
     esac
@@ -149,8 +145,6 @@ status-report receipts="target/evidence-local/merged" out="target/evidence-local
 
 nightly: ci ci-accounting ci-formal
     just sweep typescript-7.0.2 compiler
-    just sweep typescript-6.0.2 compiler
-    just sweep typescript-5.9.3 compiler
     just sweep test262 interpreter
     just sweep test262 jit
     just sweep test262 aot
@@ -168,8 +162,6 @@ release-gate:
     just ci
     just ci-formal
     just sweep typescript-7.0.2 compiler
-    just sweep typescript-6.0.2 compiler
-    just sweep typescript-5.9.3 compiler
     just sweep test262 interpreter
     just sweep test262 jit
     just sweep test262 aot

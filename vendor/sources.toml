@@ -25,23 +25,6 @@ digest = "5ccb47dbb3f68cd0da58b71e6f445eee36a50bd3e9f9f330cc23a97b88500119"
 commit = "2bd066d87f5bafd315be9f40889d0a60b9e58e0b"
 
 [[source]]
-name = "typescript-6.0"
-pin = "6.0.2"
-url = "https://registry.npmjs.org/typescript/-/typescript-6.0.2.tgz"
-digest_algorithm = "sha512"
-digest = "bGdAIrZ0wiGDo5l8c++HWtbaNCWTS4UTv7RaTH/ThVIgjkveJt83m74bBHMJkuCbslY8ixgLBVZJIOiQlQTjfQ=="
-commit = "607a22a90d1a5a1b507ce01bb8cd7ec020f954e7"
-
-[[source]]
-name = "typescript-compat"
-pin = "5.9.3"
-url = "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz"
-digest_algorithm = "sha512"
-digest = "jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="
-commit = "c63de15a992d37f0d6cec03ac7631872838602cb"
-
-
-[[source]]
 name = "node-source"
 pin = "24.18.0"
 url = "https://nodejs.org/dist/v24.18.0/node-v24.18.0.tar.xz"
@@ -160,22 +143,6 @@ url = "https://github.com/microsoft/TypeScript/archive/4d4f005c8541e0255a9d87912
 digest_algorithm = "sha256"
 digest = "99cbcb9abf5308b15e90b991919b3f897918f5c19c13dce3a4d3cab618c64bf9"
 commit = "4d4f005c8541e0255a9d8791205fdce326e462bc"
-
-[[source]]
-name = "typescript-6.0-tests"
-pin = "607a22a90d1a5a1b507ce01bb8cd7ec020f954e7"
-url = "https://github.com/microsoft/TypeScript/archive/607a22a90d1a5a1b507ce01bb8cd7ec020f954e7.tar.gz"
-digest_algorithm = "sha256"
-digest = "d347e601db5282029f88fc6c8f5554153ac9a591aa1da22a2b93dee4a802713e"
-commit = "607a22a90d1a5a1b507ce01bb8cd7ec020f954e7"
-
-[[source]]
-name = "typescript-compat-tests"
-pin = "c63de15a992d37f0d6cec03ac7631872838602cb"
-url = "https://github.com/microsoft/TypeScript/archive/c63de15a992d37f0d6cec03ac7631872838602cb.tar.gz"
-digest_algorithm = "sha256"
-digest = "bfce164d0d86da62a2b79c2585a7e0fc08ff8d15ce9c87748a756de4960531e8"
-commit = "c63de15a992d37f0d6cec03ac7631872838602cb"
 
 [[source]]
 name = "unicode-emoji-sequences"
