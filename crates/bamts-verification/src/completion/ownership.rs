@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{CompletionFailure, Leaf, Program};
-use crate::rebuild::RELEASE_INDEX_PATH;
+use crate::rebuild::{RELEASE_INDEX_PATH, is_generated_run_output};
 
 pub(super) fn validate(root: &Path, program: &Program, failures: &mut Vec<CompletionFailure>) {
     let mut dirs = directory_requests(
@@ -26,7 +26,12 @@ pub(super) fn validate(root: &Path, program: &Program, failures: &mut Vec<Comple
         }
         for source in &leaf.owns {
             let start = files.len();
-            if expand(root, source, &mut dirs, &mut files).is_none() || files.len() == start {
+            if expand(root, source, &mut dirs, &mut files).is_none()
+                || files.len() == start
+                || files[start..]
+                    .iter()
+                    .any(|file| is_generated_run_output(file.as_bytes()))
+            {
                 files.truncate(start);
                 failures.push(CompletionFailure::OrphanOwnership {
                     leaf: leaf.id.clone(),

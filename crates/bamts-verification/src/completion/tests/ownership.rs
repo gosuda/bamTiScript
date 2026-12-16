@@ -207,3 +207,39 @@ fn distinct_declarations_cannot_own_the_same_expanded_file() {
         );
     }
 }
+
+#[test]
+fn generated_run_output_cannot_serve_as_owned_source() {
+    for declaration in [
+        "proof/completeness-ledger.json",
+        "proof/*.json",
+        "proof",
+        "verification/evidence/release/cases.jsonl",
+        "verification/evidence/release/*.jsonl",
+        "verification/evidence/release",
+    ] {
+        for sources in [&[declaration][..], &["src/x.rs", declaration][..]] {
+            let f = fixture("PASS", None);
+            fs::write(f.0.join("proof/source.rs"), "fn source() {}").unwrap();
+            fs::create_dir_all(f.0.join("verification/evidence/release")).unwrap();
+            fs::write(
+                f.0.join("verification/evidence/release/cases.jsonl"),
+                "{}\n",
+            )
+            .unwrap();
+            fs::write(
+                f.0.join("verification/evidence/release/source.rs"),
+                "fn source() {}",
+            )
+            .unwrap();
+            declare_owners(&f, sources, "owners/x2.rs");
+            assert_invalid_ownership(
+                &f,
+                CompletionFailure::OrphanOwnership {
+                    leaf: "B1.1".into(),
+                    path: declaration.into(),
+                },
+            );
+        }
+    }
+}
