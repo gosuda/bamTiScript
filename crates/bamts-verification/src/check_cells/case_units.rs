@@ -345,7 +345,7 @@ pub(super) fn shared_lib_refs(text: &str) -> Vec<String> {
 
 /// Every `/.lib/` target a `/// <reference ... />` comment names.
 fn push_directive_refs(comment: &str, refs: &mut Vec<String>) {
-    for (name, value) in directive_attributes(comment) {
+    for (name, value, _) in directive_attributes(comment) {
         if name != "path" {
             continue;
         }
@@ -358,8 +358,7 @@ fn push_directive_refs(comment: &str, refs: &mut Vec<String>) {
     }
 }
 
-/// Every `(name, value)` attribute of a `/// <reference ... />` directive.
-fn directive_attributes(line: &str) -> Vec<(&str, &str)> {
+fn directive_attributes(line: &str) -> Vec<(&str, &str, usize)> {
     let mut pairs = Vec::new();
     let Some(tag) = line.find("<reference") else {
         return pairs;
@@ -371,7 +370,8 @@ fn directive_attributes(line: &str) -> Vec<(&str, &str)> {
         let Some(value) = quoted_value(&mut rest) else {
             break;
         };
-        pairs.push((name, value));
+        let value_start = line.len() - rest.len() - value.len() - 1;
+        pairs.push((name, value, value_start));
     }
     pairs
 }

@@ -7,11 +7,13 @@ use std::{
 };
 
 use bamts_verification::{
+    completion::capture_candidate_scorecard,
     fixtures::{materialize_fixtures, verify_fixtures},
     perf::{
-        MeasureOptions, PerfError, Result, ScorecardOptions, bless_baseline, capture_scorecard,
-        check_baseline, compare, load_host, load_manifest, load_policy, load_result,
-        load_scorecard, measure, read_machine_fingerprint, validate_scorecard_on_machine,
+        MeasureOptions, PerfError, Result, Scorecard, ScorecardOptions, bless_baseline,
+        capture_scorecard, check_baseline, compare, load_host, load_manifest, load_policy,
+        load_result, load_scorecard, measure, read_machine_fingerprint,
+        validate_scorecard_on_machine,
     },
 };
 
@@ -39,7 +41,10 @@ enum Command {
         host_path: PathBuf,
         baseline_path: PathBuf,
     },
-    CaptureScorecard(ScorecardOptions),
+    CaptureScorecard {
+        options: ScorecardOptions,
+        capture: fn(&ScorecardOptions) -> Result<Scorecard>,
+    },
     CheckScorecard {
         host_path: PathBuf,
         scorecard_path: PathBuf,
@@ -119,8 +124,8 @@ fn run() -> Result<()> {
             check_baseline(&host_path, &baseline_path)?;
             println!("baseline_ok path={}", baseline_path.display());
         }
-        Command::CaptureScorecard(options) => {
-            let card = capture_scorecard(&options)?;
+        Command::CaptureScorecard { options, capture } => {
+            let card = capture(&options)?;
             println!(
                 "scorecard_captured comparator={} fixtures={} out={}",
                 card.comparator,
@@ -186,19 +191,23 @@ fn parse_command(mut arguments: impl Iterator<Item = OsString>) -> Result<Comman
                 },
             )
         }
-        "capture-scorecard" => parse_three_paths(
-            &mut arguments,
-            "capture-scorecard",
-            ["--host", "--manifest", "--out"],
-        )
-        .map(|[host_path, manifest_path, out_path]| {
-            Command::CaptureScorecard(ScorecardOptions {
-                host_path,
-                manifest_path,
-                out_path,
-                workspace_root: cwd,
+        "capture-scorecard" | "capture-candidate-scorecard" => {
+            let [host_path, manifest_path, out_path] =
+                parse_three_paths(&mut arguments, &command, ["--host", "--manifest", "--out"])?;
+            Ok(Command::CaptureScorecard {
+                options: ScorecardOptions {
+                    host_path,
+                    manifest_path,
+                    out_path,
+                    workspace_root: cwd,
+                },
+                capture: if command == "capture-scorecard" {
+                    capture_scorecard
+                } else {
+                    capture_candidate_scorecard
+                },
             })
-        }),
+        }
         "check-scorecard" => parse_check_scorecard(&mut arguments),
         _ if command.starts_with("--") => {
             Err(PerfError::usage(format!("unknown flag `{command}`")))

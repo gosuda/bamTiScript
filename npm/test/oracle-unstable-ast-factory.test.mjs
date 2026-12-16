@@ -1,6 +1,5 @@
-import assert from "node:assert/strict";
 import test from "node:test";
-import { NESTED_SOURCE, nonEmpty, pairByUniqueRange, pinnedAst, withVisited } from "./oracle-support.mjs";
+import { NESTED_SOURCE, comparison, nonEmpty, pairByUniqueRange, pinnedAst, withVisited } from "./oracle-support.mjs";
 
 const factory = await import("../bamti/unstable/ast/factory.js");
 const f = await import("typescript/unstable/ast/factory");
@@ -29,13 +28,16 @@ async function withUpdatable(fn) {
   });
 }
 
-test("package shape: the factory subpath declares exactly four operations (bamti package.json, not an oracle comparison)", () => {
-  assert.deepStrictEqual(Object.keys(factory).sort(), ["asNode", "createNode", "intoOwned", "updateNode"]);
+test("package shape: the factory subpath declares exactly four operations (bamti package.json, not an oracle comparison)", (t) => {
+  const compare = comparison(t, "exports");
+  const names = Object.keys(factory).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  compare(names, ["asNode", "createNode", "intoOwned", "updateNode"]);
 });
 
-test("factory.updateNode with the node's own range is original exactly when pinned update* with the same children returns its input", async () => {
+test("factory.updateNode with the node's own range is original exactly when pinned update* with the same children returns its input", async (t) => {
+  const compare = comparison(t, "same-children");
   await withUpdatable(async ({ session, pinned, bamti, updated }) => {
     const result = await factory.updateNode(session, { path: "a.ts", nodeId: bamti.id, changedId: CHANGE_ID, range: bamti.range });
-    assert.strictEqual(result.original, updated === pinned, pinnedAst.formatSyntaxKind(pinned.kind));
+    compare(result.original, updated === pinned, pinnedAst.formatSyntaxKind(pinned.kind));
   });
 });

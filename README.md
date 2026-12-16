@@ -1,116 +1,108 @@
 # bamTiScript
 
-[![CI](https://github.com/gosuda/bamTiScript/actions/workflows/ci.yml/badge.svg?branch=main)](.github/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+Check TypeScript, run it, or compile it to a native executable.
 
-[![Built with Depot](https://depot.dev/badges/built-with-depot.svg)](https://depot.dev?utm_source=gosuda)
+bamTiScript is a clean-room TypeScript compiler and JavaScript runtime written in Rust. Its `bamts` command accepts familiar `tsc` options. The main difference is what you get back: compile one file with `--outDir` and you get a program you can run directly.
 
-![bamTiScript compiler pipeline from TypeScript source through an abstract syntax tree and bytecode to native output](.github/social-preview.png)
+- **Status:** Pre-release. [TypeScript 7.0.2](package.json) is the reference for comparisons, not a claim of full compatibility.
+- **Platform:** The [source build](#install) below targets Linux x64. The native executable runs without a separate Node.js installation.
+- **Output:** Request [declarations or source maps](docs/reference/cli.md#output-options) to emit JavaScript instead of a native executable.
 
-bamTiScript is a pre-release clean-room TypeScript compiler and JavaScript runtime in Rust: it accepts the TypeScript 7.0.2 `tsc` argument model and, on Linux x64, compiles a source file to a native executable.
-
-## Status
-
-bamTiScript is for compiler and runtime developers evaluating an alternative TypeScript toolchain. It is not production software.
-
-- Workspace version `0.2.0` is pre-release. No stable package or release tag exists while any gate in `.outline/GATES.md` is open (`CHANGELOG.md`).
-- The working path today is a source build of the `bamts` CLI on Linux x64 (`docs/tutorials/quickstart.md`).
-- `bamti` and `bamti-cli` `0.1.0` are published to npm, but their platform binary packages are absent from the registry, so an npm install cannot start the tool. The `0.2.0` package manifests in `npm/` are unpublished.
-- TypeScript 7.0.2 is the compatibility oracle, not a completed compatibility claim. The project publishes no pass rate; diagnostic mapping is a classification, not a percentage ([docs/explanation/verification.md](docs/explanation/verification.md)).
-- The formal completeness ledger currently records every Quint, Lean, and Redex catalog row as `BLOCKING_FAIL` ([docs/explanation/verification.md](docs/explanation/verification.md)).
-
-## Example
+After [Install](#install) and [Quick start](#quick-start), run the same file two ways:
 
 ```bash
-cargo build --release -p bamts-cli   # writes target/release/bamts
-
-target/release/bamts --noEmit --pretty false --ignoreConfig hello.ts   # type-check only
-target/release/bamts --ignoreConfig hello.ts --outDir out              # writes ./out/hello
-./out/hello
+bamts --run --jit hello.ts
+# hello from bamts
+bamts --run --aot hello.ts
 # hello from bamts
 ```
 
-The `hello.ts` input is created in [Quick start](#quick-start).
+[Install](#install) · [Quick start](#quick-start) · [Features](#features) · [Usage](#usage) · [Configuration](#configuration) · [Development](#development) · [License](#license)
 
-## Why bamTiScript
+## Install
 
-- One `tsc`-compatible CLI: option names, `tsconfig.json`, `--project`, `--build`, response files, and exit-status classes match TypeScript 7.0.2 (`docs/reference/cli.md`).
-- Direct source-file compilation emits a native host executable through `--outDir` instead of JavaScript (`docs/reference/cli.md`).
-- Recognized compiler options without a native mapping fail closed with `TS5047` and exit status 5 rather than being silently ignored; unknown flags are rejected while parsing (`TS5023`, or `TS5025` with a suggestion) with exit status 1 (`docs/reference/cli.md`).
-- The runtime stores ECMAScript strings as exact UTF-16 code units, including lone surrogates (`docs/explanation/architecture.md`).
-- Interpreter, JIT, and AOT consume the same verified bytecode program (`docs/explanation/architecture.md`); the execution tier is selected with `bamts --run` plus `--jit`, `--aot`, or `--target <aot|jit>`.
-- The workspace defaults to `unsafe_code = "forbid"`, with documented exceptions in the codegen, native, FFI, and Node-API crates (`Cargo.toml`). This is a source policy, not an end-to-end memory-safety proof.
+Download the source from [the repository](https://github.com/gosuda/bamTiScript) using Code > Download ZIP. Extract it and open Bash in the extracted directory on Linux x64. You need Cargo, the [pinned Rust toolchain](rust-toolchain.toml) and a C compiler driver. The linker uses `cc` unless you set `CC`.
+
+```bash
+cargo build --locked --release -p bamts-cli
+export PATH="$PWD/target/release:$PATH"
+bamts --version
+```
+
+`Version 7.0.2` identifies the TypeScript command-line target. The [workspace version](Cargo.toml) is separate. Keep this shell open for the examples.
+
+Use the source build, not npm, for this guide. The published `bamti-cli` wrapper depends on a Linux x64 package that npm does not supply. In this checkout, [`bamti`](npm/bamti/package.json) declares a `tsc` command that runs through [`bamti-cli`](npm/bamti-cli/package.json). It requires a verified platform binary and does not fall back to the Node-API addon.
 
 ## Quick start
 
-Requirements: Linux x64, Rust 1.97.1 or later (`rust-toolchain.toml`), Cargo, and a C compiler driver (`$CC`, default `cc`).
+Create a file in a new directory, check it without writing output, then compile and run it:
 
 ```bash
-git clone https://github.com/gosuda/bamTiScript.git
-cd bamTiScript
-cargo build --release -p bamts-cli
-
+demo=$(mktemp -d)
+cd "$demo"
 cat > hello.ts <<'EOF'
 const message: string = "hello from bamts";
 process.stdout.write(`${message}\n`);
 EOF
-
-target/release/bamts --noEmit --pretty false --ignoreConfig hello.ts
-target/release/bamts --ignoreConfig hello.ts --outDir out
+bamts --ignoreConfig --noEmit --pretty false hello.ts
+bamts --ignoreConfig hello.ts --outDir out
 ./out/hello
+# hello from bamts
 ```
 
-Direct-file commands need `--ignoreConfig` here because the repository root
-holds a `tsconfig.json`, which they otherwise refuse with `TS5112`.
-The last command prints `hello from bamts`.
+A successful check prints nothing. Compiling with `--outDir out` creates `out/hello`, not `out/hello.js`.
 
-## Installation
+## Features
 
-The source build above is the only path that runs the current tree.
-
-- `cargo install --locked bamts-cli` installs `bamts` from crates.io, currently version `0.1.0`, which is older than the `0.2.0` source.
-- `npm install -g bamti-cli` installs the published `0.1.0` wrapper, but the platform packages it resolves (`bamti-cli-linux-x64` and the other four) are absent from the npm registry, so the CLI cannot start.
-- `npm install bamti` installs the `0.1.0` in-process Node interface; its native addon packages are likewise absent. The `0.2.0` manifests in `npm/` are not published.
+- Check a single file or a project and read [diagnostics](docs/reference/diagnostics.md) with UTF-16 source positions.
+- Run a program with just-in-time compilation (`--jit`) or ahead-of-time compilation (`--aot`). The [execution engines](docs/explanation/architecture.md) share verified bytecode.
+- Embed the compiler through the [Rust library](crates/bamts/src/lib.rs). The runtime implements a [subset of Node.js APIs](docs/explanation/architecture.md#5-host-capabilities-and-nodejs-interface).
 
 ## Usage
 
-```bash
-bamts --help                       # help (--help --all prints the same summary)
-bamts --version                    # reports Version 7.0.2
-bamts --init                       # write a recommended tsconfig.json
-bamts app.ts --outDir out          # native executable at out/app
-bamts --noEmit app.ts              # type-check only
-bamts                              # compile the tsconfig.json in this directory
-bamts --project ./tsconfig.json    # pick a configuration explicitly
-bamts --build                      # build a composite project
-```
-
-Direct compilation writes `<outDir>/<entrypoint-name>`; with `--declaration` or `--sourceMap` (and emit enabled) the same path emits JavaScript artifacts instead of a native executable. One source file is limited to 16 MiB and a session to 256 MiB (`BAMTS-R001`, `BAMTS-R002`). The `check`, `run`, `compile`, and `explain` subcommand forms are not public commands; programs run under the `bamts --run` flag documented above.
-
-## Documentation
-
-* [Quickstart guide](docs/tutorials/quickstart.md): step-by-step source build, type-check, and native executable emission.
-* [CLI reference](docs/reference/cli.md): supported flags, project and build modes, exit codes, and resource budgets.
-* [Diagnostics reference](docs/reference/diagnostics.md): diagnostic codes, output formats, UTF-16 column indexing, and error limits.
-* [Architecture](docs/explanation/architecture.md): component boundaries, pipeline, string representation, and safety policy.
-* [Verification](docs/explanation/verification.md): evidence model, conformance scope, and the limits of current claims.
-* [Compiler rules](crates/bamts-compiler/RULES.md): diagnostic lint and strictness rule catalog.
-* [UTF-16 string design](docs/solutions/architecture-patterns/exact-ecmascript-utf16-strings.md): the exact code-unit storage rules.
-* [Release runbook](docs/release/runbook.md): the completion gates a stable release must pass.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the pinned toolchain and the mandatory unpiped gates:
+To generate JavaScript, declarations and a source map for the same file:
 
 ```bash
-cargo fmt --all --check
-cargo check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+bamts --ignoreConfig hello.ts --declaration --sourceMap --outDir js
 ```
 
-Every commit implements one logical change and must compile.
+This writes `js/hello.js`, `js/hello.d.ts` and `js/hello.js.map`. It leaves `out/hello` in place.
+
+### Commands and options
+
+Run the project commands in a directory with a `tsconfig.json`. For `--build`, use a composite project.
+
+| Task | Command |
+|---|---|
+| Show compiler options | `bamts --help` |
+| Show execution options | `bamts --run --help` |
+| Check the current project | `bamts --noEmit` |
+| Compile a specific project | `bamts --project ./tsconfig.json` |
+| Build project references | `bamts --build` |
+
+The [CLI reference](docs/reference/cli.md) covers response files, unsupported options, exit codes and input limits.
+
+## Configuration
+
+Without explicit files, `bamts` looks for `tsconfig.json`. Use `bamts --init` to create one. It will not overwrite an existing file.
+
+If you name a source file in a directory that already has `tsconfig.json`, the compiler reports `TS5112`. Use `--ignoreConfig` for a direct file check or `--project` to use the configuration. Project mode emits JavaScript rather than a native executable.
+
+## Development
+
+From the demo directory, run `cd -` to return to the repository root. Put [Node.js 24.18.0](crates/bamts-cli/tests/README.md) and npm on `PATH`, then install the locked TypeScript package and run the CLI tests:
+
+```bash
+npm ci
+cargo test --locked -p bamts-cli
+```
+
+See [verification evidence](docs/explanation/verification.md) for what these checks establish. The [release runbook](docs/release/runbook.md) describes the additional evidence required for a stable release.
+
+### Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the required local checks and [continuous integration](docs/reference/ci.md) for the checks that run on a pull request. [Compiler rules](crates/bamts-compiler/RULES.md) and the [UTF-16 string design](docs/solutions/architecture-patterns/exact-ecmascript-utf16-strings.md) describe the contracts behind diagnostics and runtime strings.
 
 ## License
 
-Distributed under the [MIT License](LICENSE).
+[MIT](LICENSE)

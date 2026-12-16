@@ -29,8 +29,8 @@ use std::{
 use crate::{
     ErrorCode, Result, VerificationError,
     corpus::{
-        OracleLimits, forward_host_runtime_env, normalized_env, pipe_error, run_process,
-        spawn_error, terminate_process_group, termination_signal, thread_error, wait_error,
+        OracleLimits, forward_host_runtime_env, normalized_env, process_exited, process_pipe_error,
+        run_process, spawn_error, termination_signal, wait_error, wait_for_process_output,
     },
     evidence::{EvidenceRow, TerminalState, WorkingDirectoryPolicy},
     shard::{ObligationKey, require_token},
@@ -290,19 +290,6 @@ pub struct LaneRequest {
 }
 
 impl LaneRequest {
-    /// The same request for another key, keeping its run binding and identity.
-    pub fn with_key(&self, key: ObligationKey) -> Result<Self> {
-        Self::new(
-            self.binding.clone(),
-            self.request_id,
-            key,
-            self.observables.clone(),
-            self.argv.clone(),
-            self.working_directory,
-            self.timeout_ms,
-        )
-    }
-
     pub fn new(
         binding: LaneBinding,
         request_id: u64,
@@ -385,12 +372,6 @@ impl LaneRequest {
 pub enum LaneOutcome {
     Completed {
         artifacts: BTreeMap<String, String>,
-    },
-    /// Completed, with the result measured on another cell. Derives the same
-    /// row as [`Self::Completed`], and the row records `source`.
-    Reused {
-        artifacts: BTreeMap<String, String>,
-        source: String,
     },
     BlockingFail {
         detail: String,
@@ -644,9 +625,6 @@ const SERVING_LABEL: &str = "serving lane worker";
 /// How long a serving worker may take to exit after its input closes.
 const SERVING_STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// How often a serving worker that is stopping is asked whether it has exited.
-const SERVING_STOP_POLL: Duration = Duration::from_millis(5);
-
 /// How much of one output line of a serving worker the parent keeps. The protocol
 /// lines are far shorter, and the rest of the output is read only to be skipped.
 const SERVING_LINE_BYTES: usize = 4096;
@@ -755,15 +733,15 @@ impl ServingExecutor {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| pipe_error(SERVING_LABEL, "stdin"))?;
+            .ok_or_else(|| process_pipe_error(&mut child, SERVING_LABEL, "stdin"))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| pipe_error(SERVING_LABEL, "stdout"))?;
+            .ok_or_else(|| process_pipe_error(&mut child, SERVING_LABEL, "stdout"))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| pipe_error(SERVING_LABEL, "stderr"))?;
+            .ok_or_else(|| process_pipe_error(&mut child, SERVING_LABEL, "stderr"))?;
         let (sender, lines) = mpsc::channel();
         let line_reader = thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -811,20 +789,17 @@ impl ServingExecutor {
         let Some(mut worker) = self.worker.take() else {
             return Ok(());
         };
-        match worker.child.try_wait() {
-            Ok(None) => {
-                self.worker = Some(worker);
-                Ok(())
+        let probe = match process_exited(&mut worker.child) {
+            Ok(true) => return worker.retire(),
+            Ok(false) => Ok(()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => {
+                return Ok(());
             }
-            Ok(Some(_)) => {
-                worker.stop();
-                Ok(())
-            }
-            Err(error) => {
-                worker.stop();
-                Err(wait_error(SERVING_LABEL, error))
-            }
-        }
+            Err(error) => Err(error),
+        };
+        self.worker = Some(worker);
+        probe.map_err(|error| wait_error(SERVING_LABEL, error))
     }
 }
 
@@ -863,13 +838,28 @@ impl LaneExecutor for ServingExecutor {
             // The row of an answered request comes from its response alone.
             detail: String::new(),
         };
-        self.worker = Some(worker);
+        if matches!(
+            parse_response(result.response_body.as_deref()),
+            Ok(LaneResponse {
+                outcome: LaneOutcome::Timeout { .. },
+                ..
+            })
+        ) {
+            if let Err(error) = worker.retire() {
+                eprintln!("{error}");
+            }
+        } else {
+            self.worker = Some(worker);
+        }
         Ok(result)
     }
 }
 
 impl Drop for ServingExecutor {
     fn drop(&mut self) {
+        if let Err(error) = self.retire_exited_worker() {
+            eprintln!("{error}");
+        }
         if let Some(worker) = self.worker.take() {
             worker.stop();
         }
@@ -898,12 +888,24 @@ struct ServingWorker {
 }
 
 impl ServingWorker {
+    fn retire(mut self) -> Result<()> {
+        wait_for_process_output(&mut self.child, SERVING_LABEL, self.readers, Instant::now())?;
+        Ok(())
+    }
+
     /// Waits for a line that `expected` accepts. Other lines are output of the
     /// work itself, which a one-request worker also prints and nobody reads.
     fn await_line(&self, expected: impl Fn(&str) -> bool, deadline: Instant) -> Heard {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
+            if left.is_zero() {
+                return Heard::Late;
+            }
+            let received = self.lines.recv_timeout(left);
+            if Instant::now() >= deadline {
+                return Heard::Late;
+            }
+            match received {
                 Ok(line) if expected(&line) => return Heard::Line,
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return Heard::Late,
@@ -931,43 +933,13 @@ impl ServingWorker {
         response_path: &Path,
         started: Instant,
     ) -> Result<LaneProcessResult> {
-        let mut timed_out = heard == Heard::Late;
-        // A worker whose output ended is exiting, and it has to exit by the deadline.
-        while !timed_out
-            && self
-                .child
-                .try_wait()
-                .map_err(|error| wait_error(SERVING_LABEL, error))?
-                .is_none()
-        {
-            if Instant::now() >= deadline {
-                timed_out = true;
-            } else {
-                thread::sleep(SERVING_STOP_POLL);
-            }
-        }
-        let termination_error = if timed_out {
-            terminate_process_group(&mut self.child, SERVING_LABEL).err()
+        let deadline = if heard == Heard::Late {
+            Instant::now()
         } else {
-            None
+            deadline
         };
-        let status = self
-            .child
-            .wait()
-            .map_err(|error| wait_error(SERVING_LABEL, error))?;
-        drop(self.stdin);
-        if readers_ended(&mut self.child, &self.readers) {
-            let [line_reader, stderr_reader] = self.readers;
-            line_reader
-                .join()
-                .map_err(|_| thread_error(SERVING_LABEL, "stdout"))?;
-            stderr_reader
-                .join()
-                .map_err(|_| thread_error(SERVING_LABEL, "stderr"))?;
-        }
-        if let Some(error) = termination_error {
-            return Err(error);
-        }
+        let (status, timed_out, _) =
+            wait_for_process_output(&mut self.child, SERVING_LABEL, self.readers, deadline)?;
         let observation = if timed_out {
             ProcessObservation::TimedOut
         } else if let Some(number) = termination_signal(&status) {
@@ -993,47 +965,12 @@ impl ServingWorker {
     fn stop(mut self) {
         drop(self.stdin);
         let deadline = Instant::now() + SERVING_STOP_GRACE;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => thread::sleep(SERVING_STOP_POLL),
-                _ => {
-                    let _ = terminate_process_group(&mut self.child, SERVING_LABEL);
-                    let _ = self.child.wait();
-                    break;
-                }
-            }
-        }
-        if readers_ended(&mut self.child, &self.readers) {
-            for reader in self.readers {
-                let _ = reader.join();
-            }
+        if let Err(error) =
+            wait_for_process_output(&mut self.child, SERVING_LABEL, self.readers, deadline)
+        {
+            eprintln!("{error}");
         }
     }
-}
-
-/// Whether the threads that read the output of an exited worker ended. They end
-/// when nothing holds the pipes, and a child that the worker left can hold them for
-/// as long as it runs. So on Unix the process group of the worker is terminated after
-/// [`SERVING_STOP_GRACE`]. Windows has no such group, so this reaches only the worker
-/// that already exited. A holder that survives costs its thread and not the run: the
-/// thread stays blocked until the holder exits, and nothing waits for it.
-fn readers_ended(child: &mut Child, readers: &[JoinHandle<()>; 2]) -> bool {
-    let ended_in_time = || {
-        let deadline = Instant::now() + SERVING_STOP_GRACE;
-        while !readers.iter().all(JoinHandle::is_finished) {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(SERVING_STOP_POLL);
-        }
-        true
-    };
-    if ended_in_time() {
-        return true;
-    }
-    let _ = terminate_process_group(child, SERVING_LABEL);
-    ended_in_time()
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -1113,7 +1050,6 @@ fn parse_response(body: Option<&[u8]>) -> std::result::Result<LaneResponse, Stri
 fn derive_pass(
     request: &LaneRequest,
     artifacts: BTreeMap<String, String>,
-    detail: String,
 ) -> (TerminalState, BTreeMap<String, String>, String) {
     let declared = request.observables();
     let observed: BTreeSet<String> = artifacts.keys().cloned().collect();
@@ -1127,7 +1063,7 @@ fn derive_pass(
             ),
         );
     }
-    (TerminalState::Pass, artifacts, detail)
+    (TerminalState::Pass, artifacts, String::new())
 }
 
 fn derive_from_response(
@@ -1164,10 +1100,7 @@ fn derive_from_response(
         );
     }
     match response.outcome {
-        LaneOutcome::Completed { artifacts } => derive_pass(request, artifacts, String::new()),
-        LaneOutcome::Reused { artifacts, source } => {
-            derive_pass(request, artifacts, format!("reused {source}"))
-        }
+        LaneOutcome::Completed { artifacts } => derive_pass(request, artifacts),
         LaneOutcome::BlockingFail { detail } => {
             (TerminalState::BlockingFail, BTreeMap::new(), detail)
         }
@@ -1200,12 +1133,7 @@ fn derive_from_response(
 
 fn ignore_pass_attempt(body: Option<&[u8]>, cause: &str) -> String {
     match parse_response(body) {
-        Ok(response)
-            if matches!(
-                response.outcome(),
-                LaneOutcome::Completed { .. } | LaneOutcome::Reused { .. }
-            ) =>
-        {
+        Ok(response) if matches!(response.outcome(), LaneOutcome::Completed { .. }) => {
             format!("{cause}: ignoring completed/PASS attempt from a failed worker")
         }
         _ => cause.to_string(),
@@ -1353,51 +1281,18 @@ mod tests {
         }
     }
 
-    fn reused(
-        observation: ProcessObservation,
-        key: &ObligationKey,
-        artifacts: BTreeMap<String, String>,
-    ) -> LaneProcessResult {
-        let outcome = LaneOutcome::Reused {
-            artifacts,
-            source: "a twin cell".to_owned(),
-        };
-        let response =
-            LaneResponse::new(test_binding(), 7, key.clone(), outcome).expect("response");
-        LaneProcessResult {
-            observation,
-            response_body: Some(serde_json::to_vec(&response).expect("encode")),
-            duration_ms: 3,
-            detail: String::new(),
-        }
-    }
-
     #[test]
-    fn a_reused_result_passes_and_its_row_names_the_source() {
-        let good_key = key(ExecutionMode::Aot, "x86_64-unknown-linux-gnu", "case-0001");
-        let request = request(7, good_key.clone());
-        let exited = ProcessObservation::Exited { code: 0 };
-
-        let row =
-            derive_row(&request, reused(exited.clone(), &good_key, stdout_ok())).expect("derive");
-        assert_eq!(row.state(), TerminalState::Pass);
-        assert_eq!(row.detail(), "reused a twin cell");
-
-        let row = derive_row(&request, reused(exited, &good_key, BTreeMap::new())).expect("derive");
-        assert_eq!(
-            row.state(),
-            TerminalState::ProtocolError,
-            "observables still bind"
-        );
-
-        let late = reused(ProcessObservation::TimedOut, &good_key, stdout_ok());
-        let row = derive_row(&request, late).expect("derive");
-        assert_eq!(
-            row.state(),
-            TerminalState::Timeout,
-            "a late pass is not a pass"
-        );
-        assert!(row.detail().contains("ignoring"), "{}", row.detail());
+    fn another_cells_artifacts_cannot_earn_a_pass() {
+        let key = key(ExecutionMode::Aot, "x86_64-unknown-linux-gnu", "case-0001");
+        let mut process = success(7, &key);
+        let mut response: serde_json::Value =
+            serde_json::from_slice(process.response_body.as_deref().unwrap()).unwrap();
+        response["outcome"]["type"] = "reused".into();
+        response["outcome"]["source"] = "case-0002".into();
+        process.response_body = Some(serde_json::to_vec(&response).unwrap());
+        let row = derive_row(&request(7, key), process).expect("classified outcome");
+        assert_eq!(row.state(), TerminalState::ProtocolError);
+        assert!(row.artifacts().is_empty());
     }
 
     #[test]
@@ -1801,6 +1696,183 @@ mod tests {
         assert_eq!(started, 1);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn holder_is_live(leader: &str, holder: &str, deadline: Instant) -> bool {
+        let runner_and_holder = format!("{},{holder}", std::process::id());
+        let select_pids = if cfg!(target_os = "linux") {
+            "-q"
+        } else {
+            "-p"
+        };
+        let mut child = Command::new("/bin/ps")
+            .args([select_pids, &runner_and_holder])
+            .args(["-o", "pid=", "-o", "pgid=", "-o", "state="])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("inspect holder");
+        while child.try_wait().expect("ps status").is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().expect("reap ps");
+                panic!("holder inspection exceeded the deadline");
+            }
+            thread::yield_now();
+        }
+        let ps = child.wait_with_output().expect("process table");
+        assert!(ps.status.success(), "{ps:?}");
+        std::str::from_utf8(&ps.stdout)
+            .expect("process group and state")
+            .lines()
+            .any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some(holder)
+                    && fields.next() == Some(leader)
+                    && !fields.next().expect("state").starts_with('Z')
+            })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn replacing_an_idle_worker_kills_its_pipe_holder_before_stdin_eof() {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        let scratch = scratch_dir("serving-idle-holder");
+        let (program, args) = ready_worker(&format!(
+            r#"exec /bin/bash -c '
+                IFS= read -r -t 4 request || exit 2
+                if [[ -f pids ]]; then exit 3; fi
+                exec 3<&0
+                (
+                    : > waiting
+                    IFS= read -r -t 4 extra
+                    echo "$?" > read-status
+                ) <&3 &
+                echo "$$ $!" > pids
+                echo "{LANE_WORKER_DONE} 1"
+                while [[ ! -f idle ]]; do (( SECONDS < 4 )) || exit 2; done
+                exit 9
+            '"#
+        ));
+        let mut executor = ServingExecutor::new(program, args, &scratch, &scratch);
+        let mode = ExecutionMode::Interpreter;
+        let platform = "x86_64-unknown-linux-gnu";
+        let first = executor
+            .run(&request(1, key(mode, platform, "case-first")))
+            .expect("first");
+        assert_eq!(first.observation, ProcessObservation::Answered);
+        fs::write(scratch.join("idle"), []).expect("release idle worker");
+
+        let pids = fs::read_to_string(scratch.join("pids")).expect("worker and holder PIDs");
+        let (leader, holder) = pids.trim().split_once(' ').expect("two PIDs");
+        let pid = Pid::from_raw(leader.parse().expect("leader PID")).expect("positive PID");
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        let waiting = scratch.join("waiting");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "idle worker did not leave a reader"
+            );
+            if let Some(status) = waitid(WaitId::Pid(pid), options).expect("observe idle exit")
+                && waiting.try_exists().expect("waiting marker")
+            {
+                assert_eq!(status.exit_status(), Some(9));
+                break;
+            }
+            thread::yield_now();
+        }
+
+        assert!(
+            holder_is_live(leader, holder, deadline),
+            "no live reader in the exited worker's group"
+        );
+
+        let second = request(2, key(mode, platform, "case-second"));
+        let limit = Duration::from_millis(second.timeout_ms());
+        let started = Instant::now();
+        let result = executor.run(&second);
+        while started.elapsed() < limit && holder_is_live(leader, holder, started + limit) {
+            thread::yield_now();
+        }
+        let elapsed = started.elapsed();
+        let read_status = fs::read_to_string(scratch.join("read-status"));
+        drop(executor);
+        fs::remove_dir_all(&scratch).expect("remove scratch");
+
+        assert_eq!(
+            result.expect("replacement").observation,
+            ProcessObservation::Exited { code: 3 }
+        );
+        assert!(
+            elapsed < limit,
+            "replacement or retirement took {elapsed:?}"
+        );
+        assert_eq!(
+            read_status
+                .expect_err("old reader received input (0), EOF (1), or timed out")
+                .kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn assert_serving_exit_before_eof(case: &str, stderr_redirect: &str) {
+        let directory = crate::suite::TempDir::new(case).expect("worker scratch");
+        let scratch = directory.path();
+        let (program, args) = ready_worker(&format!(
+            r#"exec /bin/bash -c '
+                IFS= read -r -t 4 request || exit 2
+                exec 3<&0
+                (
+                    exec 3<&- >/dev/null {stderr_redirect}
+                    : > waiting
+                    IFS= read -r -t 4 extra
+                    echo "$?" > read-status
+                ) <&3 &
+                echo "$$ $!" > pids
+                while [[ ! -f waiting ]]; do (( SECONDS < 4 )) || exit 2; done
+                exit 9
+            '"#
+        ));
+        let mut executor = ServingExecutor::new(program, args, scratch, scratch);
+        let item = key(ExecutionMode::Interpreter, "x86_64-unknown-linux-gnu", case);
+        let request = request(1, item);
+        let result = executor.run(&request).expect("run");
+        assert_eq!(result.observation, ProcessObservation::Exited { code: 9 });
+
+        let pids = fs::read_to_string(scratch.join("pids")).expect("worker and holder PIDs");
+        let (leader, holder) = pids.trim().split_once(' ').expect("two PIDs");
+        let deadline = Instant::now() + Duration::from_millis(request.timeout_ms());
+        while Instant::now() < deadline && holder_is_live(leader, holder, deadline) {
+            thread::yield_now();
+        }
+        let reader_exited = Instant::now() < deadline;
+        let waiting = scratch.join("waiting").is_file();
+        let read_status = fs::read_to_string(scratch.join("read-status"));
+        drop(executor);
+
+        assert!(waiting, "reader did not start: {result:?}");
+        assert!(reader_exited, "worker left its stdin reader running");
+        assert_eq!(
+            read_status
+                .expect_err("reader received input (0), EOF (1), or timed out")
+                .kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_serving_exit_kills_the_stdin_only_reader_before_eof() {
+        assert_serving_exit_before_eof("serving-inherited-stdin", "2>/dev/null");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_serving_exit_kills_the_stderr_holder_before_eof_without_timing_out() {
+        assert_serving_exit_before_eof("serving-inherited-stderr", "");
+    }
+
     #[test]
     fn a_serving_worker_that_misses_the_deadline_is_terminated_and_times_out() {
         let scratch = scratch_dir("serving-timeout");
@@ -1831,6 +1903,128 @@ mod tests {
         assert_eq!(result.observation, ProcessObservation::TimedOut);
         let row = derive_row(&request, result).expect("row");
         assert_eq!(row.state(), TerminalState::Timeout);
+    }
+
+    #[cfg(unix)]
+    fn assert_serving_timeout_before_eof(case: &str, after_request: &str) {
+        let scratch = scratch_dir(case);
+        let (program, args) = ready_worker(&format!(
+            r#"exec /bin/bash -c '
+                IFS= read -r -t 4 request || exit 2
+                wait_for_eof() {{
+                    : > waiting
+                    IFS= read -r -t 4 extra
+                    case $? in
+                        1) : > eof ;;
+                        *) : > overrun; exit 3 ;;
+                    esac
+                }}
+                {after_request}
+            '"#
+        ));
+        let mut executor = ServingExecutor::new(program, args, &scratch, &scratch);
+        let item = key(ExecutionMode::Interpreter, "x86_64-unknown-linux-gnu", case);
+        let request = request(1, item);
+        let result = executor.run(&request);
+        drop(executor);
+        let waiting = scratch.join("waiting").is_file();
+        let saw_eof = scratch.join("eof").try_exists().expect("EOF marker");
+        let overrun = scratch
+            .join("overrun")
+            .try_exists()
+            .expect("overrun marker");
+        fs::remove_dir_all(&scratch).expect("remove scratch");
+
+        let result = result.expect("run");
+        assert!(waiting, "worker never reached the second read: {result:?}");
+        assert_eq!(result.observation, ProcessObservation::TimedOut);
+        assert!(!saw_eof, "stdin closed before process-group termination");
+        assert!(!overrun, "reader escaped the request deadline");
+        let row = derive_row(&request, result).expect("row");
+        assert_eq!(row.state(), TerminalState::Timeout);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_stdout_before_done_cannot_turn_a_serving_timeout_into_exit_zero() {
+        assert_serving_timeout_before_eof("serving-closed-stdout", "exec 1>&-; wait_for_eof");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_serving_timeout_kills_the_exited_workers_stdout_holder_before_stdin_eof() {
+        assert_serving_timeout_before_eof(
+            "serving-inherited-stdout",
+            "exec 3<&0; wait_for_eof <&3 & exit 0",
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_reported_timeout_retires_the_group_before_the_next_request() {
+        let dir = crate::suite::TempDir::new("answered-timeout").expect("scratch");
+        let root = dir.path();
+        let item = key(ExecutionMode::Aot, "x86_64-unknown-linux-gnu", "case");
+        let timeout = LaneResponse::new(
+            test_binding(),
+            1,
+            item.clone(),
+            LaneOutcome::Timeout {
+                detail: String::new(),
+            },
+        )
+        .expect("timeout");
+        fs::write(
+            root.join("first"),
+            serde_json::to_vec(&timeout).expect("encode"),
+        )
+        .expect("first");
+        fs::write(
+            root.join("next"),
+            completed_body(test_binding(), 2, &item, stdout_ok()),
+        )
+        .expect("next");
+        let (program, args) = ready_worker(&format!(
+            r#"exec /bin/bash -c '
+                IFS= read -r -t 4 request || exit 2
+                if [[ "$request" == *-2.json ]]; then
+                    cp next "${{request%.json}}.response.json" || exit 2
+                    echo "{LANE_WORKER_DONE} 2"
+                    exit
+                fi
+                exec 3<&0
+                ( IFS= read -r -t 4 line <&3 ) &
+                echo "$$ $!" > pids
+                cp first "${{request%.json}}.response.json" || exit 2
+                echo "{LANE_WORKER_DONE} 1"
+                wait
+            '"#
+        ));
+        let mut worker = ServingExecutor::new(program, args, root, root);
+        let first = request(1, item.clone());
+        let result = worker.run(&first).expect("inner timeout");
+        assert_eq!(result.observation, ProcessObservation::Answered);
+        assert_eq!(
+            derive_row(&first, result).expect("row").state(),
+            TerminalState::Timeout
+        );
+        let pids = fs::read_to_string(root.join("pids")).expect("PIDs");
+        let (leader, holder) = pids.trim().split_once(' ').expect("two PIDs");
+        let deadline = Instant::now() + Duration::from_millis(first.timeout_ms());
+        while Instant::now() < deadline && holder_is_live(leader, holder, deadline) {
+            thread::yield_now();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "descendant survived the reported timeout"
+        );
+        let next = request(2, item);
+        let result = worker.run(&next).expect("next worker");
+        assert_eq!(
+            derive_row(&next, result).expect("row").state(),
+            TerminalState::Pass
+        );
+        assert_eq!(worker.workers_started(), 2);
     }
 
     #[test]

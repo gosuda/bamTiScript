@@ -9,7 +9,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fmt, fs,
+    env,
+    ffi::OsString,
+    fmt, fs,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -23,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ErrorCode, Result, VerificationError,
     corpus::{OracleLimits, OracleOutcome},
+    oracle_pins,
     oracles::{
         AuthorityProbe, NormalizationPolicy, PathPolicy, ProcessBoundary, ProcessInvocation,
         TerminalState, pinned_environment,
@@ -32,10 +35,7 @@ use crate::{
 /// Wire protocol identifier spoken by the embedded driver.
 pub const PROTOCOL: &str = "bamti.oracle.tsc/v1";
 /// Stable TypeScript product version this oracle is pinned to.
-pub const STABLE_VERSION: &str = "7.0.2";
-/// SHA-256 (hex) the constructor requires from the authority probe.
-pub const STABLE_ORACLE_DIGEST: &str =
-    "62f3da55b23a067821af3296ebd7a669bd22199e058053c96d3caa3b7547aede";
+pub const STABLE_VERSION: &str = oracle_pins::NPM_VERSION;
 /// Embedded public-API driver source.
 pub const DRIVER_SOURCE: &str = include_str!("tsc_driver.mjs");
 /// Request file name written into a materialized virtual project.
@@ -122,6 +122,12 @@ impl StructuredDiagnostic {
                 "global diagnostic must not carry a file span",
             ));
         }
+        if self.file.is_some() && self.span.is_none_or(|span| span.start > span.end) {
+            return Err(VerificationError::new(
+                ErrorCode::Schema,
+                "diagnostic has no valid file span",
+            ));
+        }
         for related in &self.related {
             if related.file.is_none() && related.span.is_some() {
                 return Err(VerificationError::new(
@@ -147,6 +153,8 @@ pub enum ArtifactKind {
     Trace,
     BuildInfo,
     WriteSet,
+    Types,
+    Symbols,
 }
 
 /// Closed observable a logical cell may require.
@@ -160,6 +168,8 @@ pub enum ObservableKind {
     Trace,
     BuildInfo,
     WriteSet,
+    Types,
+    Symbols,
 }
 
 impl ObservableKind {
@@ -172,6 +182,8 @@ impl ObservableKind {
             Self::Trace => Some(ArtifactKind::Trace),
             Self::BuildInfo => Some(ArtifactKind::BuildInfo),
             Self::WriteSet => Some(ArtifactKind::WriteSet),
+            Self::Types => Some(ArtifactKind::Types),
+            Self::Symbols => Some(ArtifactKind::Symbols),
         }
     }
 }
@@ -367,6 +379,10 @@ pub struct ArtifactDigests {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub build_info: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub types: Option<Box<BTreeMap<String, String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbols: Option<Box<BTreeMap<String, String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_set: Option<String>,
 }
 
@@ -378,6 +394,8 @@ impl ArtifactDigests {
             ArtifactKind::SourceMap => Some(&self.source_map),
             ArtifactKind::Trace => Some(&self.trace),
             ArtifactKind::BuildInfo => Some(&self.build_info),
+            ArtifactKind::Types => self.types.as_deref(),
+            ArtifactKind::Symbols => self.symbols.as_deref(),
             ArtifactKind::WriteSet => None,
         }
     }
@@ -412,6 +430,28 @@ pub struct VirtualProject {
 }
 
 impl VirtualProject {
+    fn create() -> Result<Self> {
+        let unique = PROJECT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = super::canonical_path(&env::temp_dir())?
+            .join(format!("bamts-tsc-oracle-{}-{unique}", std::process::id()));
+        let mut directory = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        directory.create(&root).map_err(|error| {
+            VerificationError::new(
+                ErrorCode::Io,
+                format!(
+                    "cannot create virtual project `{}`: {error}",
+                    root.display()
+                ),
+            )
+        })?;
+        Ok(Self { root })
+    }
+
     /// Absolute root of the unique confined project.
     #[must_use]
     pub fn root(&self) -> &Path {
@@ -504,12 +544,139 @@ impl Comparison {
     }
 }
 
+#[derive(Debug)]
+struct CompilerImage {
+    source: PathBuf,
+    directory: VirtualProject,
+    declarations: BTreeMap<OsString, String>,
+}
+
+impl CompilerImage {
+    fn capture(source: PathBuf) -> Result<Arc<Self>> {
+        if super::regular_file(&source)? != source {
+            return Err(VerificationError::new(
+                ErrorCode::Digest,
+                "TypeScript compiler is not canonical",
+            ));
+        }
+        let mut image = Self {
+            source,
+            directory: VirtualProject::create()?,
+            declarations: BTreeMap::new(),
+        };
+        image.copy_files().map_err(|error| {
+            VerificationError::new(
+                ErrorCode::Io,
+                format!("cannot stage {}: {error}", image.source.display()),
+            )
+        })?;
+        require_compiler_digest(&super::file_sha256(&image.executable())?)?;
+        Ok(Arc::new(image))
+    }
+
+    fn executable(&self) -> PathBuf {
+        self.directory
+            .root()
+            .join(format!("tsc{}", env::consts::EXE_SUFFIX))
+    }
+
+    fn copy_files(&mut self) -> std::io::Result<()> {
+        let lib = self
+            .source
+            .parent()
+            .ok_or_else(|| std::io::Error::other("compiler has no directory"))?;
+        fs::copy(&self.source, self.executable())?;
+        for file in fs::read_dir(lib)? {
+            let entry = file?;
+            let name = entry.file_name();
+            if !name.as_encoded_bytes().ends_with(b".d.ts") {
+                continue;
+            }
+            if !entry.file_type()?.is_file() {
+                return Err(std::io::Error::other(
+                    "compiler declaration is not a regular file",
+                ));
+            }
+            let source_path = entry.path();
+            let digest = super::file_sha256(&source_path)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            fs::copy(&source_path, self.directory.root().join(&name))?;
+            self.declarations.insert(name, digest);
+        }
+        Ok(())
+    }
+
+    fn verify_declarations(&self) -> Result<()> {
+        let root = self.directory.root();
+        let io_error = |error: std::io::Error| {
+            VerificationError::new(
+                ErrorCode::Io,
+                format!(
+                    "cannot read staged compiler directory `{}`: {error}",
+                    root.display()
+                ),
+            )
+        };
+        let entries = fs::read_dir(root).map_err(io_error)?;
+        let mut count = 0usize;
+        for entry in entries {
+            let entry = entry.map_err(io_error)?;
+            let name = entry.file_name();
+            if !name.as_encoded_bytes().ends_with(b".d.ts") {
+                continue;
+            }
+            count += 1;
+            let Some(captured_digest) = self.declarations.get(&name) else {
+                return Err(VerificationError::new(
+                    ErrorCode::Digest,
+                    "staged TypeScript declaration inventory differs from captured compiler image",
+                ));
+            };
+            if !entry.file_type().map_err(io_error)?.is_file() {
+                return Err(VerificationError::new(
+                    ErrorCode::Digest,
+                    "staged TypeScript declaration inventory differs from captured compiler image",
+                ));
+            }
+            if super::file_sha256(&entry.path())? != *captured_digest {
+                return Err(VerificationError::new(
+                    ErrorCode::Digest,
+                    format!(
+                        "staged TypeScript declaration `{}` differs from captured compiler image",
+                        name.to_string_lossy()
+                    ),
+                ));
+            }
+        }
+        if count != self.declarations.len() {
+            return Err(VerificationError::new(
+                ErrorCode::Digest,
+                "staged TypeScript declaration inventory differs from captured compiler image",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn verify_driver(driver: &Path) -> Result<()> {
+    static DRIVER_SHA256: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| crate::schema::sha256_hex(DRIVER_SOURCE.as_bytes()));
+    if super::file_sha256(driver)? != *DRIVER_SHA256 {
+        return Err(VerificationError::new(
+            ErrorCode::Digest,
+            "TypeScript driver differs from the built verifier",
+        ));
+    }
+    Ok(())
+}
+
 /// Pinned TypeScript 7.0.2 oracle.
 #[derive(Clone)]
 pub struct TypeScriptOracle {
     process: Arc<dyn ProcessBoundary>,
     node: PathBuf,
     driver: PathBuf,
+    compiler: Option<Arc<CompilerImage>>,
     path_policy: PathPolicy,
     limits: OracleLimits,
 }
@@ -520,13 +687,50 @@ impl fmt::Debug for TypeScriptOracle {
             .debug_struct("TypeScriptOracle")
             .field("node", &self.node)
             .field("driver", &self.driver)
+            .field("compiler", &self.compiler)
             .field("path_policy", &self.path_policy)
             .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
 }
 
+fn compiler_pin() -> Result<oracle_pins::NativeCompiler> {
+    oracle_pins::host_compiler().ok_or_else(|| {
+        VerificationError::new(
+            ErrorCode::ToolMissing,
+            "no pinned TypeScript executable for this host",
+        )
+    })
+}
+
+fn require_compiler_digest(digest: &str) -> Result<()> {
+    let expected = compiler_pin()?.sha256;
+    if digest != expected {
+        return Err(VerificationError::new(
+            ErrorCode::Digest,
+            format!("TypeScript oracle digest `{digest}` is not the stable pin `{expected}`"),
+        ));
+    }
+    Ok(())
+}
+
 impl TypeScriptOracle {
+    pub fn installed(root: &Path) -> Result<Self> {
+        let root = super::canonical_path(root)?;
+        let pins = oracle_pins::verify_oracle_pins(&root)?;
+        let compiler = compiler_pin()?.program(&root, &pins.compiler_commit)?;
+        let driver = root.join("crates/bamts-verification/src/oracles/tsc_driver.mjs");
+        let node = crate::corpus::NodeOracle::discover(&root)?
+            .node()
+            .to_owned();
+        Self::bind(
+            Arc::new(super::CorpusProcessBoundary),
+            node,
+            driver,
+            Some(compiler),
+        )
+    }
+
     /// Verifies version and digest through `probe`. Never searches `PATH` for `tsc`.
     pub fn new(
         probe: &dyn AuthorityProbe,
@@ -544,25 +748,49 @@ impl TypeScriptOracle {
                 ),
             ));
         }
-        if report.digest != STABLE_ORACLE_DIGEST {
-            return Err(VerificationError::new(
-                ErrorCode::Digest,
-                format!(
-                    "TypeScript oracle digest `{}` is not the stable pin `{STABLE_ORACLE_DIGEST}`",
-                    report.digest
-                ),
-            ));
-        }
+        require_compiler_digest(&report.digest)?;
+        let compiler = probe.executable().map(super::regular_file).transpose()?;
+        let driver = if compiler.is_some() {
+            super::regular_file(&driver)?
+        } else {
+            driver
+        };
+        Self::bind(process, node, driver, compiler)
+    }
+
+    fn bind(
+        process: Arc<dyn ProcessBoundary>,
+        node: PathBuf,
+        driver: PathBuf,
+        compiler: Option<PathBuf>,
+    ) -> Result<Self> {
+        let node = if compiler.is_some() {
+            verify_driver(&driver)?;
+            super::canonical_path(&node)?
+        } else {
+            node
+        };
         Ok(Self {
             process,
             node,
             driver,
+            compiler: compiler.map(CompilerImage::capture).transpose()?,
             path_policy: PathPolicy::typescript_oracle(),
             limits: OracleLimits {
                 timeout: Duration::from_secs(30),
                 max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             },
         })
+    }
+
+    fn verify_files(&self) -> Result<()> {
+        if let Some(compiler) = &self.compiler {
+            verify_driver(&self.driver)?;
+            require_compiler_digest(&super::file_sha256(&compiler.source)?)?;
+            require_compiler_digest(&super::file_sha256(&compiler.executable())?)?;
+            compiler.verify_declarations()?;
+        }
+        Ok(())
     }
 
     /// Overrides the per-invocation bounds.
@@ -598,20 +826,9 @@ impl TypeScriptOracle {
     /// Materializes `files` into a unique confined directory.
     pub fn materialize(&self, files: &[VirtualFile]) -> Result<VirtualProject> {
         validate_unique_files(files, self.path_policy)?;
-        let unique = PROJECT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root =
-            env::temp_dir().join(format!("bamts-tsc-oracle-{}-{unique}", std::process::id()));
-        fs::create_dir_all(&root).map_err(|error| {
-            VerificationError::new(
-                ErrorCode::Io,
-                format!(
-                    "cannot create virtual project `{}`: {error}",
-                    root.display()
-                ),
-            )
-        })?;
+        let project = VirtualProject::create()?;
         for file in files {
-            let path = confined_join(&root, &file.path)?;
+            let path = confined_join(project.root(), &file.path)?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|error| {
                     VerificationError::new(
@@ -627,14 +844,28 @@ impl TypeScriptOracle {
                 )
             })?;
         }
-        Ok(VirtualProject { root })
+        Ok(project)
     }
 
     /// Runs the planned request through the process boundary and decodes stdout.
     pub fn observe(&self, plan: &OraclePlan) -> Result<OracleObservation> {
+        if plan.request.protocol != PROTOCOL
+            || plan.request.phase != plan.cell.phase
+            || !plan
+                .cell
+                .observables
+                .kinds()
+                .eq(plan.request.observables.iter().copied())
+            || plan.cell.normalization == NormalizationPolicy::Undeclared
+        {
+            return Err(VerificationError::new(
+                ErrorCode::Schema,
+                "oracle request does not match the declared cell",
+            ));
+        }
         let project = self.materialize(&plan.request.files)?;
         let request_path = project.root.join(REQUEST_FILE);
-        let encoded = serde_json::to_vec_pretty(&plan.request).map_err(|error| {
+        let encoded = serde_json::to_vec(&plan.request).map_err(|error| {
             VerificationError::new(
                 ErrorCode::Json,
                 format!("cannot encode driver request: {error}"),
@@ -646,20 +877,43 @@ impl TypeScriptOracle {
                 format!("cannot write `{}`: {error}", request_path.display()),
             )
         })?;
+        let mut environment = pinned_environment();
+        let mut argv = self.protocol_argv(&request_path);
+        let cwd = if let Some(compiler) = &self.compiler {
+            let binary = compiler.executable();
+            let path = binary.to_str().ok_or_else(|| {
+                VerificationError::new(ErrorCode::Schema, "TypeScript executable path is not UTF-8")
+            })?;
+            environment.push(("BAMTS_STABLE_TSC".to_owned(), path.to_owned()));
+            environment.push((
+                "BAMTS_STABLE_API".to_owned(),
+                format!(
+                    "{}#{}",
+                    oracle_pins::NPM_SPECIFIER,
+                    oracle_pins::COMPILER_COMMIT
+                ),
+            ));
+            argv.splice(
+                ..0,
+                ["--input-type=module", "--eval", DRIVER_SOURCE, "--"]
+                    .map(std::ffi::OsString::from),
+            );
+            self.driver.parent().ok_or_else(|| {
+                VerificationError::new(ErrorCode::Schema, "TypeScript driver has no directory")
+            })?
+        } else {
+            project.root()
+        };
         let invocation = ProcessInvocation {
             program: self.node.clone(),
-            argv: vec![
-                self.driver.clone().into(),
-                "--protocol".into(),
-                PROTOCOL.into(),
-                "--request-file".into(),
-                request_path.into(),
-            ],
-            cwd: project.root.clone(),
-            environment: pinned_environment(),
+            argv,
+            cwd: cwd.to_owned(),
+            environment,
             limits: self.limits,
         };
+        self.verify_files()?;
         let outcome = self.process.invoke(&invocation)?;
+        self.verify_files()?;
         Ok(observation_from_outcome(outcome, plan.cell.phase))
     }
 
@@ -712,16 +966,20 @@ impl TypeScriptOracle {
             if !candidate_response.artifacts.is_present(artifact) {
                 return Comparison::blocking(format!("candidate missing observable {kind:?}"));
             }
-            if artifact_values(&oracle_response.artifacts, artifact)
-                != artifact_values(&candidate_response.artifacts, artifact)
-            {
+            let expected = &oracle_response.artifacts;
+            let actual = &candidate_response.artifacts;
+            let matches = match artifact {
+                ArtifactKind::WriteSet => expected.write_set == actual.write_set,
+                kind => expected.table(kind) == actual.table(kind),
+            };
+            if !matches {
                 return Comparison::blocking(format!("declared artifact {kind:?} differs"));
             }
         }
         Comparison::pass()
     }
 
-    /// Exact argv the fake process boundary must accept.
+    /// Exact driver arguments for one materialized request.
     #[must_use]
     pub fn protocol_argv(&self, request_file: &Path) -> Vec<std::ffi::OsString> {
         vec![
@@ -734,21 +992,6 @@ impl TypeScriptOracle {
     }
 }
 
-fn artifact_values(
-    artifacts: &ArtifactDigests,
-    kind: ArtifactKind,
-) -> Result<serde_json::Value, ()> {
-    match kind {
-        ArtifactKind::WriteSet => Ok(serde_json::Value::String(
-            artifacts.write_set.clone().unwrap_or_default(),
-        )),
-        other => Ok(
-            serde_json::to_value(artifacts.table(other).cloned().unwrap_or_default())
-                .unwrap_or(serde_json::Value::Null),
-        ),
-    }
-}
-
 fn observation_from_outcome(
     outcome: OracleOutcome,
     expected_phase: CompilationPhase,
@@ -758,16 +1001,23 @@ fn observation_from_outcome(
             kind: ObservationKind::TimedOut,
         };
     }
-    if outcome.stdout_truncated || outcome.stderr_truncated {
+    if outcome.stdout_truncated || outcome.stderr_truncated || outcome.compile_stderr_truncated {
         return OracleObservation {
             kind: ObservationKind::Truncated,
         };
     }
-    if let Some(signal) = outcome.signal
-        && outcome.exit_code.is_none()
-    {
+    if let Some(signal) = outcome.signal {
         return OracleObservation {
             kind: ObservationKind::Signaled(signal),
+        };
+    }
+    if outcome.exit_code != Some(0) {
+        return OracleObservation {
+            kind: ObservationKind::Protocol(format!(
+                "TypeScript driver exit {:?}: {}",
+                outcome.exit_code,
+                String::from_utf8_lossy(&outcome.stderr).trim()
+            )),
         };
     }
     match decode_response(&outcome.stdout, expected_phase) {
@@ -1032,10 +1282,10 @@ fn validate_virtual_path(raw: &str, policy: PathPolicy) -> Result<String> {
             "virtual path must not be empty",
         ));
     }
-    if raw.contains('\0') {
+    if raw.contains(['\0', '\\', ':']) {
         return Err(VerificationError::new(
             ErrorCode::Schema,
-            "virtual path must not contain NUL",
+            "virtual path contains an invalid character",
         ));
     }
     let candidate = Path::new(raw);
@@ -1080,7 +1330,7 @@ fn validate_unique_files(files: &[VirtualFile], policy: PathPolicy) -> Result<()
     let mut folded = BTreeSet::new();
     for file in files {
         let path = validate_virtual_path(&file.path, policy)?;
-        if !exact.insert(path.clone()) {
+        if path.eq_ignore_ascii_case(REQUEST_FILE) || !exact.insert(path.clone()) {
             return Err(VerificationError::new(
                 ErrorCode::Duplicate,
                 format!("duplicate virtual path `{path}`"),
@@ -1174,7 +1424,10 @@ pub mod tests {
     fn stable_probe() -> ReportedAuthority {
         ReportedAuthority {
             version: STABLE_VERSION.to_owned(),
-            digest: STABLE_ORACLE_DIGEST.to_owned(),
+            digest: oracle_pins::host_compiler()
+                .expect("supported host")
+                .sha256
+                .to_owned(),
         }
     }
 
@@ -1255,8 +1508,11 @@ pub mod tests {
             respond: Box::new(|_| panic!("process must not run for a rejected oracle")),
         });
         let wrong_version = ReportedAuthority {
-            version: "6.0.2".to_owned(),
-            digest: STABLE_ORACLE_DIGEST.to_owned(),
+            version: "wrong-pin".to_owned(),
+            digest: oracle_pins::host_compiler()
+                .expect("supported host")
+                .sha256
+                .to_owned(),
         };
         let error = TypeScriptOracle::new(
             &wrong_version,
@@ -1342,28 +1598,46 @@ export const twice = value + value;
             "case.ts",
             cell(&[ObservableKind::Diagnostics], CompilationPhase::Parse),
         );
-        assert!(traversal.is_err(), "path traversal must be rejected");
+        assert_eq!(
+            traversal
+                .expect_err("path traversal must be rejected")
+                .code(),
+            ErrorCode::Schema
+        );
 
         let absolute = oracle.plan(
             "// @filename: /tmp/escape.ts\nexport {};\n",
             "case.ts",
             cell(&[ObservableKind::Diagnostics], CompilationPhase::Parse),
         );
-        assert!(absolute.is_err(), "absolute path must be rejected");
+        assert_eq!(
+            absolute.expect_err("absolute path must be rejected").code(),
+            ErrorCode::Schema
+        );
 
         let duplicate = oracle.plan(
             "// @filename: a.ts\nexport {};\n// @filename: a.ts\nexport {};\n",
             "case.ts",
             cell(&[ObservableKind::Diagnostics], CompilationPhase::Parse),
         );
-        assert!(duplicate.is_err(), "duplicate paths must be rejected");
+        assert_eq!(
+            duplicate
+                .expect_err("duplicate paths must be rejected")
+                .code(),
+            ErrorCode::Duplicate
+        );
 
         let collision = oracle.plan(
             "// @filename: Foo.ts\nexport {};\n// @filename: foo.ts\nexport {};\n",
             "case.ts",
             cell(&[ObservableKind::Diagnostics], CompilationPhase::Parse),
         );
-        assert!(collision.is_err(), "case-fold collision must be rejected");
+        assert_eq!(
+            collision
+                .expect_err("case-fold collision must be rejected")
+                .code(),
+            ErrorCode::Duplicate
+        );
 
         let ok = oracle
             .plan(
@@ -1375,7 +1649,223 @@ export const twice = value + value;
         let project = oracle.materialize(&ok.request.files).expect("materialize");
         assert!(project.root().join("src/a.ts").is_file());
         assert!(project.root().join("src/b.ts").is_file());
-        assert!(!project.root().join("..").join("escape.ts").exists() || true);
+    }
+
+    #[test]
+    fn failed_process_cannot_supply_a_successful_diagnostic_observation() {
+        for (exit_code, signal) in [(Some(1), None), (None, None), (Some(0), Some(9))] {
+            let oracle = oracle_with(StrictFake {
+                node: PathBuf::from("/opt/pinned/node"),
+                driver: PathBuf::from("/opt/pinned/tsc_driver.mjs"),
+                requests: Mutex::new(Vec::new()),
+                respond: Box::new(move |request| {
+                    let response =
+                        diagnostic_response(request.phase, Vec::new(), ArtifactDigests::default());
+                    OracleOutcome {
+                        exit_code,
+                        signal,
+                        ..ok_outcome(&response)
+                    }
+                }),
+            });
+            let plan = oracle
+                .plan(
+                    "export const value = 42;",
+                    "value.ts",
+                    cell(&[ObservableKind::Diagnostics], CompilationPhase::Check),
+                )
+                .expect("well-formed input");
+            let observed = oracle.observe(&plan).expect("process result");
+            assert!(
+                !observed.can_pass(),
+                "exit={exit_code:?}, signal={signal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stable_binary_observes_utf16_diagnostics_and_emits_every_declared_artifact() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("checkout");
+        let target = match (env::consts::OS, env::consts::ARCH) {
+            ("linux", "x86_64") => "linux-x64",
+            ("linux", "aarch64") => "linux-arm64",
+            ("macos", "aarch64") => "darwin-arm64",
+            ("macos", "x86_64") => "darwin-x64",
+            ("windows", "x86_64") => "win32-x64",
+            _ => panic!("this host has no compiler oracle pin"),
+        };
+        let compiler = root.join(format!(
+            "node_modules/@typescript/typescript-{target}/lib/tsc{}",
+            env::consts::EXE_SUFFIX
+        ));
+        let probe = crate::oracles::HashedFileProbe::hash_file(&compiler, STABLE_VERSION)
+            .expect("installed compiler");
+        let oracle = TypeScriptOracle::new(
+            &probe,
+            shared_process(crate::oracles::CorpusProcessBoundary),
+            crate::corpus::NodeOracle::discover(&root)
+                .expect("pinned node")
+                .node()
+                .to_owned(),
+            root.join("crates/bamts-verification/src/oracles/tsc_driver.mjs"),
+        )
+        .expect("locked TypeScript");
+        let check = oracle
+            .plan(
+                "// @noEmit: true\nconst icon = \"\u{1f354}\"; const a: number = \"bad\";\n",
+                "index.ts",
+                cell(&[ObservableKind::Diagnostics], CompilationPhase::Check),
+            )
+            .expect("diagnostics plan");
+        let observed = oracle.observe(&check).expect("diagnostics");
+        let ObservationKind::Complete(response) = observed.kind else {
+            panic!("{observed:?}")
+        };
+        let [failure] = response.diagnostics.as_slice() else {
+            panic!("{response:?}")
+        };
+        assert_eq!(failure.file.as_deref(), Some("index.ts"));
+        assert_eq!(failure.code, 2322);
+        assert_eq!(failure.span, Some(Utf16Span { start: 25, end: 26 }));
+        let emit = oracle
+            .plan(
+                "// @sourceMap: true\n// @declaration: true\nexport const answer: number = 42;\n",
+                "index.ts",
+                cell(
+                    &[
+                        ObservableKind::JavaScript,
+                        ObservableKind::Declaration,
+                        ObservableKind::SourceMap,
+                        ObservableKind::WriteSet,
+                    ],
+                    CompilationPhase::Check,
+                ),
+            )
+            .expect("emission plan");
+        let observed = oracle.observe(&emit).expect("emission");
+        let ObservationKind::Complete(response) = observed.kind else {
+            panic!("{observed:?}")
+        };
+        assert!(response.diagnostics.is_empty(), "{response:?}");
+        let artifacts = response.artifacts;
+        assert!(artifacts.javascript.contains_key("index.js"));
+        assert!(artifacts.declaration.contains_key("index.d.ts"));
+        assert!(artifacts.source_map.contains_key("index.js.map"));
+        let write_set = format!(
+            "javascript\0index.js\0{}\ndeclaration\0index.d.ts\0{}\nsource_map\0index.js.map\0{}",
+            artifacts.javascript["index.js"],
+            artifacts.declaration["index.d.ts"],
+            artifacts.source_map["index.js.map"]
+        );
+        assert_eq!(artifacts.write_set, Some(sha256_hex(write_set.as_bytes())));
+    }
+
+    #[test]
+    fn observe_refuses_changed_captured_compiler_image_despite_successful_process() {
+        enum StagedFile {
+            Executable,
+            ExistingDeclaration,
+            NewDeclaration,
+        }
+
+        struct AppendAfterCapture {
+            file: StagedFile,
+            installed: PathBuf,
+        }
+
+        impl ProcessBoundary for AppendAfterCapture {
+            fn invoke(&self, invocation: &ProcessInvocation) -> Result<OracleOutcome> {
+                use std::io::Write as _;
+
+                let outcome = crate::oracles::CorpusProcessBoundary.invoke(invocation)?;
+                assert_eq!(
+                    outcome.exit_code,
+                    Some(0),
+                    "real process must succeed before mutation"
+                );
+                assert!(!outcome.timed_out, "real process must not time out");
+                let staged = PathBuf::from(
+                    invocation
+                        .environment
+                        .iter()
+                        .find(|(name, _)| name == "BAMTS_STABLE_TSC")
+                        .expect("staged compiler path")
+                        .1
+                        .clone(),
+                );
+                let directory = staged.parent().expect("staged compiler directory");
+                assert_ne!(
+                    staged, self.installed,
+                    "staged executable must differ from installed compiler"
+                );
+                assert_ne!(
+                    directory,
+                    self.installed
+                        .parent()
+                        .expect("installed compiler directory"),
+                    "staged directory must differ from installed compiler directory"
+                );
+                let target = match self.file {
+                    StagedFile::Executable => staged,
+                    StagedFile::ExistingDeclaration => directory.join("lib.es5.d.ts"),
+                    StagedFile::NewDeclaration => directory.join("added-after-capture.d.ts"),
+                };
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&target)
+                    .expect("open staged file")
+                    .write_all(b"\n")
+                    .expect("append to staged file");
+                Ok(outcome)
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("checkout");
+        let compiler = compiler_pin()
+            .expect("supported host")
+            .program(&root, oracle_pins::COMPILER_COMMIT)
+            .expect("installed compiler");
+        let probe = crate::oracles::HashedFileProbe::hash_file(&compiler, STABLE_VERSION)
+            .expect("installed compiler");
+        let node = crate::corpus::NodeOracle::discover(&root)
+            .expect("pinned node")
+            .node()
+            .to_owned();
+        let driver = root.join("crates/bamts-verification/src/oracles/tsc_driver.mjs");
+        for file in [
+            StagedFile::Executable,
+            StagedFile::ExistingDeclaration,
+            StagedFile::NewDeclaration,
+        ] {
+            let oracle = TypeScriptOracle::new(
+                &probe,
+                shared_process(AppendAfterCapture {
+                    file,
+                    installed: compiler.clone(),
+                }),
+                node.clone(),
+                driver.clone(),
+            )
+            .expect("locked TypeScript");
+            let check = oracle
+                .plan(
+                    "// @noEmit: true\nconst a: number = \"bad\";\n",
+                    "index.ts",
+                    cell(&[ObservableKind::Diagnostics], CompilationPhase::Check),
+                )
+                .expect("diagnostics plan");
+            let error = oracle
+                .observe(&check)
+                .expect_err("changed captured compiler image must be refused");
+            assert_eq!(error.code(), ErrorCode::Digest);
+        }
     }
 
     #[test]

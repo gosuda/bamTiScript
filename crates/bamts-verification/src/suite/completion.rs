@@ -11,24 +11,22 @@
 //!
 //! A merge discovers JSONL shard documents below a receipts root, rejects
 //! wrong catalog/runner/platform, absent/duplicate/stale rows, mixed run
-//! bindings, and foreign shard matrices, then delegates the bounded k-way
-//! merge to [`crate::evidence::merge_shards`].
+//! bindings, and foreign shard matrices, then stages the bounded k-way
+//! merge through `stage_shards`, validates the closed staged image, and
+//! only then publishes it.
 //!
 //! Runner bindings between the parsed key mode and the workflow-declared
 //! runner follow the matrix the four workflows declare:
 //! TypeScript→compiler, test262→interpreter|jit|aot, formal-quint→quint,
 //! formal-lean→lean, formal-redex→redex.
-//! Runners that do not name a runtime mode bind
-//! [`ExecutionMode::Aot`]: their obligations execute the AOT candidate
-//! substrate, so every (catalog, mode) pair recovers exactly one runner.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::BufWriter,
+    io::{self, BufWriter},
     path::{Path, PathBuf},
     sync::LazyLock,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde::Deserialize;
@@ -36,21 +34,28 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ErrorCode, Result, VerificationError,
-    catalog::{self, CatalogCell},
-    classification::{self, ClassificationState, NonPassState},
+    classification::{self, LockedPolicy},
     evidence::{
         EvidenceHeader, EvidenceReader, EvidenceRow, EvidenceWriter, ExecutionBinding, PublishMode,
-        RunBinding, ToolchainPin, WorkingDirectoryPolicy, merge_shards,
+        RunBinding, ToolchainPin, WorkingDirectoryPolicy, admit_merge_row, stage_shards,
     },
     fsync,
     lane::{
-        LaneBinding, LaneExecutor, LaneOutcome, LaneProcessResult, LaneRequest, LaneResponse,
-        ProcessExecutor, ProcessObservation, ServingExecutor, derive_row,
+        LaneBinding, LaneExecutor, LaneProcessResult, LaneRequest, ProcessExecutor,
+        ProcessObservation, ServingExecutor, derive_row,
     },
+    ledger_wiring::{FORMAL_CATALOGS, PROOF_OBSERVABLE, formal_obligation},
+    rebuild::RELEASE_INDEX_PATH,
     schema,
-    shard::{ObligationKey, ShardIdentity, ShardSpec, validate_catalog},
+    shard::{ObligationKey, ShardIdentity, ShardSpec, require_token, validate_catalog},
     suite::{DEFAULT_SNAPSHOT_REL, verify_snapshot},
-    sweep_report::{ReportRow, read_receipt},
+    sweep_report::ReportRow,
+};
+
+#[cfg(test)]
+use crate::{
+    lane::{LaneOutcome, LaneResponse},
+    sweep_report::read_receipt,
 };
 
 /// Per-obligation wall-clock bound handed to the lane.
@@ -122,33 +127,30 @@ impl SuiteRunner {
         }
     }
 
-    /// Key mode this runner binds.  Non-runtime runners execute the AOT
-    /// candidate substrate and therefore bind `ExecutionMode::Aot`.
+    /// Key mode this runner binds.
     #[must_use]
     pub const fn execution_mode(self) -> crate::shard::ExecutionMode {
         match self {
-            Self::Interpreter => crate::shard::ExecutionMode::Interpreter,
-            Self::Jit => crate::shard::ExecutionMode::Jit,
-            Self::Compiler | Self::Aot | Self::Quint | Self::Lean | Self::Redex => {
-                crate::shard::ExecutionMode::Aot
+            Self::Interpreter | Self::Quint | Self::Lean | Self::Redex => {
+                crate::shard::ExecutionMode::Interpreter
             }
+            Self::Jit => crate::shard::ExecutionMode::Jit,
+            Self::Compiler | Self::Aot => crate::shard::ExecutionMode::Aot,
         }
     }
 }
 
 /// Workflow-declared runner allowlist for one catalog.
 fn allowed_runners(catalog: &str) -> Result<&'static [SuiteRunner]> {
-    if catalog.starts_with("typescript-") {
-        return Ok(&[SuiteRunner::Compiler]);
-    }
     match catalog {
+        schema::TYPESCRIPT_RELEASE => Ok(&[SuiteRunner::Compiler]),
         "test262" => Ok(&[SuiteRunner::Interpreter, SuiteRunner::Jit, SuiteRunner::Aot]),
         "formal-quint" => Ok(&[SuiteRunner::Quint]),
         "formal-lean" => Ok(&[SuiteRunner::Lean]),
         "formal-redex" => Ok(&[SuiteRunner::Redex]),
         _ => Err(VerificationError::new(
             ErrorCode::Usage,
-            format!("unknown catalog `{catalog}` for suite selection"),
+            format!("unknown catalog `{catalog}`"),
         )),
     }
 }
@@ -158,13 +160,6 @@ fn allowed_runners(catalog: &str) -> Result<&'static [SuiteRunner]> {
 /// An empty runner selects the catalog's sole declared runner; catalogs
 /// with several declared runners require an explicit `BAMTS_MODE`.
 pub fn resolve_runner(catalog: &str, runner: &str) -> Result<SuiteRunner> {
-    // Reject names outside the locked manifest's catalogue before aliases.
-    if !schema::CATALOG_NAMES.contains(&catalog) {
-        return Err(VerificationError::new(
-            ErrorCode::Usage,
-            format!("unknown catalog `{catalog}`"),
-        ));
-    }
     let allowed = allowed_runners(catalog)?;
     if runner.is_empty() {
         return match allowed {
@@ -205,26 +200,11 @@ pub fn resolve_runner(catalog: &str, runner: &str) -> Result<SuiteRunner> {
 ///
 /// Returns `None` when the pair is not workflow-declared; merges reject it.
 fn runner_for_mode(catalog: &str, mode: crate::shard::ExecutionMode) -> Option<SuiteRunner> {
-    let allowed = allowed_runners(catalog).ok()?;
-    use crate::shard::ExecutionMode as Mode;
-    let runner = match mode {
-        Mode::Interpreter => SuiteRunner::Interpreter,
-        Mode::Jit => SuiteRunner::Jit,
-        Mode::Aot => {
-            if catalog.starts_with("typescript-") {
-                SuiteRunner::Compiler
-            } else {
-                match catalog {
-                    "test262" => SuiteRunner::Aot,
-                    "formal-quint" => SuiteRunner::Quint,
-                    "formal-lean" => SuiteRunner::Lean,
-                    "formal-redex" => SuiteRunner::Redex,
-                    _ => return None,
-                }
-            }
-        }
-    };
-    allowed.contains(&runner).then_some(runner)
+    allowed_runners(catalog)
+        .ok()?
+        .iter()
+        .copied()
+        .find(|runner| runner.execution_mode() == mode)
 }
 
 /// Selected catalog plus the digests that name the current manifest image.
@@ -323,22 +303,20 @@ pub struct LogicalObligation {
 
 /// Converts every logical identifier of the catalog into an exact
 /// obligation key and declared observable set, in canonical sorted order.
-///
-/// TypeScript/test262 identifiers are `authority/runner/case#config#observable`;
-/// formal and target identifiers are `locator::name`, with a plain name
-/// falling back to the `default` configuration.  Keys are built injectively:
-/// the observable is folded into the configuration token so one case can
-/// carry several observables without colliding.
 pub fn materialize_obligations(
     catalog: &str,
     identifiers: &[String],
     runner: SuiteRunner,
     platform: &str,
 ) -> Result<Vec<LogicalObligation>> {
-    if platform.is_empty() {
+    require_token("obligation platform", platform)?;
+    if !allowed_runners(catalog)?.contains(&runner) {
         return Err(VerificationError::new(
             ErrorCode::Schema,
-            "obligation platform must be nonempty",
+            format!(
+                "runner `{}` is not workflow-declared for catalog `{catalog}`",
+                runner.as_str()
+            ),
         ));
     }
     let mode = runner.execution_mode();
@@ -356,7 +334,7 @@ pub fn materialize_obligations(
     Ok(obligations)
 }
 
-/// The lane key that proves one manifest identifier in `mode` on `platform`,
+/// The lane key that proves one manifest identifier in `mode`,
 /// with its declared observables. This is the one mapping between the two
 /// names of an obligation: receipts carry the key, the manifest the identifier.
 pub(crate) fn logical_obligation(
@@ -365,14 +343,45 @@ pub(crate) fn logical_obligation(
     mode: crate::shard::ExecutionMode,
     platform: &str,
 ) -> Result<LogicalObligation> {
-    let (case, configuration, observables) = parse_logical_identifier(catalog, identifier)?;
-    // TS/test262 cases are `runner/path` tokens after the authority
-    // prefix; every other family keeps its own identity segments.
-    let case = case
-        .strip_prefix(&format!("{catalog}/"))
-        .map_or_else(|| case.clone(), str::to_owned);
-    let key = ObligationKey::new(catalog, case, configuration, mode, platform)?;
-    Ok(LogicalObligation { key, observables })
+    if FORMAL_CATALOGS.contains(&catalog) {
+        let proof = formal_obligation(catalog, identifier)?;
+        if proof.key().mode() != mode {
+            return Err(VerificationError::new(
+                ErrorCode::Schema,
+                format!("mode `{mode:?}` does not match the proof key for `{catalog}`"),
+            ));
+        }
+        return Ok(LogicalObligation {
+            key: proof.key().clone(),
+            observables: BTreeSet::from([PROOF_OBSERVABLE.to_owned()]),
+        });
+    }
+
+    let reject = || {
+        VerificationError::new(
+            ErrorCode::Schema,
+            format!("catalog `{catalog}` has a malformed logical identifier `{identifier}`"),
+        )
+    };
+    if !matches!(catalog, schema::TYPESCRIPT_RELEASE | "test262") {
+        return Err(reject());
+    }
+    let (path, configuration) = identifier.split_once('#').ok_or_else(reject)?;
+    let (authority, case) = path.split_once('/').ok_or_else(reject)?;
+    let (config, observable) = configuration.split_once('#').ok_or_else(reject)?;
+    if case.is_empty() || config.is_empty() || observable.is_empty() || observable.contains('#') {
+        return Err(reject());
+    }
+    if authority != catalog {
+        return Err(VerificationError::new(
+            ErrorCode::Schema,
+            format!("logical identifier `{identifier}` does not name the `{catalog}` authority"),
+        ));
+    }
+    Ok(LogicalObligation {
+        key: ObligationKey::new(catalog, case, configuration, mode, platform)?,
+        observables: BTreeSet::from([observable.to_owned()]),
+    })
 }
 
 /// The modes every identifier of `catalog` must be proven in: one per runner
@@ -384,124 +393,39 @@ pub(crate) fn required_modes(catalog: &str) -> Result<Vec<crate::shard::Executio
         .collect())
 }
 
-/// Splits one logical identifier into〈case, configuration, observables〉.
-///
-/// The returned `case` still carries the authority prefix for TS/test262
-/// identifiers so callers can make the strip decision themselves.
-fn parse_logical_identifier(
-    catalog: &str,
-    identifier: &str,
-) -> Result<(String, String, BTreeSet<String>)> {
-    let reject = || {
-        VerificationError::new(
-            ErrorCode::Schema,
-            format!("catalog `{catalog}` has a malformed logical identifier `{identifier}`"),
-        )
-    };
-    if catalog.starts_with("typescript-") || catalog == "test262" {
-        let parts: Vec<&str> = identifier.split('#').collect();
-        let [case, configuration, observable] = parts.as_slice() else {
-            return Err(reject());
-        };
-        if case.is_empty() || configuration.is_empty() || observable.is_empty() {
-            return Err(reject());
-        }
-        let authority_prefix = format!("{catalog}/");
-        if !case.starts_with(&authority_prefix) {
-            return Err(VerificationError::new(
-                ErrorCode::Schema,
-                format!(
-                    "logical identifier `{identifier}` does not name the `{catalog}` authority"
-                ),
-            ));
-        }
-        return Ok((
-            (*case).to_owned(),
-            format!("{configuration}#{observable}"),
-            BTreeSet::from([(*observable).to_owned()]),
-        ));
-    }
-    if let Some((locator, name)) = identifier.split_once("::") {
-        if locator.is_empty() || name.is_empty() {
-            return Err(reject());
-        }
-        return Ok((
-            locator.to_owned(),
-            name.to_owned(),
-            BTreeSet::from([name.to_owned()]),
-        ));
-    }
-    if identifier.is_empty() {
-        return Err(reject());
-    }
-    Ok((
-        identifier.to_owned(),
-        "default".to_owned(),
-        BTreeSet::from([identifier.to_owned()]),
-    ))
-}
-
-fn load_obligation_classifications(
+fn load_locked_policies(
     root: &Path,
-    catalog_name: &str,
-    identifiers: &[String],
-    obligations: &[LogicalObligation],
-) -> Result<BTreeMap<ObligationKey, ClassificationState>> {
-    let policy = root
-        .join(schema::CLASSIFICATION_DIR)
-        .join(format!("{catalog_name}.toml"));
-    if !policy.exists() {
-        return Ok(BTreeMap::new());
+    catalog: &CatalogManifest,
+    runner: SuiteRunner,
+    platform: &str,
+) -> Result<BTreeMap<ObligationKey, LockedPolicy>> {
+    if FORMAL_CATALOGS.contains(&catalog.catalog.as_str()) {
+        let path = root
+            .join(schema::CLASSIFICATION_DIR)
+            .join(format!("{}.toml", catalog.catalog));
+        return match fs::symlink_metadata(&path) {
+            Ok(_) => Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!("formal proofs cannot use policy {}", path.display()),
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(error) => Err(io_path(&path, error)),
+        };
     }
-    let cells: Vec<CatalogCell> = match catalog_name {
-        "test262" => catalog::extract_test262_cells(
-            &root.join("target").join("authority").join("test262"),
-            catalog_name,
-        )?,
-        _ => {
+    let mut policies = BTreeMap::new();
+    for (id, policy) in
+        classification::catalog_policies(root, &catalog.catalog, &catalog.identifiers)?
+    {
+        let obligation =
+            logical_obligation(&catalog.catalog, &id, runner.execution_mode(), platform)?;
+        if policies.insert(obligation.key, policy).is_some() {
             return Err(VerificationError::new(
-                ErrorCode::ToolMissing,
-                format!(
-                    "{}: classification policy exists but no exact catalog-cell loader is registered",
-                    policy.display()
-                ),
+                ErrorCode::Duplicate,
+                format!("duplicate policy key `{id}`"),
             ));
         }
-    };
-    let extracted: Vec<String> = cells.iter().map(CatalogCell::rendered_identity).collect();
-    if extracted != identifiers {
-        return Err(VerificationError::new(
-            ErrorCode::SetMismatch,
-            format!(
-                "classification universe for `{catalog_name}` does not match the locked manifest"
-            ),
-        ));
     }
-    let mut universes = BTreeMap::new();
-    universes.insert(catalog_name.to_owned(), cells);
-    let states = classification::load_classifications(root, &universes)?;
-    if obligations.len() != identifiers.len() {
-        return Err(VerificationError::new(
-            ErrorCode::SetMismatch,
-            "logical obligations do not cover the classification universe",
-        ));
-    }
-    identifiers
-        .iter()
-        .zip(obligations)
-        .map(|(identifier, obligation)| {
-            states
-                .get(identifier)
-                .copied()
-                .map(|state| (obligation.key.clone(), state))
-                .ok_or_else(|| {
-                    VerificationError::new(
-                        ErrorCode::SetMismatch,
-                        format!("classification state is missing for `{identifier}`"),
-                    )
-                })
-        })
-        .collect()
+    Ok(policies)
 }
 
 /// Executor backing: an internal adapter, an injected lane worker, or a typed
@@ -574,108 +498,80 @@ impl SuiteAdapter {
         };
         Ok(Self::External(executor))
     }
-
-    /// Executes one obligation through an internal path. Result is a worker
-    /// outcome; the parent — never this function — derives PASS from it.
-    fn evaluate(&self, _request: &LaneRequest) -> Result<LaneOutcome> {
-        match self {
-            Self::Missing(detail) => Ok(LaneOutcome::BlockingFail {
-                detail: detail.clone(),
-            }),
-            Self::External(_) => Err(VerificationError::new(
-                ErrorCode::Schema,
-                "external lane adapter reached the internal evaluator",
-            )),
-        }
-    }
 }
 
-/// Parent-side lane driver over suite adapters and locked classifications.
 struct SuiteExecutor {
     adapter: SuiteAdapter,
-    classifications: BTreeMap<ObligationKey, ClassificationState>,
+    policies: BTreeMap<ObligationKey, LockedPolicy>,
+    binding: LaneBinding,
 }
 
-impl LaneExecutor for SuiteExecutor {
-    fn run(&mut self, request: &LaneRequest) -> Result<LaneProcessResult> {
-        if let Some(outcome) = fourslash_lane_outcome(request.key()) {
-            return lane_result(request, outcome, Instant::now());
-        }
-        if let Some(ClassificationState::NonPass(state)) = self.classifications.get(request.key()) {
-            return lane_result(
-                request,
-                classified_outcome(*state, request.key()),
-                Instant::now(),
+impl SuiteExecutor {
+    fn observe(&mut self, id: u64, obligation: &LogicalObligation) -> Result<EvidenceRow> {
+        let key = &obligation.key;
+        let argv = vec![
+            "bamts-verification::suite::worker".to_owned(),
+            key.to_string(),
+        ];
+        let cwd = WorkingDirectoryPolicy::RepositoryRoot;
+        let obs = &obligation.observables;
+        if let Some(policy) = self.policies.get(key) {
+            let facet = obs.first().ok_or_else(|| {
+                VerificationError::new(ErrorCode::Schema, format!("missing observable for `{key}`"))
+            })?;
+            if policy.state.is_pass() || obs.len() != 1 {
+                return Err(VerificationError::new(
+                    ErrorCode::Schema,
+                    format!("invalid policy for `{key}`"),
+                ));
+            }
+            let artifacts = BTreeMap::from([(facet.clone(), policy.evidence_sha256.clone())]);
+            return EvidenceRow::new(
+                key.clone(),
+                argv,
+                cwd,
+                obs.clone(),
+                artifacts,
+                policy.state,
+                0,
+                policy.detail(),
             );
         }
-        if let SuiteAdapter::External(executor) = &mut self.adapter {
-            return executor.run(request);
-        }
-        let started = Instant::now();
-        let outcome = self.adapter.evaluate(request)?;
-        lane_result(request, outcome, started)
-    }
-}
-
-/// The `typescript-7.0.2` manifest carries `fourslash/…` language-service
-/// authority obligations, and no classification policy exists for that
-/// catalog (`verification/classification/` holds only `test262.toml`), so the
-/// executor routes them itself: the internal fourslash DSL is an exact
-/// completion-contract exclusion and must surface as
-/// `INAPPLICABLE_LANGUAGE_SERVICE`, never as a malformed-path blocking error
-/// from the compiler lane.
-fn fourslash_lane_outcome(key: &ObligationKey) -> Option<LaneOutcome> {
-    key.case().starts_with("fourslash/").then(|| {
-        LaneOutcome::InapplicableLanguageService {
-            detail: format!(
-                "fourslash language-service authority case `{}` routed out of the compiler lane (internal fourslash DSL is an exact exclusion)",
-                key.case()
-            ),
-        }
-    })
-}
-
-fn lane_result(
-    request: &LaneRequest,
-    outcome: LaneOutcome,
-    started: Instant,
-) -> Result<LaneProcessResult> {
-    let response = LaneResponse::new(
-        request.binding().clone(),
-        request.request_id(),
-        request.key().clone(),
-        outcome,
-    )?;
-    let body = serde_json::to_vec(&response).map_err(|error| {
-        VerificationError::new(
-            ErrorCode::Json,
-            format!(
-                "cannot encode lane response for `{}`: {error}",
-                request.key()
-            ),
-        )
-    })?;
-    Ok(LaneProcessResult {
-        observation: ProcessObservation::Exited { code: 0 },
-        response_body: Some(body),
-        duration_ms: started.elapsed().as_millis() as u64,
-        detail: String::new(),
-    })
-}
-
-fn classified_outcome(state: NonPassState, key: &ObligationKey) -> LaneOutcome {
-    let detail = format!("locked classification for `{key}`");
-    match state {
-        NonPassState::BlockingFail => LaneOutcome::BlockingFail { detail },
-        NonPassState::InapplicableLanguageService => {
-            LaneOutcome::InapplicableLanguageService { detail }
-        }
-        NonPassState::InapplicableOutOfScopeHostFeature => {
-            LaneOutcome::InapplicableOutOfScopeHostFeature { detail }
-        }
-        NonPassState::InapplicableV8Internal => LaneOutcome::InapplicableV8Internal { detail },
-        NonPassState::InapplicableCatalogError => LaneOutcome::InapplicableCatalogError { detail },
-        NonPassState::ExternalBlocked => LaneOutcome::ExternalBlocked { detail },
+        let executor = match &mut self.adapter {
+            SuiteAdapter::External(executor) => executor,
+            SuiteAdapter::Missing(detail) => {
+                return EvidenceRow::new(
+                    key.clone(),
+                    argv,
+                    cwd,
+                    obs.clone(),
+                    BTreeMap::new(),
+                    crate::evidence::TerminalState::BlockingFail,
+                    0,
+                    detail.clone(),
+                );
+            }
+        };
+        let request = LaneRequest::new(
+            self.binding.clone(),
+            id,
+            key.clone(),
+            obs.clone(),
+            argv,
+            cwd,
+            CASE_TIMEOUT_MS,
+        )?;
+        let process = executor
+            .run(&request)
+            .unwrap_or_else(|error| LaneProcessResult {
+                observation: ProcessObservation::Exited { code: 1 },
+                response_body: None,
+                duration_ms: 0,
+                detail: error.to_string(),
+            });
+        let row = derive_row(&request, process)?;
+        classification::validate_policy_row(None, &row)?;
+        Ok(row)
     }
 }
 
@@ -716,12 +612,7 @@ pub fn run_suite(root: &Path, request: &SuiteRunRequest) -> Result<SuiteReport> 
     let catalog = load_catalog_manifest(root, &request.catalog)?;
     let obligations =
         materialize_obligations(&request.catalog, &catalog.identifiers, runner, &platform)?;
-    let classifications = load_obligation_classifications(
-        root,
-        &request.catalog,
-        &catalog.identifiers,
-        &obligations,
-    )?;
+    let policies = load_locked_policies(root, &catalog, runner, &platform)?;
     let adapter = SuiteAdapter::build(root, &request.catalog, runner)?;
     let keys: Vec<ObligationKey> = obligations.iter().map(|entry| entry.key.clone()).collect();
     let shard = ShardIdentity::plan(request.shard, &keys)?;
@@ -732,7 +623,8 @@ pub fn run_suite(root: &Path, request: &SuiteRunRequest) -> Result<SuiteReport> 
 
     let executor = SuiteExecutor {
         adapter,
-        classifications,
+        policies,
+        binding: lane_binding,
     };
     let temp = temp_sibling(&request.receipt);
     if let Some(parent) = request
@@ -747,31 +639,9 @@ pub fn run_suite(root: &Path, request: &SuiteRunRequest) -> Result<SuiteReport> 
         let file = File::create(&temp).map_err(|error| io_path(&temp, error))?;
         let mut writer = EvidenceWriter::new(BufWriter::new(file), header)?;
         let mut executor = executor;
-        for (ordinal, index) in members.iter().enumerate() {
+        for (id, index) in (1..).zip(&members) {
             let obligation = &obligations[*index];
-            let lane_request = LaneRequest::new(
-                lane_binding.clone(),
-                (ordinal + 1) as u64,
-                obligation.key.clone(),
-                obligation.observables.clone(),
-                vec![
-                    "bamts-verification::suite::worker".to_owned(),
-                    obligation.key.to_string(),
-                ],
-                WorkingDirectoryPolicy::RepositoryRoot,
-                CASE_TIMEOUT_MS,
-            )?;
-            let process = match executor.run(&lane_request) {
-                Ok(process) => process,
-                Err(error) => LaneProcessResult {
-                    observation: ProcessObservation::Exited { code: 1 },
-                    response_body: None,
-                    duration_ms: 0,
-                    detail: error.to_string(),
-                },
-            };
-            // PASS exists only inside `derive_row`; the suite cannot mint it.
-            let row = derive_row(&lane_request, process)?;
+            let row = executor.observe(id, obligation)?;
             *states.entry(row.state().as_str().to_owned()).or_default() += 1;
             writer.write_row(&row)?;
         }
@@ -785,7 +655,7 @@ pub fn run_suite(root: &Path, request: &SuiteRunRequest) -> Result<SuiteReport> 
             Ok(SuiteReport {
                 catalog: request.catalog.clone(),
                 runner: runner.as_str().to_owned(),
-                platform: platform.clone(),
+                platform: keys[0].platform().to_owned(),
                 obligations: keys.len(),
                 rows: members.len(),
                 states,
@@ -890,6 +760,29 @@ fn select_directory_rows(rows: Vec<ReportRow>, directory: &str) -> Vec<ReportRow
         .collect()
 }
 
+fn checked_baseline(
+    row: &EvidenceRow,
+    obligations: &[LogicalObligation],
+    policies: &BTreeMap<ObligationKey, LockedPolicy>,
+) -> Result<ReportRow> {
+    let index = obligations
+        .binary_search_by(|entry| entry.key.cmp(row.key()))
+        .map_err(|_| {
+            VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!("the catalog does not contain `{}`", row.key()),
+            )
+        })?;
+    if row.observables() != &obligations[index].observables {
+        return Err(VerificationError::new(
+            ErrorCode::SetMismatch,
+            format!("baseline row `{}` has an unbound facet", row.key()),
+        ));
+    }
+    classification::validate_policy_row(policies.get(row.key()), row)?;
+    Ok(ReportRow::from_evidence(row))
+}
+
 /// Reruns the selected rows on the platform the baseline recorded: the rows
 /// of `family` plus a sample of the passing rows, or every passing row of
 /// `directory`.
@@ -900,114 +793,73 @@ fn select_directory_rows(rows: Vec<ReportRow>, directory: &str) -> Vec<ReportRow
 /// the same lane executor and `derive_row` as a sweep, so a rerun cannot mint a
 /// `PASS` that a sweep could not.
 pub fn recount_suite(root: &Path, request: &SuiteRecountRequest) -> Result<SuiteRecount> {
-    let rows = read_receipt(&request.baseline)?;
-    let (before, platform): (Vec<ReportRow>, String) = match &request.selector {
+    let runner = resolve_runner(&request.catalog, &request.runner)?;
+    let mut reader = EvidenceReader::open(&request.baseline)?;
+    let first = reader
+        .next_row()?
+        .ok_or_else(|| VerificationError::new(ErrorCode::Schema, "empty baseline"))?;
+    let platform = canonical_platform(first.key().platform())?;
+    let catalog = load_catalog_manifest(root, &request.catalog)?;
+    let obligations =
+        materialize_obligations(&request.catalog, &catalog.identifiers, runner, &platform)?;
+    let policies = load_locked_policies(root, &catalog, runner, &platform)?;
+    let mut rows = vec![checked_baseline(&first, &obligations, &policies)?];
+    while let Some(row) = reader.next_row()? {
+        rows.push(checked_baseline(&row, &obligations, &policies)?);
+    }
+    reader.finish()?;
+    let before = match &request.selector {
         SuiteRecountSelector::Family { family, guard } => {
-            let (mut selected, others): (Vec<ReportRow>, Vec<ReportRow>) = rows
+            let (mut selected, others): (Vec<_>, Vec<_>) = rows
                 .into_iter()
                 .partition(|row| row.family().as_deref() == Some(family.as_str()));
-            let Some(first) = selected.first() else {
+            if selected.is_empty() {
                 return Err(VerificationError::new(
                     ErrorCode::Usage,
                     format!(
-                        "{}: no row belongs to family `{}`",
-                        request.baseline.display(),
-                        family
+                        "{}: no row belongs to family `{family}`",
+                        request.baseline.display()
                     ),
-                ));
-            };
-            let platform = canonical_platform(first.key().platform())?;
-            if selected.iter().any(|row| row.key().platform() != platform) {
-                return Err(VerificationError::new(
-                    ErrorCode::Usage,
-                    format!("family `{family}` spans more than one platform"),
                 ));
             }
             let passing = others
                 .into_iter()
-                .filter(|row| row.state().is_pass() && row.key().platform() == platform)
+                .filter(|row| row.state().is_pass())
                 .collect();
             selected.extend(evenly_spaced(passing, *guard));
-            (selected, platform)
+            selected
         }
         SuiteRecountSelector::Directory { directory } => {
             let directory = normalize_recount_directory(directory)?;
             let selected = select_directory_rows(rows, &directory);
-            let Some(first) = selected.first() else {
+            if selected.is_empty() {
                 return Err(VerificationError::new(
                     ErrorCode::Usage,
                     format!(
-                        "{}: no baseline row is a PASS in directory `{}`",
-                        request.baseline.display(),
-                        directory
+                        "{}: no baseline row is a PASS in directory `{directory}`",
+                        request.baseline.display()
                     ),
                 ));
-            };
-            let platform = canonical_platform(first.key().platform())?;
-            if selected.iter().any(|row| row.key().platform() != platform) {
-                return Err(VerificationError::new(
-                    ErrorCode::Usage,
-                    format!("directory `{directory}` spans more than one platform"),
-                ));
             }
-            (selected, platform)
+            selected
         }
     };
-    let runner = resolve_runner(&request.catalog, &request.runner)?;
-    let catalog = load_catalog_manifest(root, &request.catalog)?;
-    let obligations =
-        materialize_obligations(&request.catalog, &catalog.identifiers, runner, &platform)?;
-    let classifications = load_obligation_classifications(
-        root,
-        &request.catalog,
-        &catalog.identifiers,
-        &obligations,
-    )?;
     let adapter = SuiteAdapter::build(root, &request.catalog, runner)?;
     let lane_binding = fresh_lane_binding(root, runner)?;
     let mut executor = SuiteExecutor {
         adapter,
-        classifications,
+        policies,
+        binding: lane_binding,
     };
     let mut after = Vec::with_capacity(before.len());
-    for (ordinal, row) in before.iter().enumerate() {
+    for (id, row) in (1..).zip(&before) {
         // The catalog is strictly increasing by key, so a search finds the row.
-        let Ok(index) = obligations.binary_search_by(|entry| entry.key.cmp(row.key())) else {
-            return Err(VerificationError::new(
-                ErrorCode::SetMismatch,
-                format!(
-                    "the baseline names `{}`, which the `{}` catalog does not contain",
-                    row.key(),
-                    request.catalog
-                ),
-            ));
-        };
+        let index = obligations
+            .binary_search_by(|entry| entry.key.cmp(row.key()))
+            .expect("checked_baseline validated all keys in this immutable catalog");
         let obligation = &obligations[index];
-        let lane_request = LaneRequest::new(
-            lane_binding.clone(),
-            (ordinal + 1) as u64,
-            obligation.key.clone(),
-            obligation.observables.clone(),
-            vec![
-                "bamts-verification::suite::worker".to_owned(),
-                obligation.key.to_string(),
-            ],
-            WorkingDirectoryPolicy::RepositoryRoot,
-            CASE_TIMEOUT_MS,
-        )?;
-        let process = match executor.run(&lane_request) {
-            Ok(process) => process,
-            Err(error) => LaneProcessResult {
-                observation: ProcessObservation::Exited { code: 1 },
-                response_body: None,
-                duration_ms: 0,
-                detail: error.to_string(),
-            },
-        };
-        after.push(ReportRow::from_evidence(&derive_row(
-            &lane_request,
-            process,
-        )?));
+        let row = executor.observe(id, obligation)?;
+        after.push(ReportRow::from_evidence(&row));
     }
     Ok(SuiteRecount { before, after })
 }
@@ -1016,7 +868,7 @@ pub fn recount_suite(root: &Path, request: &SuiteRecountRequest) -> Result<Suite
 ///
 /// Discovery is bounded and rejects wrong catalog, mixed runner/platform,
 /// stale or wrong shard identities, mixed run bindings, and empty receipts.
-/// The ordered interleave is delegated to [`merge_shards`], which keeps one
+/// The ordered interleave is staged by `stage_shards`, which keeps one
 /// live row per shard and rejects missing/extra/duplicate rows.
 pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteReport> {
     let catalog = request.catalog.as_str();
@@ -1052,16 +904,17 @@ pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteRepo
                 format!("{}: receipt carries no obligation rows", path.display()),
             ));
         };
-        let header = reader.header().clone();
-        let _footer = reader.finish()?;
         if first_row.key().catalog() != catalog {
-            // A workflow may pass the shared receipts root; only complete,
-            // internally valid documents for other catalogs are ignored.
+            admit_merge_row(&first_row, first_row.key())?;
+            while let Some(row) = reader.next_row()? {
+                admit_merge_row(&row, first_row.key())?;
+            }
+            reader.finish()?;
             continue;
         }
         probes.push(ShardProbe {
             path: path.clone(),
-            header,
+            header: reader.header().clone(),
             first_row,
         });
     }
@@ -1117,8 +970,7 @@ pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteRepo
 
     let manifest = load_catalog_manifest(root, catalog)?;
     let obligations = materialize_obligations(catalog, &manifest.identifiers, runner, platform)?;
-    let _classifications =
-        load_obligation_classifications(root, catalog, &manifest.identifiers, &obligations)?;
+    let policies = load_locked_policies(root, &manifest, runner, platform)?;
     let current_binding = current_run_binding(root, catalog)?;
     if binding != current_binding {
         return Err(VerificationError::new(
@@ -1167,13 +1019,54 @@ pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteRepo
     }
 
     let shard_paths: Vec<PathBuf> = probes.iter().map(|probe| probe.path.clone()).collect();
-    merge_shards(&shard_paths, &keys, out, mode)?;
+    let staged = stage_shards(&shard_paths, &keys, out)?;
 
-    // Bounded closure proof: the published image streams again and its
-    // footer must account for exactly the canonical catalog.
-    let mut reader = EvidenceReader::open(out)?;
+    let mut reader = staged.open()?;
+    if *reader.header().binding() != current_binding {
+        return Err(VerificationError::new(
+            ErrorCode::Digest,
+            "staged merge run binding differs from the current binding",
+        ));
+    }
+    if reader.header().execution() != probes[0].header.execution() {
+        return Err(VerificationError::new(
+            ErrorCode::Digest,
+            "staged merge execution binding differs from the probed shard execution",
+        ));
+    }
     let mut states: BTreeMap<String, usize> = BTreeMap::new();
-    while let Some(row) = reader.next_row()? {
+    for (index, obligation) in obligations.iter().enumerate() {
+        let Some(row) = reader.next_row()? else {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!(
+                    "staged merge is missing row {index} for `{}`",
+                    obligation.key
+                ),
+            ));
+        };
+        if row.key() != &obligation.key {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!(
+                    "staged merge row {index} is `{}`, expected `{}`",
+                    row.key(),
+                    obligation.key
+                ),
+            ));
+        }
+        if row.observables() != &obligation.observables {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!(
+                    "staged merge row `{}` observables {:?} do not equal the declared observables {:?}",
+                    row.key(),
+                    row.observables(),
+                    obligation.observables
+                ),
+            ));
+        }
+        classification::validate_policy_row(policies.get(row.key()), &row)?;
         *states.entry(row.state().as_str().to_owned()).or_default() += 1;
     }
     let footer = reader.finish()?;
@@ -1187,14 +1080,17 @@ pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteRepo
             ),
         ));
     }
+    let obligation_set_digest = footer.obligation_set_digest().to_owned();
+    let platform = keys[0].platform().to_owned();
+    staged.publish(mode)?;
     Ok(SuiteReport {
         catalog: catalog.to_owned(),
         runner: runner.as_str().to_owned(),
-        platform: platform.clone(),
+        platform,
         obligations: keys.len(),
         rows: footer.row_count(),
         states,
-        obligation_set_digest: crate::shard::digest_obligation_set(keys.iter()),
+        obligation_set_digest,
         out: out.to_path_buf(),
         shard: ShardSpec::unsharded(),
         documents: shard_paths.len(),
@@ -1204,9 +1100,7 @@ pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteRepo
 /// Authority directories under `target/authority` that this catalog reads.
 fn authority_dirs(catalog: &str) -> &'static [&'static str] {
     match catalog {
-        "typescript-7.0.2" => &["typescript-7.0.2", "typescript-7.0.2-tests"],
-        "typescript-6.0.2" => &["typescript-6.0.2-tests"],
-        "typescript-5.9.3" => &["typescript-5.9.3-tests"],
+        schema::TYPESCRIPT_RELEASE => &["typescript-7.0.2", "typescript-7.0.2-tests"],
         "test262" => &["test262"],
         _ => &[],
     }
@@ -1289,47 +1183,14 @@ fn file_sha256(path: &Path) -> Result<String> {
 /// Bounded runtime for host-identity probes.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Candidate tree identity for a committed tree: a versioned projection of
-/// committed source, not the raw tree hash.
+/// `sha256("bamti-candidate-source/v2\0" + stream)` binds sorted paths,
+/// modes, types and object IDs from the committed tree. Only regular blobs
+/// at generated ledger, receipt and release-index paths are omitted. Links
+/// stay bound as source; parent tree IDs would also bind the omitted files.
 ///
-/// The digest is `sha256("bamti-candidate-source/v1\0" + stream)`. The stream
-/// is the deterministic, byte-sorted sequence of every committed Git tree
-/// entry of the resolved `HEAD` tree except exact generated run outputs:
-/// `proof/completeness-ledger.json` and the immediate regular-file `.jsonl`
-/// children of the canonical receipt-set directories declared by
-/// [`crate::rebuild::RECEIPT_SET_DIRS`]. Each retained entry contributes its
-/// mode, object type, object ID, and exact path bytes, so executable bits,
-/// symlink targets, submodules, and path names stay bound; parent tree IDs
-/// are never hashed, so a receipt-only landing commit that only rewrites
-/// generated leaves leaves this digest unchanged.
-///
-/// Generated outputs are excluded only as regular blob files. A symlink or
-/// submodule standing at an output path is retained and therefore cannot use
-/// that location to hide source; nested files, sibling directories, and
-/// suffix or case lookalikes were never outputs to begin with.
-///
-/// A v2 receipt is only valid for a clean committed tree. The dirty gate
-/// mirrors the identical path policy over
-/// `git status --porcelain=v1 -z --untracked-files=all`: modification,
-/// staging, deletion, addition, type change, conflict, and untracked entries
-/// at source paths are refused, a rename or copy crossing the source/output
-/// boundary is refused on either end, an unmerged record is refused even at
-/// an output name, and an untracked entry at an output path is permitted only
-/// as a regular file. Deletion or modification of a generated output never
-/// dirties the tree. Truncated or malformed Git output is refused; no digest
-/// is ever produced from partial records. Git runs through the pinned
-/// process boundary, so a user's global gitconfig — especially
-/// `core.excludesfile` — cannot silently hide untracked content.
-///
-/// The capture is an atomic snapshot of one committed tree. The git probes
-/// are separate processes, so after the gate completes `HEAD` is resolved a
-/// second time and a capture that observed `HEAD` move between resolution
-/// and completion is refused, never digested: the dirty gate and the hashed
-/// enumeration always describe the same commit.
-/// Two captures of the same committed tree always produce the same digest.
-/// The namespace version makes receipts captured by the former full-tree
-/// algorithm (`git-tree\0` prefix) permanently stale at merge/admission; old
-/// receipts require genuine reruns and must never be rewritten to fit.
+/// Capture requires a stable `HEAD` tree and matching worktree probes. Each
+/// probe checks the release index directly because Git can ignore its path
+/// even when a link or directory replaces the generated file.
 fn candidate_tree_digest(root: &Path) -> Result<String> {
     let tree = resolve_head_tree(root)?;
     candidate_tree_digest_against(root, &tree)
@@ -1358,8 +1219,6 @@ fn candidate_tree_digest_against(root: &Path, tree: &str) -> Result<String> {
             ),
         ));
     }
-    // A worktree write after the first status read leaves HEAD stable but
-    // tears the dirty gate: re-probe and refuse on any change.
     let restatus = capture_worktree_status(root)?;
     worktree_status_stable(&status, &restatus)?;
     let mut hasher = Sha256::new();
@@ -1369,25 +1228,34 @@ fn candidate_tree_digest_against(root: &Path, tree: &str) -> Result<String> {
     Ok(schema::sha256_hex(&hasher.finalize()))
 }
 
-/// Captures the full porcelain worktree status bytes compared by
-/// [`worktree_status_stable`] to detect writes between probes.
-fn capture_worktree_status(root: &Path) -> Result<Vec<u8>> {
-    git_probe(
+#[derive(Debug, PartialEq, Eq)]
+struct WorktreeStatus {
+    porcelain: Vec<u8>,
+    release_index: Option<fs::FileType>,
+}
+
+fn capture_worktree_status(root: &Path) -> Result<WorktreeStatus> {
+    let porcelain = git_probe(
         root,
         &[
+            "-c",
+            "core.ignorecase=false",
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
             "--ignore-submodules=none",
         ],
-    )
+    )?;
+    let release_index = crate::rebuild::release_index_kind(root)
+        .map_err(|error| io_path(&root.join(RELEASE_INDEX_PATH), error))?;
+    Ok(WorktreeStatus {
+        porcelain,
+        release_index,
+    })
 }
 
-/// Refuses a capture whose worktree status changed between two probes: even
-/// with a stable HEAD, a mid-capture write tears the dirty gate the first
-/// probe established.
-fn worktree_status_stable(before: &[u8], after: &[u8]) -> Result<()> {
+fn worktree_status_stable(before: &WorktreeStatus, after: &WorktreeStatus) -> Result<()> {
     if before == after {
         return Ok(());
     }
@@ -1399,7 +1267,7 @@ fn worktree_status_stable(before: &[u8], after: &[u8]) -> Result<()> {
 
 /// Domain separator of the committed-source projection algorithm. A change
 /// to the exclusion policy or to the stream encoding must bump the version.
-const CANDIDATE_SOURCE_NAMESPACE: &[u8] = b"bamti-candidate-source/v1";
+const CANDIDATE_SOURCE_NAMESPACE: &[u8] = b"bamti-candidate-source/v2";
 
 /// Bounded window for the recursive committed-tree enumeration. The 64-KiB
 /// probe window would silently truncate the `ls-tree` listing of any
@@ -1691,14 +1559,6 @@ fn worktree_path(root: &Path, path: &[u8]) -> Result<PathBuf> {
     Ok(root.join(text))
 }
 
-/// Whether the worktree entry at one raw Git path is a regular file. Symlink
-/// metadata is used so a symlink standing at an output path is never
-/// mistaken for the generated file it names.
-fn worktree_file_is_regular(root: &Path, path: &[u8]) -> Result<bool> {
-    let addressed = worktree_path(root, path)?;
-    Ok(fs::symlink_metadata(&addressed).is_ok_and(|meta| meta.is_file()))
-}
-
 fn dirty_source(detail: String) -> VerificationError {
     VerificationError::new(
         ErrorCode::Schema,
@@ -1713,8 +1573,27 @@ fn dirty_source(detail: String) -> VerificationError {
 /// untracked or modified output is tolerated only while the worktree entry
 /// is a regular file. Existing HEAD and index entries must also be regular:
 /// deleting or replacing a source-bound symlink is still a source change.
-fn refuse_dirty_source(root: &Path, status: &[u8], committed: &[TreeRecord]) -> Result<()> {
-    let changes = parse_status_records(status)?;
+fn refuse_dirty_source(
+    root: &Path,
+    status: &WorktreeStatus,
+    committed: &[TreeRecord],
+) -> Result<()> {
+    if let Some(kind) = status.release_index
+        && !kind.is_file()
+        && !committed.iter().any(|entry| {
+            let suffix = entry.path.strip_prefix(RELEASE_INDEX_PATH.as_bytes());
+            match (suffix, entry.mode.as_str()) {
+                (Some([]), "120000") => kind.is_symlink(),
+                (Some([]), "160000") | (Some([b'/', _, ..]), _) => kind.is_dir(),
+                _ => false,
+            }
+        })
+    {
+        return Err(dirty_source(format!(
+            "`{RELEASE_INDEX_PATH}` is not a regular generated file"
+        )));
+    }
+    let changes = parse_status_records(&status.porcelain)?;
     if changes.is_empty() {
         return Ok(());
     }
@@ -1780,12 +1659,15 @@ fn refuse_dirty_source(root: &Path, status: &[u8], committed: &[TreeRecord]) -> 
         }
         // Even a staged deletion may have been recreated in the worktree.
         // A recreated symlink or directory must not inherit the deletion exemption.
-        if (!record.removes_from_worktree()
-            || worktree_path(root, &record.path)?
+        let kind = if record.path == RELEASE_INDEX_PATH.as_bytes() {
+            status.release_index
+        } else {
+            worktree_path(root, &record.path)?
                 .symlink_metadata()
-                .is_ok())
-            && !worktree_file_is_regular(root, &record.path)?
-        {
+                .ok()
+                .map(|meta| meta.file_type())
+        };
+        if !kind.map_or(record.removes_from_worktree(), |kind| kind.is_file()) {
             return Err(dirty_source(format!(
                 "`{}` stands at a generated output path but is not a regular file",
                 String::from_utf8_lossy(&record.path)
@@ -1879,12 +1761,10 @@ fn current_run_snapshot(root: &Path) -> Result<RunSnapshot> {
 /// harness would leave stale receipts verifying.
 ///
 /// A catalog whose runners resolve to different workers has no single
-/// executing binary, so this refuses rather than silently choosing one. A
-/// catalog with no declared runners can name no worker, so the harness stands;
-/// an unrecognized catalog is rejected downstream, where the receipt is read.
+/// executing binary, so this refuses rather than silently choosing one.
+/// Only declared in-process runners use the harness as their executable.
 fn candidate_binary(root: &Path, catalog: &str) -> Result<PathBuf> {
-    let programs: BTreeSet<PathBuf> = allowed_runners(catalog)
-        .unwrap_or(&[])
+    let programs: BTreeSet<PathBuf> = allowed_runners(catalog)?
         .iter()
         .filter_map(|runner| lane_program(root, *runner))
         .collect();
@@ -1993,6 +1873,9 @@ mod tests {
     use super::*;
     use crate::{evidence::TerminalState, shard::ExecutionMode};
 
+    const FORMAL_POLICY_PLATFORM: &str = "x86_64-unknown-linux-gnu";
+    const DARWIN_PRODUCER: &str = "aarch64-apple-darwin";
+
     struct Scratch {
         root: PathBuf,
     }
@@ -2030,6 +1913,7 @@ mod tests {
     }
 
     fn manifest_bytes(
+        catalog: &str,
         identifiers: &[&str],
         source_ledger: &str,
         identifiers_sha256: &str,
@@ -2046,7 +1930,7 @@ mod tests {
             .join(", ");
         format!(
             "{{\"schema\": \"{MANIFEST_SCHEMA}\", \"source_ledger_sha256\": \"{source_ledger}\", \
-             \"catalogs\": [{{\"extractor\": {{}}, \"id\": \"formal-redex\", \
+             \"catalogs\": [{{\"extractor\": {{}}, \"id\": \"{catalog}\", \
              \"identifier_count\": {}, \"identifiers\": [{}], \
              \"identifiers_sha256\": \"{}\", \
              \"source\": {{\"pin\": \"p\", \"url\": \"u\", \"digest_algorithm\": \"sha256\", \
@@ -2060,6 +1944,15 @@ mod tests {
     }
 
     fn manifest_root(label: &str, identifiers: &[&str]) -> (Scratch, Vec<String>) {
+        manifest_root_with(label, identifiers, "formal-redex", |_| {})
+    }
+
+    fn manifest_root_with(
+        label: &str,
+        identifiers: &[&str],
+        catalog: &str,
+        prepare: impl FnOnce(&Scratch),
+    ) -> (Scratch, Vec<String>) {
         let scratch = Scratch::new(label);
         let sources = b"[[source]]\n";
         let source_ledger = schema::sha256_hex(sources);
@@ -2072,7 +1965,7 @@ mod tests {
         scratch.write("vendor/sources.toml", sources);
         scratch.write(
             "verification/manifest.lock.json",
-            &manifest_bytes(identifiers, &source_ledger, &digest),
+            &manifest_bytes(catalog, identifiers, &source_ledger, &digest),
         );
         scratch.write(
             "rust-toolchain.toml",
@@ -2082,6 +1975,7 @@ mod tests {
             ".gitignore",
             b"receipts/\npartial/\nstale/\nextra/\nwrong-mode/\ntwo/\nduplicate/\n*.jsonl\nout*.jsonl\n",
         );
+        prepare(&scratch);
         let run_git = |args: &[&str]| {
             let status = std::process::Command::new("git")
                 .args(args)
@@ -2108,12 +2002,12 @@ mod tests {
     fn current_run_bindings_scope_authority_but_share_run_identity() {
         let (scratch, _) = manifest_root("binding-map", &["jit.a"]);
         scratch.write(
-            "verification/classification/catalog-a.toml",
-            b"catalog = \"a\"\n",
+            "verification/classification/formal-lean.toml",
+            b"catalog = \"formal-lean\"\n",
         );
         scratch.write(
-            "verification/classification/catalog-b.toml",
-            b"catalog = \"b\"\n",
+            "verification/classification/formal-quint.toml",
+            b"catalog = \"formal-quint\"\n",
         );
         let run_git = |args: &[&str]| {
             let status = std::process::Command::new("git")
@@ -2133,15 +2027,15 @@ mod tests {
             "-qm",
             "classification fixtures",
         ]);
-        let catalogs = BTreeSet::from(["catalog-b".to_owned(), "catalog-a".to_owned()]);
+        let catalogs = BTreeSet::from(["formal-quint".to_owned(), "formal-lean".to_owned()]);
 
         let bindings = current_run_bindings(&scratch.root, &catalogs).expect("bindings");
         assert_eq!(
             bindings.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["catalog-a", "catalog-b"]
+            ["formal-lean", "formal-quint"]
         );
-        let first = &bindings["catalog-a"];
-        let second = &bindings["catalog-b"];
+        let first = &bindings["formal-lean"];
+        let second = &bindings["formal-quint"];
         assert_ne!(first.authority_digest(), second.authority_digest());
         assert!(first.same_run_as(second));
     }
@@ -2313,10 +2207,38 @@ mod tests {
     }
 
     #[test]
+    fn compiler_selection_rejects_every_unpinned_release_before_reading_inputs() {
+        for catalog in [
+            "typescript-5.9.3",
+            "typescript-6.0.2",
+            "typescript-7.0.1",
+            "typescript-7.0.2-extra",
+        ] {
+            for runner in ["", "compiler"] {
+                let error = resolve_runner(catalog, runner).expect_err("unbound compiler release");
+                assert_eq!(error.code(), ErrorCode::Usage, "{catalog}/{runner}");
+            }
+            let error = load_catalog_manifest(Path::new(""), catalog)
+                .expect_err("unbound catalog must not reach the manifest");
+            assert_eq!(error.code(), ErrorCode::Usage, "{catalog}");
+            let request = SuiteRecountRequest {
+                catalog: catalog.to_owned(),
+                runner: "compiler".to_owned(),
+                baseline: PathBuf::new(),
+                selector: SuiteRecountSelector::Directory {
+                    directory: "compiler".to_owned(),
+                },
+            };
+            let error = recount_suite(Path::new(""), &request)
+                .expect_err("unbound catalog must not open the baseline");
+            assert_eq!(error.code(), ErrorCode::Usage, "{catalog}");
+        }
+    }
+
+    #[test]
     fn runner_allowlist_accepts_declared_and_rejects_mismatch() {
         let declared = [
             ("typescript-7.0.2", "compiler", SuiteRunner::Compiler),
-            ("typescript-6.0.2", "compiler", SuiteRunner::Compiler),
             ("test262", "interpreter", SuiteRunner::Interpreter),
             ("test262", "jit", SuiteRunner::Jit),
             ("test262", "aot", SuiteRunner::Aot),
@@ -2376,7 +2298,7 @@ mod tests {
                 .map(|entry| (*entry).to_owned())
                 .collect::<Vec<_>>(),
             SuiteRunner::Redex,
-            "ubuntu-latest",
+            DARWIN_PRODUCER,
         )
         .expect("obligations");
         assert_eq!(obligations.len(), 7);
@@ -2403,45 +2325,97 @@ mod tests {
     }
 
     #[test]
-    fn a_formal_name_may_itself_contain_the_separator() {
-        let (case, configuration, observables) = parse_logical_identifier(
-            "formal-redex",
-            "ecmascript/semantics.rkt::rule::property_get",
-        )
-        .expect("the manifest declares identifiers of this shape");
-        assert_eq!(case, "ecmascript/semantics.rkt");
-        assert_eq!(configuration, "rule::property_get");
-        assert_eq!(
-            observables,
-            BTreeSet::from(["rule::property_get".to_owned()])
-        );
+    fn formal_materialization_preserves_proof_identity_across_producer_hosts() {
+        for (catalog, runner, identifier) in [
+            (
+                "formal-lean",
+                SuiteRunner::Lean,
+                "Bamti/Abi.lean::generation_never_wraps",
+            ),
+            (
+                "formal-quint",
+                SuiteRunner::Quint,
+                "bytecode_cache_keys.qnt::CacheFieldIsolation",
+            ),
+            (
+                "formal-redex",
+                SuiteRunner::Redex,
+                "ecmascript/modules.rkt::rule::dynamic_import",
+            ),
+        ] {
+            let identifiers = [identifier.to_owned()];
+            for host in [DARWIN_PRODUCER, FORMAL_POLICY_PLATFORM] {
+                let obligations = materialize_obligations(catalog, &identifiers, runner, host)
+                    .expect("formal proof obligation");
+                assert_eq!(obligations.len(), 1, "{catalog}/{identifier} on {host}");
+                let obligation = &obligations[0];
+                assert_eq!(obligation.key.catalog(), catalog);
+                assert_eq!(obligation.key.case(), identifier);
+                assert_eq!(obligation.key.configuration(), "default");
+                assert_eq!(obligation.key.mode(), ExecutionMode::Interpreter);
+                assert_eq!(obligation.key.platform(), FORMAL_POLICY_PLATFORM);
+                assert_eq!(obligation.observables, BTreeSet::from(["proof".to_owned()]));
+            }
+            assert_eq!(runner.execution_mode(), ExecutionMode::Interpreter);
+            assert_eq!(
+                required_modes(catalog).expect("formal mode"),
+                [ExecutionMode::Interpreter]
+            );
+            assert_eq!(
+                runner_for_mode(catalog, ExecutionMode::Interpreter),
+                Some(runner)
+            );
+            for mode in [ExecutionMode::Aot, ExecutionMode::Jit] {
+                assert_eq!(runner_for_mode(catalog, mode), None, "{catalog}/{mode:?}");
+            }
+        }
     }
 
     #[test]
-    fn test262_is_proven_in_all_three_modes_and_other_catalogs_in_one() {
-        use crate::shard::ExecutionMode as Mode;
+    fn runtime_modes_and_compiler_mode_recover_only_declared_runners() {
         assert_eq!(
-            required_modes("test262").expect("modes"),
-            [Mode::Interpreter, Mode::Jit, Mode::Aot]
+            required_modes("test262").expect("runtime modes"),
+            [
+                ExecutionMode::Interpreter,
+                ExecutionMode::Jit,
+                ExecutionMode::Aot
+            ]
         );
-        for catalog in ["typescript-7.0.2", "formal-redex"] {
-            assert_eq!(required_modes(catalog).expect("modes"), [Mode::Aot]);
+        for (mode, runner) in [
+            (ExecutionMode::Interpreter, SuiteRunner::Interpreter),
+            (ExecutionMode::Jit, SuiteRunner::Jit),
+            (ExecutionMode::Aot, SuiteRunner::Aot),
+        ] {
+            assert_eq!(runner_for_mode("test262", mode), Some(runner));
         }
+        let catalog = schema::TYPESCRIPT_RELEASE;
+        assert_eq!(
+            required_modes(catalog).expect("compiler mode"),
+            [ExecutionMode::Aot]
+        );
+        assert_eq!(
+            runner_for_mode(catalog, ExecutionMode::Aot),
+            Some(SuiteRunner::Compiler)
+        );
+        for mode in [ExecutionMode::Interpreter, ExecutionMode::Jit] {
+            assert_eq!(runner_for_mode(catalog, mode), None, "{catalog}/{mode:?}");
+        }
+    }
+
+    fn redex_key(case: &str) -> ObligationKey {
+        ObligationKey::new(
+            "formal-redex",
+            case,
+            "default",
+            ExecutionMode::Interpreter,
+            FORMAL_POLICY_PLATFORM,
+        )
+        .expect("formal Redex key")
     }
 
     #[test]
     fn suite_never_mints_pass_without_exact_observables() {
-        fn key(case: &str) -> ObligationKey {
-            ObligationKey::new(
-                "formal-redex",
-                case,
-                "default",
-                ExecutionMode::Aot,
-                "ubuntu-latest",
-            )
-            .expect("key")
-        }
-        let declared = BTreeSet::from(["jit.a".to_owned()]);
+        let declared = BTreeSet::from(["proof".to_owned()]);
         let binding = LaneBinding::unbound(
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         )
@@ -2449,7 +2423,7 @@ mod tests {
         let request = LaneRequest::new(
             binding.clone(),
             7,
-            key("jit.a"),
+            redex_key("ecmascript/modules.rkt::rule::dynamic_import"),
             declared,
             vec!["bamts-verification::suite::worker".to_owned()],
             WorkingDirectoryPolicy::RepositoryRoot,
@@ -2461,7 +2435,7 @@ mod tests {
                 &LaneResponse::new(
                     binding.clone(),
                     request_id,
-                    key("jit.a"),
+                    request.key().clone(),
                     LaneOutcome::Completed { artifacts },
                 )
                 .expect("response"),
@@ -2470,7 +2444,7 @@ mod tests {
         };
         // Claimed completion with the exact declared artifact set, correct
         // binding, request_id, and key: only the parent derivation may turn this into PASS.
-        let exact = BTreeMap::from([("jit.a".to_owned(), hex(9))]);
+        let exact = BTreeMap::from([("proof".to_owned(), hex(9))]);
         let row = derive_row(
             &request,
             LaneProcessResult {
@@ -2488,7 +2462,10 @@ mod tests {
         extra.insert("stderr".to_owned(), hex(4));
         for body in [
             response_completed(exact.clone(), 8),
-            response_completed(BTreeMap::from([("other".to_owned(), hex(9))]), 7),
+            response_completed(
+                BTreeMap::from([("rule::dynamic_import".to_owned(), hex(9))]),
+                7,
+            ),
             response_completed(extra, 7),
         ] {
             let row = derive_row(
@@ -2523,7 +2500,7 @@ mod tests {
                     key.clone(),
                     vec!["bamts-verification::suite::worker".to_owned()],
                     WorkingDirectoryPolicy::RepositoryRoot,
-                    BTreeSet::from([key.configuration().to_owned()]),
+                    BTreeSet::from(["proof".to_owned()]),
                     BTreeMap::new(),
                     TerminalState::BlockingFail,
                     1,
@@ -2573,13 +2550,17 @@ mod tests {
     fn merge_closure_rejects_missing_extra_and_stale_rows() {
         let (scratch, sorted) = manifest_root(
             "merge",
-            &["jit.a", "jit.b", "jit.c", "jit.d", "jit.e", "jit.f"],
+            &[
+                "control::bytecode/simulation.rkt::src~bc::deterministic-examples",
+                "ecmascript/modules.rkt::rule::dynamic_import",
+                "jit.c",
+                "jit.d",
+                "jit.e",
+                "jit.f",
+            ],
         );
         let root = scratch.root.clone();
-        let obligations =
-            materialize_obligations("formal-redex", &sorted, SuiteRunner::Redex, "ubuntu-latest")
-                .expect("obligations");
-        let keys: Vec<ObligationKey> = obligations.into_iter().map(|entry| entry.key).collect();
+        let keys: Vec<ObligationKey> = sorted.iter().map(|case| redex_key(case)).collect();
         let receipts = root.join("receipts");
         for index in 0..3u32 {
             write_shard(
@@ -2594,7 +2575,7 @@ mod tests {
             .expect("complete merge");
         assert_eq!(report.rows, keys.len());
         assert_eq!(report.documents, 3);
-        assert_eq!(report.platform, "ubuntu-latest");
+        assert_eq!(report.platform, FORMAL_POLICY_PLATFORM);
         assert_eq!(report.runner, "redex");
         assert_eq!(report.states.get("BLOCKING_FAIL"), Some(&keys.len()));
         assert_eq!(
@@ -2613,7 +2594,7 @@ mod tests {
                 ShardSpec::new(index, 3).expect("spec"),
             );
         }
-        assert!(
+        assert_eq!(
             merge_for_tests(
                 &root,
                 "formal-redex",
@@ -2621,8 +2602,9 @@ mod tests {
                 &root.join("out.jsonl"),
                 PublishMode::Replace
             )
-            .is_err(),
-            "missing shard must be rejected"
+            .expect_err("missing shard must be rejected")
+            .code(),
+            ErrorCode::SetMismatch
         );
 
         // A stale run binding (other authority digest) aborts the merge.
@@ -2639,7 +2621,7 @@ mod tests {
                             keys[case].clone(),
                             vec![],
                             WorkingDirectoryPolicy::RepositoryRoot,
-                            BTreeSet::from([keys[case].configuration().to_owned()]),
+                            BTreeSet::from(["proof".to_owned()]),
                             BTreeMap::new(),
                             TerminalState::BlockingFail,
                             1,
@@ -2697,14 +2679,7 @@ mod tests {
                 ShardSpec::new(index, 3).expect("spec"),
             );
         }
-        let foreign = ObligationKey::new(
-            "formal-redex",
-            "aaa.foreign",
-            "default",
-            ExecutionMode::Aot,
-            "ubuntu-latest",
-        )
-        .expect("foreign key");
+        let foreign = redex_key("aaa.foreign");
         let mut foreign_keys = keys.clone();
         foreign_keys[0] = foreign;
         write_shard(
@@ -2713,7 +2688,7 @@ mod tests {
             &foreign_keys,
             ShardSpec::new(0, 3).expect("spec"),
         );
-        assert!(
+        assert_eq!(
             merge_for_tests(
                 &root,
                 "formal-redex",
@@ -2721,64 +2696,150 @@ mod tests {
                 &root.join("out3.jsonl"),
                 PublishMode::Replace
             )
-            .is_err(),
-            "extra row must be rejected"
+            .expect_err("extra row must be rejected")
+            .code(),
+            ErrorCode::SetMismatch
         );
 
-        // A runner mode no workflow declares is rejected before merging.
-        let wrong_mode = root.join("wrong-mode");
-        fs::create_dir_all(&wrong_mode).expect("dir");
-        let wrong_keys: Vec<ObligationKey> = sorted
-            .iter()
-            .map(|identifier| {
-                ObligationKey::new(
+        let invalid = root.join("wrong-mode");
+        for (mode, platform, error) in [
+            (
+                ExecutionMode::Jit,
+                FORMAL_POLICY_PLATFORM,
+                ErrorCode::Schema,
+            ),
+            (
+                ExecutionMode::Aot,
+                FORMAL_POLICY_PLATFORM,
+                ErrorCode::Schema,
+            ),
+            (
+                ExecutionMode::Interpreter,
+                DARWIN_PRODUCER,
+                ErrorCode::SetMismatch,
+            ),
+        ] {
+            let mut wrong_keys = Vec::with_capacity(sorted.len());
+            for identifier in &sorted {
+                wrong_keys.push(
+                    ObligationKey::new("formal-redex", identifier, "default", mode, platform)
+                        .expect("well-formed but foreign formal key"),
+                );
+            }
+            write_shard(&invalid, "only.jsonl", &wrong_keys, ShardSpec::unsharded());
+            assert_eq!(
+                merge_for_tests(
+                    &root,
                     "formal-redex",
-                    identifier,
-                    "default",
-                    ExecutionMode::Jit,
-                    "ubuntu-latest",
+                    &invalid,
+                    &root.join("out4.jsonl"),
+                    PublishMode::Replace
                 )
-                .expect("key")
-            })
-            .collect();
+                .expect_err("foreign formal mode or policy platform must fail")
+                .code(),
+                error,
+                "{mode:?}/{platform}"
+            );
+        }
+    }
+
+    fn replace_second_proof_with_diagnostics(path: &Path) -> String {
+        let text = fs::read_to_string(path).expect("receipt");
+        let line = text.lines().nth(2).expect("second row after header");
+        let forged = text.replacen(line, &line.replace("\"proof\"", "\"diagnostics\""), 1);
+        fs::write(path, &forged).expect("edited receipt");
+        forged
+    }
+
+    #[test]
+    fn merge_rejects_a_later_diagnostics_pass_in_place_of_formal_proof() {
+        let (scratch, _) = manifest_root("merge-facet", &["jit.a", "jit.b"]);
+        let request = SuiteMergeRequest {
+            catalog: "formal-redex".to_owned(),
+            receipts: scratch.root.join("receipts"),
+            out: scratch.root.join("merged.jsonl"),
+            publish: PublishMode::Replace,
+        };
+        let keys = [redex_key("jit.a"), redex_key("jit.b")];
         let header = EvidenceHeader::new(
-            ShardIdentity::plan(ShardSpec::new(0, 1).expect("spec"), &wrong_keys).expect("plan"),
-            binding_for_tests(&root),
+            ShardIdentity::plan(ShardSpec::unsharded(), &keys).expect("plan"),
+            binding_for_tests(&scratch.root),
             ExecutionBinding::local_for_tests(),
         )
         .expect("header");
-        let file = File::create(wrong_mode.join("only.jsonl")).expect("file");
-        let mut writer = EvidenceWriter::new(file, header).expect("writer");
-        for key in &wrong_keys {
-            writer
-                .write_row(
-                    &EvidenceRow::new(
-                        key.clone(),
-                        vec![],
-                        WorkingDirectoryPolicy::RepositoryRoot,
-                        BTreeSet::from(["default".to_owned()]),
-                        BTreeMap::new(),
-                        TerminalState::BlockingFail,
-                        1,
-                        "wrong runner mode",
-                    )
-                    .expect("row"),
-                )
-                .expect("write");
-        }
-        writer.finish().expect("finish");
-        assert_eq!(
-            merge_for_tests(
-                &root,
-                "formal-redex",
-                &wrong_mode,
-                &root.join("out4.jsonl"),
-                PublishMode::Replace
+        let mut bytes = Vec::new();
+        let mut writer = EvidenceWriter::new(&mut bytes, header).expect("writer");
+        for key in keys {
+            let row = EvidenceRow::new(
+                key,
+                vec!["bamts-verification::suite::worker".to_owned()],
+                WorkingDirectoryPolicy::RepositoryRoot,
+                BTreeSet::from(["proof".to_owned()]),
+                BTreeMap::from([("proof".to_owned(), hex(9))]),
+                TerminalState::Pass,
+                1,
+                "matched",
             )
-            .expect_err("undeclared runner mode must fail")
-            .code(),
-            ErrorCode::Schema
+            .expect("proof row");
+            writer.write_row(&row).expect("write proof");
+        }
+        writer.finish().expect("complete shard");
+        let shard = scratch.write("receipts/only.jsonl", &bytes);
+        let report = merge_suite(&scratch.root, &request).expect("valid proof merge");
+        assert_eq!(report.states.get("PASS"), Some(&2));
+        let published = fs::read(&request.out).expect("published receipt");
+
+        replace_second_proof_with_diagnostics(&shard);
+        let rows = read_receipt(&shard).expect("internally valid diagnostics pass");
+        assert_eq!(rows[1].key(), &redex_key("jit.b"));
+        assert_eq!(rows[1].facet(), "diagnostics");
+        assert!(rows[1].state().is_pass());
+        let error =
+            merge_suite(&scratch.root, &request).expect_err("diagnostics cannot prove jit.b");
+        assert_eq!(error.code(), ErrorCode::SetMismatch);
+        assert_eq!(fs::read(&request.out).expect("retained receipt"), published);
+    }
+
+    #[test]
+    fn merge_cannot_ignore_a_selected_row_after_a_foreign_one() {
+        let (scratch, _) = manifest_root("foreign-first", &["jit.a", "jit.b"]);
+        let keys = [redex_key("jit.a"), redex_key("jit.b")];
+        let foreign = ObligationKey::new(
+            "formal-lean",
+            "Bamti/Abi.lean::generation_never_wraps",
+            "default",
+            ExecutionMode::Interpreter,
+            FORMAL_POLICY_PLATFORM,
+        )
+        .expect("Lean key");
+        let receipts = scratch.root.join("receipts");
+        let out = scratch.root.join("merged.jsonl");
+        let merge = || {
+            merge_for_tests(
+                &scratch.root,
+                "formal-redex",
+                &receipts,
+                &out,
+                PublishMode::Replace,
+            )
+        };
+        let spec = ShardSpec::unsharded();
+        write_shard(&receipts, "redex.jsonl", &keys, spec);
+        write_shard(
+            &receipts,
+            "other.jsonl",
+            std::slice::from_ref(&foreign),
+            spec,
         );
+        let report = merge().expect("independent catalog");
+        assert_eq!((report.rows, report.documents), (2, 1));
+        let published = fs::read(&out).expect("published evidence");
+        write_shard(&receipts, "other.jsonl", &[foreign, keys[0].clone()], spec);
+        assert_eq!(
+            merge().expect_err("hidden row").code(),
+            ErrorCode::SetMismatch
+        );
+        assert_eq!(fs::read(&out).expect("retained evidence"), published);
     }
 
     #[test]
@@ -2786,7 +2847,7 @@ mod tests {
         let (scratch, sorted) = manifest_root("two-half", &["jit.a", "jit.b", "jit.c", "jit.d"]);
         let root = scratch.root.clone();
         let obligations =
-            materialize_obligations("formal-redex", &sorted, SuiteRunner::Redex, "ubuntu-latest")
+            materialize_obligations("formal-redex", &sorted, SuiteRunner::Redex, DARWIN_PRODUCER)
                 .expect("obligations");
         let keys: Vec<ObligationKey> = obligations.into_iter().map(|entry| entry.key).collect();
         let receipts = root.join("two");
@@ -2802,6 +2863,7 @@ mod tests {
         let report = merge_for_tests(&root, "formal-redex", &receipts, &out, PublishMode::Replace)
             .expect("two-half closure");
         assert_eq!(report.documents, 2);
+        assert_eq!(report.platform, FORMAL_POLICY_PLATFORM);
         assert_eq!(report.rows, keys.len());
         let canonical = fs::read(&out).expect("canonical output");
         merge_for_tests(&root, "formal-redex", &receipts, &out, PublishMode::Replace)
@@ -2823,7 +2885,7 @@ mod tests {
             duplicate.join("shard-1.jsonl"),
         )
         .expect("shard 1");
-        assert!(
+        assert_eq!(
             merge_for_tests(
                 &root,
                 "formal-redex",
@@ -2831,14 +2893,43 @@ mod tests {
                 &out,
                 PublishMode::Replace
             )
-            .is_err(),
-            "duplicate row must be rejected"
+            .expect_err("duplicate row must be rejected")
+            .code(),
+            ErrorCode::Duplicate
         );
         assert_eq!(
             fs::read(&out).expect("preserved output"),
             canonical,
             "failed merge must not mutate the published output"
         );
+    }
+
+    #[test]
+    fn formal_sweeps_reject_an_unmatched_policy_before_writing() {
+        let (scratch, _) =
+            manifest_root_with("formal-policy", &["jit.a"], "formal-redex", |scratch| {
+                scratch.write(
+                    "verification/classification/formal-redex.toml",
+                    b"schema = 'bamti.cell-classification/v1'\n",
+                );
+            });
+        let receipt = scratch.root.join("receipt.jsonl");
+        let result = run_suite(
+            &scratch.root,
+            &SuiteRunRequest {
+                catalog: "formal-redex".into(),
+                shard: ShardSpec::unsharded(),
+                receipt: receipt.clone(),
+                runner: "redex".into(),
+                platform: bamts_platform::host_triple(),
+                execution: ExecutionBinding::local_for_tests(),
+            },
+        );
+        assert_eq!(
+            result.expect_err("no policy can supersede a proof").code(),
+            ErrorCode::SetMismatch
+        );
+        assert!(!receipt.exists());
     }
 
     #[test]
@@ -2856,7 +2947,7 @@ mod tests {
                 shard: ShardSpec::unsharded(),
                 receipt: receipt.clone(),
                 runner: "redex".to_owned(),
-                platform: "ubuntu-latest".to_owned(),
+                platform: bamts_platform::host_triple(),
                 execution: ExecutionBinding::local_for_tests(),
             },
         )
@@ -2868,6 +2959,9 @@ mod tests {
         let mut rows = 0;
         while let Some(row) = reader.next_row().expect("row") {
             assert_eq!(row.state(), TerminalState::BlockingFail);
+            assert_eq!(row.key().mode(), ExecutionMode::Interpreter);
+            assert_eq!(row.key().platform(), FORMAL_POLICY_PLATFORM);
+            assert_eq!(row.observables(), &BTreeSet::from(["proof".to_owned()]));
             rows += 1;
         }
         assert_eq!(reader.finish().expect("footer").row_count(), rows);
@@ -2886,20 +2980,12 @@ mod tests {
                 shard: ShardSpec::unsharded(),
                 receipt: baseline.clone(),
                 runner: "redex".to_owned(),
-                platform: "ubuntu-latest".to_owned(),
+                platform: bamts_platform::host_triple(),
                 execution: ExecutionBinding::local_for_tests(),
             },
         )
         .expect("baseline run");
-        // Every case names its own observable, which would give each row a
-        // facet, and so a family, of its own. Share one so rows can group.
-        let mut text = fs::read_to_string(&baseline).expect("baseline text");
-        for identifier in identifiers {
-            text = text.replace(
-                &format!("\"observables\":[\"{identifier}\"]"),
-                "\"observables\":[\"redex\"]",
-            );
-        }
+        let text = fs::read_to_string(&baseline).expect("baseline text");
         let detail = text
             .lines()
             .find_map(|line| {
@@ -2920,6 +3006,7 @@ mod tests {
         );
         fs::write(&baseline, edited).expect("edited baseline");
         let rows = crate::sweep_report::read_receipt(&baseline).expect("readable baseline");
+        assert!(rows.iter().all(|row| row.facet() == "proof"));
         let family_of = |index: usize| rows[index].family().expect("failing row");
         let (alpha, beta) = (family_of(0), family_of(1));
         assert_ne!(alpha, beta);
@@ -2948,21 +3035,13 @@ mod tests {
         assert_eq!(one.before.len(), 1);
         assert_eq!(one.after.len(), 1);
         assert_eq!(one.before[0].key(), one.after[0].key());
-        assert!(
-            one.before[0].key().case().ends_with("jit.b"),
-            "{:?}",
-            one.before[0].key()
-        );
-        assert_eq!(one.after[0].key().platform(), "ubuntu-latest");
+        assert_eq!(one.after[0].key(), &redex_key("jit.b"));
+        assert_eq!(one.after[0].facet(), "proof");
 
         let two = recount_suite(&scratch.root, &recount_request(&baseline, &alpha))
             .expect("recount of the two-row family");
         let cases: Vec<&str> = two.after.iter().map(|row| row.key().case()).collect();
-        assert_eq!(cases.len(), 2, "{cases:?}");
-        assert!(
-            cases[0].ends_with("jit.a") && cases[1].ends_with("jit.c"),
-            "{cases:?}"
-        );
+        assert_eq!(cases, ["jit.a", "jit.c"]);
         assert!(two.after.iter().all(|row| !row.state().is_pass()));
     }
 
@@ -2978,7 +3057,7 @@ mod tests {
                 let is_row = value["body"]["key"].to_string().contains("jit.c");
                 if is_row {
                     value["body"]["state"] = serde_json::Value::from("PASS");
-                    value["body"]["artifacts"] = serde_json::json!({"redex": "0".repeat(64)});
+                    value["body"]["artifacts"] = serde_json::json!({"proof": "0".repeat(64)});
                 }
                 value.to_string()
             })
@@ -3015,15 +3094,12 @@ mod tests {
     fn an_even_sample_has_the_exact_size_and_reaches_both_halves() {
         let rows: Vec<ReportRow> = (0..10)
             .map(|index| {
-                let key = ObligationKey::new(
-                    "formal-redex",
-                    format!("case-{index}"),
-                    "default",
-                    ExecutionMode::Interpreter,
-                    "ubuntu-latest",
+                ReportRow::new(
+                    redex_key(&format!("case-{index}")),
+                    "proof",
+                    TerminalState::Pass,
+                    "",
                 )
-                .expect("key");
-                ReportRow::new(key, "redex", TerminalState::Pass, "")
             })
             .collect();
         for count in 0..=12 {
@@ -3049,6 +3125,24 @@ mod tests {
     }
 
     #[test]
+    fn recount_rejects_a_selected_formal_failure_with_a_diagnostics_facet() {
+        let (scratch, baseline, ..) = two_family_baseline(&["jit.a", "jit.b", "jit.c"]);
+        let original = replace_second_proof_with_diagnostics(&baseline);
+        let rows = read_receipt(&baseline).expect("well-formed baseline");
+        assert_eq!(rows[1].key(), &redex_key("jit.b"));
+        assert_eq!(rows[1].facet(), "diagnostics");
+        let family = rows[1].family().expect("selected failure family");
+
+        let error = recount_suite(&scratch.root, &recount_request(&baseline, &family))
+            .expect_err("diagnostics cannot replace a proof failure");
+        assert_eq!(error.code(), ErrorCode::SetMismatch);
+        assert_eq!(
+            fs::read(&baseline).expect("retained baseline"),
+            original.as_bytes()
+        );
+    }
+
+    #[test]
     fn recount_refuses_a_baseline_the_catalog_no_longer_contains() {
         let (_scratch, baseline, _, beta) = two_family_baseline(&["jit.a", "jit.b", "jit.c"]);
         let (smaller, _) = manifest_root("recount-smaller", &["jit.a", "jit.c"]);
@@ -3060,19 +3154,7 @@ mod tests {
     #[test]
     fn directory_selection_has_no_sample_cap() {
         fn row(case: &str, state: TerminalState) -> ReportRow {
-            ReportRow::new(
-                ObligationKey::new(
-                    "formal-redex",
-                    case,
-                    "default",
-                    ExecutionMode::Interpreter,
-                    "ubuntu-latest",
-                )
-                .expect("key"),
-                "redex",
-                state,
-                "",
-            )
+            ReportRow::new(redex_key(case), "proof", state, "")
         }
         let mut rows = Vec::new();
         for index in 0..251 {
@@ -3157,39 +3239,395 @@ mod tests {
         );
     }
 
-    /// `fourslash/…` obligations are language-service authority cases: the
-    /// executor routes them to `INAPPLICABLE_LANGUAGE_SERVICE` before any lane
-    /// adapter runs, while compiler/conformance cases stay routable.
     #[test]
-    fn fourslash_cases_route_to_language_service_inapplicable() {
-        let fourslash = ObligationKey::new(
+    fn fourslash_directory_exclusion_is_rejected_at_run_merge_and_recount() {
+        const INTERNAL_ID: &str =
+            "typescript-7.0.2/fourslash/tests/cases/fourslash/internalGoToMarker.ts#default#parse";
+        const PUBLIC_ID: &str = "typescript-7.0.2/fourslash/tests/cases/fourslash/publicNumberOfErrors.ts#default#diagnostics";
+        let (scratch, _) = manifest_root_with(
+            "fourslash-public",
+            &[INTERNAL_ID, PUBLIC_ID],
             "typescript-7.0.2",
-            "fourslash/tests/cases/fourslash/completionListInTypeAtPosition.ts",
-            "default#parse",
-            ExecutionMode::Aot,
-            "x86_64-unknown-linux-gnu",
-        )
-        .expect("key");
-        let outcome = fourslash_lane_outcome(&fourslash).expect("fourslash routing");
-        assert_eq!(
-            outcome,
-            LaneOutcome::InapplicableLanguageService {
-                detail: format!(
-                    "fourslash language-service authority case `{}` routed out of the compiler lane (internal fourslash DSL is an exact exclusion)",
-                    fourslash.case()
-                ),
-            }
+            |scratch| {
+                scratch.write(
+                    "target/authority/typescript-7.0.2-tests/tests/cases/fourslash/internalGoToMarker.ts",
+                    b"//// /*1*/const n: number = 42;\n\ngoTo.marker(\"1\");\n",
+                );
+                scratch.write(
+                    "target/authority/typescript-7.0.2-tests/tests/cases/fourslash/publicNumberOfErrors.ts",
+                    b"//// /*1*/const n: number = 42;\n\ngoTo.marker(\"1\");\nverify.numberOfErrorsInCurrentFile(1);\n",
+                );
+                scratch.write(
+                    "target/authority/typescript-7.0.2-tests/LICENSE",
+                    b"Apache-2.0\n",
+                );
+                scratch.write(
+                    "target/authority/typescript-7.0.2/.bamti-source.json",
+                    format!(
+                        "{{\"name\": \"typescript-7.0.2\", \"tree_digest\": \"{}\"}}\n",
+                        hex(1)
+                    )
+                    .as_bytes(),
+                );
+                scratch.write(
+                    "target/authority/typescript-7.0.2-tests/.bamti-source.json",
+                    format!(
+                        "{{\"name\": \"typescript-7.0.2-tests\", \"tree_digest\": \"{}\"}}\n",
+                        hex(2)
+                    )
+                    .as_bytes(),
+                );
+                let gitignore =
+                    fs::read_to_string(scratch.root.join(".gitignore")).expect("fixture gitignore");
+                scratch.write(
+                    ".gitignore",
+                    format!("{gitignore}target/\nverification/ts-suite/\n").as_bytes(),
+                );
+                scratch.write(
+                    "verification/classification/test262.toml",
+                    b"catalog = \"test262\"\n",
+                );
+                let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+                let code_map = fs::read(repo.join("verification/diagnostic-code-map.json"))
+                    .expect("repository diagnostic code map");
+                scratch.write("verification/diagnostic-code-map.json", &code_map);
+                let authority = scratch.root.join("target/authority/typescript-7.0.2-tests");
+                fs::create_dir_all(scratch.root.join(DEFAULT_SNAPSHOT_REL)).expect("snapshot root");
+                crate::suite::materialize_from_extracted(
+                    &scratch.root.join(DEFAULT_SNAPSHOT_REL),
+                    &authority,
+                )
+                .expect("tiny typescript snapshot");
+            },
         );
 
-        let compiler = ObligationKey::new(
-            "typescript-7.0.2",
-            "compiler/tests/cases/compiler/2dArrays.ts",
-            "default#parse",
-            ExecutionMode::Aot,
-            "x86_64-unknown-linux-gnu",
+        fn read_rows(path: &Path) -> Vec<EvidenceRow> {
+            let mut reader = EvidenceReader::open(path).expect("receipt");
+            let mut rows = Vec::new();
+            while let Some(row) = reader.next_row().expect("row") {
+                rows.push(row);
+            }
+            reader.finish().expect("footer");
+            rows
+        }
+        fn by_case<'a>(rows: &'a [EvidenceRow], name: &str) -> &'a EvidenceRow {
+            rows.iter()
+                .find(|row| row.key().case().ends_with(name))
+                .expect("row for case")
+        }
+
+        let receipts = scratch.root.join("receipts");
+        let receipt = receipts.join("shard-0.jsonl");
+        let report = run_suite(
+            &scratch.root,
+            &SuiteRunRequest {
+                catalog: "typescript-7.0.2".to_owned(),
+                shard: ShardSpec::unsharded(),
+                receipt: receipt.clone(),
+                runner: "compiler".to_owned(),
+                platform: bamts_platform::host_triple(),
+                execution: ExecutionBinding::local_for_tests(),
+            },
         )
-        .expect("key");
-        assert!(fourslash_lane_outcome(&compiler).is_none());
+        .expect("real compiler run");
+        assert_eq!(report.rows, 2);
+        let run_rows = read_rows(&receipt);
+        assert_eq!(run_rows.len(), 2);
+        let internal = by_case(&run_rows, "internalGoToMarker.ts");
+        let public_row = by_case(&run_rows, "publicNumberOfErrors.ts");
+        assert_eq!(
+            internal.state(),
+            TerminalState::InapplicableLanguageService,
+            "internal DSL-only case is the exact exclusion"
+        );
+        assert_eq!(
+            public_row.state(),
+            TerminalState::BlockingFail,
+            "public operation must reach the lane, not the directory exclusion: {}",
+            public_row.detail()
+        );
+
+        let case_bytes = fs::read(scratch.root.join(
+            "target/authority/typescript-7.0.2-tests/tests/cases/fourslash/internalGoToMarker.ts",
+        ))
+        .expect("internal case bytes");
+        let expected_digest = {
+            use sha2::{Digest as _, Sha256};
+            format!("{:x}", Sha256::digest(&case_bytes))
+        };
+        assert_eq!(internal.artifacts().get("parse"), Some(&expected_digest));
+
+        let merged = scratch.root.join("merged.jsonl");
+        let merge_report = merge_suite(
+            &scratch.root,
+            &SuiteMergeRequest {
+                catalog: "typescript-7.0.2".to_owned(),
+                receipts: receipts.clone(),
+                out: merged.clone(),
+                publish: PublishMode::Replace,
+            },
+        )
+        .expect("merge");
+        assert_eq!(merge_report.rows, 2);
+        assert_eq!(merge_report.states.get("BLOCKING_FAIL"), Some(&1));
+        assert_eq!(
+            merge_report.states.get("INAPPLICABLE_LANGUAGE_SERVICE"),
+            Some(&1)
+        );
+        let merged_rows = read_rows(&merged);
+        assert_eq!(merged_rows, run_rows);
+
+        let report_rows = crate::sweep_report::read_receipt(&merged).expect("merged report rows");
+        let public_report = report_rows
+            .iter()
+            .find(|row| row.key().case().ends_with("publicNumberOfErrors.ts"))
+            .expect("public report row");
+        let family = public_report.family().expect("public blocking family");
+        let recount = recount_suite(
+            &scratch.root,
+            &SuiteRecountRequest {
+                catalog: "typescript-7.0.2".to_owned(),
+                runner: "compiler".to_owned(),
+                baseline: merged.clone(),
+                selector: SuiteRecountSelector::Family { family, guard: 0 },
+            },
+        )
+        .expect("public family recount");
+        assert_eq!(recount.before.len(), 1);
+        assert_eq!(recount.after.len(), 1);
+        assert_eq!(recount.after[0].key(), public_row.key());
+        assert_eq!(recount.after[0].state(), TerminalState::BlockingFail);
+    }
+
+    mod release_index {
+        use super::*;
+
+        const INDEX: &str = "verification/release/typescript-7.0.2.json";
+
+        fn candidate(label: &str) -> Scratch {
+            let (scratch, _) = manifest_root(label, &["jit.a"]);
+            git_probe(
+                &scratch.root,
+                &["config", "--local", "user.name", "bamts-suite-test"],
+            )
+            .expect("set fixture author");
+            git_probe(
+                &scratch.root,
+                &["config", "--local", "user.email", "suite@example.invalid"],
+            )
+            .expect("set fixture email");
+            scratch
+        }
+
+        fn commit_path(root: &Path, path: &str) {
+            git_probe(root, &["add", "-f", "--", path]).expect("stage fixture path");
+            git_probe(root, &["commit", "-qm", path]).expect("commit fixture path");
+        }
+
+        #[test]
+        fn only_the_exact_regular_index_preserves_candidate_identity() {
+            let scratch = candidate("release-index");
+            let root = &scratch.root;
+            let baseline = candidate_tree_digest(root).expect("clean candidate");
+            scratch.write(INDEX, br#"{"attempt":1}"#);
+            assert_eq!(
+                candidate_tree_digest(root).expect("untracked index"),
+                baseline
+            );
+            commit_path(root, INDEX);
+            assert_eq!(
+                candidate_tree_digest(root).expect("committed index"),
+                baseline
+            );
+            scratch.write(INDEX, br#"{"attempt":2}"#);
+            assert_eq!(
+                candidate_tree_digest(root).expect("modified index"),
+                baseline
+            );
+
+            install_index_rules(&scratch);
+            let mut previous = candidate_tree_digest(root).expect("candidate with index rules");
+            for path in [
+                "verification/release/typescript-7.0.3.json",
+                "verification/release/history/typescript-7.0.2.json",
+            ] {
+                scratch.write(path, br#"{"attempt":1}"#);
+                let error = candidate_tree_digest(root).expect_err("untracked source");
+                assert_eq!(error.code(), ErrorCode::Schema, "{path}");
+                commit_path(root, path);
+                let current = candidate_tree_digest(root).expect("committed source");
+                assert_ne!(current, previous, "{path}");
+                previous = current;
+            }
+        }
+
+        const CASE_VARIANT: &str = "verification/release/TypeScript-7.0.2.json";
+
+        fn install_index_rules(scratch: &Scratch) {
+            scratch.write(
+                ".gitignore",
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.gitignore")),
+            );
+            commit_path(&scratch.root, ".gitignore");
+        }
+
+        fn enable_case_folding(root: &Path) {
+            git_probe(root, &["config", "--local", "core.ignoreCase", "true"])
+                .expect("enable case folding in fixture");
+        }
+
+        fn assert_dirty_source(root: &Path, path: &str) {
+            let error = candidate_tree_digest(root).expect_err("dirty source");
+            assert_eq!(error.code(), ErrorCode::Schema, "{path}");
+        }
+
+        fn assert_source_commit(root: &Path, path: &str, baseline: &RunBinding) {
+            let untracked =
+                current_run_binding(root, "formal-redex").expect_err("untracked source");
+            assert_eq!(untracked.code(), ErrorCode::Schema, "{path}");
+            commit_path(root, path);
+            let committed = current_run_binding(root, "formal-redex").expect("committed source");
+            assert_eq!(
+                baseline.first_mismatch_field(&committed),
+                Some("candidate_tree_digest"),
+                "{path}"
+            );
+        }
+
+        #[test]
+        fn children_of_a_directory_at_the_index_path_are_source() {
+            let scratch = candidate("release-index-directory");
+            let root = &scratch.root;
+            install_index_rules(&scratch);
+            let baseline = current_run_binding(root, "formal-redex").expect("clean candidate");
+            let child = format!("{INDEX}/child.ts");
+            scratch.write(&child, b"export const value = 1;");
+            assert_source_commit(root, &child, &baseline);
+
+            let sibling = format!("{INDEX}/other.ts");
+            let untracked = scratch.write(&sibling, b"export const other = 2;");
+            assert_dirty_source(root, &sibling);
+            fs::remove_file(untracked).expect("remove untracked sibling");
+
+            scratch.write(&child, b"export const value = 42;");
+            assert_dirty_source(root, &child);
+        }
+
+        #[test]
+        fn regular_file_at_the_release_directory_path_is_source() {
+            let scratch = candidate("release-index-file-ancestor");
+            let root = &scratch.root;
+            install_index_rules(&scratch);
+            let baseline = candidate_tree_digest(root).expect("clean candidate");
+            let path = "verification/release";
+            scratch.write(path, b"source");
+            commit_path(root, path);
+            assert_ne!(
+                candidate_tree_digest(root).expect("committed ordinary file"),
+                baseline
+            );
+            scratch.write(path, b"edited source");
+            assert_dirty_source(root, path);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlinked_checkout_preserves_candidate_identity_and_rejects_an_ignored_index_link() {
+            let scratch = candidate("release-index-root");
+            let root = &scratch.root;
+            let parent = Scratch::new("release-index-root-parent");
+            let checkout = parent.root.join("checkout");
+            std::os::unix::fs::symlink(root, &checkout).expect("link to fixture checkout");
+            install_index_rules(&scratch);
+            assert_eq!(
+                candidate_tree_digest(&checkout).expect("clean symlinked checkout"),
+                candidate_tree_digest(root).expect("clean physical checkout")
+            );
+
+            fs::create_dir_all(root.join("verification/release")).expect("release directory");
+            std::os::unix::fs::symlink("../manifest.lock.json", root.join(INDEX))
+                .expect("link to regular file");
+            git_probe(root, &["check-ignore", "-q", "--", INDEX]).expect("Git ignores the link");
+            assert_dirty_source(root, INDEX);
+            assert_dirty_source(&checkout, INDEX);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn committed_symlink_ancestor_cannot_redirect_the_release_index() {
+            let scratch = candidate("release-index-link-ancestor");
+            let root = &scratch.root;
+            install_index_rules(&scratch);
+            let baseline = current_run_binding(root, "formal-redex").expect("clean candidate");
+            let path = "verification/release";
+            let link = root.join(path);
+            std::os::unix::fs::symlink("../vendor", &link).expect("link to fixture directory");
+            assert_source_commit(root, path, &baseline);
+
+            fs::remove_file(&link).expect("remove fixture link");
+            std::os::unix::fs::symlink("..", &link).expect("retarget link to fixture root");
+            assert_dirty_source(root, path);
+        }
+
+        #[test]
+        fn case_variant_ignored_by_git_still_binds_as_source() {
+            let scratch = candidate("release-index-case");
+            let root = &scratch.root;
+            enable_case_folding(root);
+            install_index_rules(&scratch);
+            let baseline = current_run_binding(root, "formal-redex").expect("clean candidate");
+            scratch.write(CASE_VARIANT, br#"{"attempt":1}"#);
+            git_probe(root, &["check-ignore", "-q", "--", CASE_VARIANT])
+                .expect("Git ignores the alias");
+            assert_source_commit(root, CASE_VARIANT, &baseline);
+        }
+
+        #[test]
+        fn case_variant_directory_child_is_source_even_when_git_folds_case() {
+            let scratch = candidate("release-index-case-directory");
+            let root = &scratch.root;
+            enable_case_folding(root);
+            install_index_rules(&scratch);
+            let baseline = candidate_tree_digest(root).expect("clean candidate");
+            let child = format!("{CASE_VARIANT}/child.ts");
+            scratch.write(&child, b"export const value = 1;");
+            assert_dirty_source(root, &child);
+            commit_path(root, &child);
+            assert_ne!(
+                candidate_tree_digest(root).expect("committed child"),
+                baseline
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn ignored_index_symlink_is_dirty_until_committed_as_source() {
+            for path in [INDEX, CASE_VARIANT] {
+                let scratch = candidate("release-index-symlink");
+                let root = &scratch.root;
+                install_index_rules(&scratch);
+                if path == CASE_VARIANT {
+                    enable_case_folding(root);
+                }
+                let baseline = candidate_tree_digest(root).expect("clean candidate");
+                let index = scratch.write(INDEX, br#"{"attempt":1}"#);
+                assert_eq!(
+                    candidate_tree_digest(root).expect("ignored index"),
+                    baseline
+                );
+                fs::remove_file(index).expect("remove regular index");
+                std::os::unix::fs::symlink("../manifest.lock.json", root.join(path))
+                    .expect("link to regular file");
+                git_probe(root, &["check-ignore", "-q", "--", path]).expect("Git ignores the link");
+                assert_dirty_source(root, path);
+                commit_path(root, path);
+                assert_ne!(
+                    candidate_tree_digest(root).expect("committed link"),
+                    baseline,
+                    "{path}"
+                );
+            }
+        }
     }
 
     /// Landing a generated receipt through every lifecycle phase — untracked,
@@ -3351,14 +3789,14 @@ mod tests {
             ]);
         };
         let stale_binding =
-            current_run_binding(&scratch.root, "catalog-a").expect("binding before change");
+            current_run_binding(&scratch.root, "formal-redex").expect("binding before change");
 
         scratch.write("src/feature.ts", b"// source changed");
         run_git(&["add", "src/feature.ts"]);
         commit("source change");
 
         let fresh_binding =
-            current_run_binding(&scratch.root, "catalog-a").expect("binding after change");
+            current_run_binding(&scratch.root, "formal-redex").expect("binding after change");
         assert_eq!(
             stale_binding.first_mismatch_field(&fresh_binding),
             Some("candidate_tree_digest"),
@@ -3759,7 +4197,7 @@ mod tests {
 
         let mut snapshot = current_run_snapshot(&scratch.root).expect("current snapshot");
         let real_binding =
-            binding_from_snapshot(&scratch.root, "catalog-a", &snapshot).expect("real binding");
+            binding_from_snapshot(&scratch.root, "formal-redex", &snapshot).expect("real binding");
 
         let tree_bytes = git_probe(&scratch.root, &["rev-parse", "HEAD^{tree}"])
             .expect("resolve committed tree");
@@ -3771,7 +4209,7 @@ mod tests {
         );
 
         snapshot.candidate_tree_digest = legacy_digest;
-        let legacy_binding = binding_from_snapshot(&scratch.root, "catalog-a", &snapshot)
+        let legacy_binding = binding_from_snapshot(&scratch.root, "formal-redex", &snapshot)
             .expect("legacy-namespace binding");
 
         assert_eq!(

@@ -328,14 +328,21 @@
     (parameterize ([current-pseudo-random-generator
                     (make-pseudo-random-generator)])
       (random-seed 20260727)
-      (check-not-exn
-       (lambda ()
+        (define checked 0)
+        (check-equal?
          (redex-check
           bc-lang
-          (e)
-          (lambda (e)
-            (judgment-holds (src~bc ,e ,(compile-core e))))
-          #:attempts 50)))))
+          e_0
+          (let* ([source (term e_0)]
+                 [program (compile-core source)]
+                 [mutant (append program '((h5 (halt))))])
+            (set! checked (add1 checked))
+            (and (judgment-holds (src~bc ,source ,program))
+                 (not (judgment-holds (src~bc ,source ,mutant)))))
+          #:attempts 50
+          #:print? #f)
+         #t)
+        (check-equal? checked 50)))
 
   (test-case "control::bytecode/simulation.rkt::src~bc::named-rule-coverage"
     (define representative-expressions

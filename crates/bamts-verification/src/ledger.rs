@@ -3,7 +3,7 @@ use std::{
     fmt,
     fs::File,
     io::BufReader,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use serde::{
@@ -11,17 +11,23 @@ use serde::{
     de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 
+use crate::catalog::PublicSurface;
+use crate::classification::{LockedPolicy, catalog_policies};
 use crate::schema::{
-    MANIFEST_PATH, SourcePin, VerificationManifest, io_error, is_lower_hex, is_nonempty,
-    json_error, load_sources, parse_json, parse_toml, read_bytes, require_nonempty, schema_error,
-    set_difference_detail, set_mismatch, sha256_hex, source_by_name, string_set, validate_digest,
-    validate_manifest, validate_sha256,
+    MANIFEST_PATH, SourcePin, VerificationManifest, identifiers_sha256, io_error, is_lower_hex,
+    is_nonempty, json_error, load_sources, parse_json, parse_toml, read_bytes, require_nonempty,
+    schema_error, set_difference_detail, set_mismatch, sha256_hex, source_by_name, string_set,
+    validate_digest, validate_manifest, validate_sha256,
 };
 use crate::{ErrorCode, Gate, GateReport, Result, VerificationError, rebuild::LEDGER_SCHEMA};
 
 const TOOLCHAINS_PATH: &str = "formal/toolchains.toml";
 const LEDGER_PATH: &str = "proof/completeness-ledger.json";
 const BLOCKER_PATH: &str = "verification/blockers/webassembly.json";
+const HISTORICAL_NODE_SOURCE_SHA256: &str =
+    "e94afde24db08e0c564ee7110a2d5aab51ee0059382c9fd8233c54eec47b28f9";
+const HISTORICAL_NODE_ROWS_SHA256: &str =
+    "7cac633fd01cedf115e9f7599abd0148971a8fbe11e8dc2ba462fa09b80cc923";
 
 const P0_STATES: [&str; 7] = [
     "PASS",
@@ -31,6 +37,12 @@ const P0_STATES: [&str; 7] = [
     "INAPPLICABLE_V8_INTERNAL",
     "INAPPLICABLE_CATALOG_ERROR",
     "EXTERNAL_BLOCKED",
+];
+
+const ELIGIBLE_EXCLUSION_STATES: [&str; 3] = [
+    "INAPPLICABLE_LANGUAGE_SERVICE",
+    "INAPPLICABLE_OUT_OF_SCOPE_HOST_FEATURE",
+    "INAPPLICABLE_V8_INTERNAL",
 ];
 
 #[derive(Deserialize)]
@@ -124,6 +136,9 @@ struct LedgerRow {
 }
 
 struct LedgerState {
+    root: PathBuf,
+    catalog_identifiers: BTreeMap<String, Vec<String>>,
+    policies: BTreeMap<String, BTreeMap<String, LockedPolicy>>,
     expected_ids: BTreeSet<String>,
     seen_ids: BTreeSet<String>,
     blocked_ids: BTreeSet<String>,
@@ -131,8 +146,15 @@ struct LedgerState {
 }
 
 impl LedgerState {
-    fn new(expected_ids: BTreeSet<String>) -> Self {
+    fn new(
+        root: PathBuf,
+        catalog_identifiers: BTreeMap<String, Vec<String>>,
+        expected_ids: BTreeSet<String>,
+    ) -> Self {
         Self {
+            root,
+            catalog_identifiers,
+            policies: BTreeMap::new(),
             expected_ids,
             seen_ids: BTreeSet::new(),
             blocked_ids: BTreeSet::new(),
@@ -173,8 +195,11 @@ impl LedgerState {
             }
         }
 
-        let case = row.id.strip_prefix(&format!("{}:", row.catalog));
-        if !case.is_some_and(is_nonempty) {
+        let Some(case) = row
+            .id
+            .strip_prefix(&format!("{}:", row.catalog))
+            .filter(|id| is_nonempty(id))
+        else {
             self.record_error(VerificationError::new(
                 ErrorCode::Schema,
                 format!(
@@ -183,7 +208,7 @@ impl LedgerState {
                 ),
             ));
             return;
-        }
+        };
 
         if !is_allowed_state(&row.state) {
             self.record_error(VerificationError::new(
@@ -217,6 +242,10 @@ impl LedgerState {
         }
 
         if self.expected_ids.remove(&row.id) {
+            if let Err(error) = self.validate_exclusion_policy(&row, case) {
+                self.record_error(error);
+                return;
+            }
             self.seen_ids.insert(row.id.clone());
             if row.state == "EXTERNAL_BLOCKED" {
                 self.blocked_ids.insert(row.id);
@@ -235,6 +264,50 @@ impl LedgerState {
         let extra = BTreeSet::from([row.id]);
         self.record_error(set_mismatch("ledger rows", &BTreeSet::new(), &extra));
     }
+
+    fn validate_exclusion_policy(&mut self, row: &LedgerRow, case: &str) -> Result<()> {
+        if !ELIGIBLE_EXCLUSION_STATES.contains(&row.state.as_str()) {
+            return Ok(());
+        }
+        let mismatch = || {
+            VerificationError::new(
+                ErrorCode::Transition,
+                format!(
+                    "{LEDGER_PATH}: row `{}` differs from its locked policy",
+                    row.id
+                ),
+            )
+        };
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            self.policies.entry(row.catalog.clone())
+        {
+            let ids = self
+                .catalog_identifiers
+                .remove(&row.catalog)
+                .ok_or_else(mismatch)?;
+            let records = catalog_policies(&self.root, &row.catalog, &ids).map_err(|error| {
+                VerificationError::new(error.code(), format!("{LEDGER_PATH}: {}: {error}", row.id))
+            })?;
+            slot.insert(records);
+        }
+        let policy = self
+            .policies
+            .get(&row.catalog)
+            .and_then(|records| records.get(case))
+            .ok_or_else(mismatch)?;
+        if !matches!(
+            policy.surface,
+            PublicSurface::InternalHarness | PublicSurface::ProposalStage
+        ) || policy.state.as_str() != row.state
+            || policy.matcher != row.matcher
+            || policy.citation != row.citation
+            || policy.owner != row.owner
+            || policy.reason != row.reason
+        {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
 }
 
 pub fn verify_ledger_g0(root: &Path) -> Result<GateReport> {
@@ -249,8 +322,14 @@ pub fn verify_ledger_g0(root: &Path) -> Result<GateReport> {
         validate_manifest(&manifest, &manifest_path, &source_ledger_sha256, &sources)?;
     let checks = expected_ids.len();
 
-    let blocker_ids = load_blocker(root)?;
-    let (ledger, state) = stream_ledger(root, expected_ids)?;
+    let blocker_ids = load_blocker(root, &expected_ids)?;
+
+    let mut catalog_identifiers = BTreeMap::new();
+    for catalog in manifest.catalogs {
+        catalog_identifiers.insert(catalog.id, catalog.identifiers);
+    }
+
+    let (ledger, state) = stream_ledger(root, catalog_identifiers, expected_ids)?;
     validate_ledger_metadata(&ledger, &manifest_sha256)?;
 
     if !state.expected_ids.is_empty() {
@@ -398,14 +477,59 @@ fn validate_tool_source(
     Ok(())
 }
 
-fn load_blocker(root: &Path) -> Result<BTreeSet<String>> {
+fn load_blocker(root: &Path, active_ids: &BTreeSet<String>) -> Result<BTreeSet<String>> {
     let path = root.join(BLOCKER_PATH);
     let bytes = read_bytes(&path)?;
-    let blocker: WebassemblyBlocker = parse_json(&path, &bytes)?;
+    let mut blocker: WebassemblyBlocker = parse_json(&path, &bytes)?;
+    validate_blocker(&path, &blocker)?;
+    blocker.blocked_catalog_rows.sort();
+    for pair in blocker.blocked_catalog_rows.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(VerificationError::new(
+                ErrorCode::Duplicate,
+                format!("duplicate blocked catalog row `{}`", pair[0]),
+            ));
+        }
+    }
+    if blocker.id != "wasmtime-pulley-node-wasm" {
+        return active_blocker_ids(&path, blocker, active_ids);
+    }
+    if blocker
+        .blocked_catalog_rows
+        .iter()
+        .any(|id| id.contains(['\r', '\n']))
+    {
+        return Err(VerificationError::new(
+            ErrorCode::SetMismatch,
+            format!("{BLOCKER_PATH}: expected single-line blocked catalog rows"),
+        ));
+    }
+    if blocker.owner != "external:wasmtime-pulley"
+        || blocker.zero_match_catalogs.len() != 1
+        || !blocker
+            .zero_match_catalogs
+            .get("test262")
+            .is_some_and(|counts| {
+                counts.runnable_rows == 53_428 && counts.webassembly_or_wasi_rows == 0
+            })
+        || blocker.blocked_catalog_rows.len() != 84
+        || identifiers_sha256(&blocker.blocked_catalog_rows) != HISTORICAL_NODE_ROWS_SHA256
+    {
+        return Err(VerificationError::new(
+            ErrorCode::SetMismatch,
+            format!(
+                "{BLOCKER_PATH}: identity, counts or rows differ from node-24.18.0 at 5e838450785f \
+                 (node-v24.18.0.tar.xz SHA-256 {HISTORICAL_NODE_SOURCE_SHA256})"
+            ),
+        ));
+    }
+    Ok(BTreeSet::new())
+}
 
+fn validate_blocker(path: &Path, blocker: &WebassemblyBlocker) -> Result<()> {
     if blocker.schema != "bamti.external-blocker/v1" {
         return Err(schema_error(
-            &path,
+            path,
             format!(
                 "expected schema `bamti.external-blocker/v1`, found `{}`",
                 blocker.schema
@@ -422,54 +546,67 @@ fn load_blocker(root: &Path) -> Result<BTreeSet<String>> {
         ));
     }
     for (field, value) in [
-        ("id", blocker.id.as_str()),
-        ("owner", blocker.owner.as_str()),
         ("reason", blocker.reason.as_str()),
         ("unblock_condition", blocker.unblock_condition.as_str()),
         ("decision", blocker.decision.as_str()),
     ] {
-        require_nonempty(&path, &format!("blocker {field}"), value)?;
+        require_nonempty(path, &format!("blocker {field}"), value)?;
     }
     if blocker.evidence.is_empty() {
-        return Err(schema_error(&path, "blocker must include evidence"));
+        return Err(schema_error(path, "blocker must include evidence"));
     }
     for evidence in &blocker.evidence {
-        require_nonempty(&path, "blocker evidence", evidence)?;
+        require_nonempty(path, "blocker evidence", evidence)?;
     }
+    Ok(())
+}
+
+fn active_blocker_ids(
+    path: &Path,
+    blocker: WebassemblyBlocker,
+    active_ids: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    require_nonempty(path, "blocker id", &blocker.id)?;
+    require_nonempty(path, "blocker owner", &blocker.owner)?;
     for (catalog, counts) in &blocker.zero_match_catalogs {
-        require_nonempty(&path, "zero-match catalog", catalog)?;
+        require_nonempty(path, "zero-match catalog", catalog)?;
+        if !crate::schema::CATALOG_NAMES.contains(&catalog.as_str()) {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!("{BLOCKER_PATH}: unknown zero-match catalog `{catalog}`"),
+            ));
+        }
         if counts.webassembly_or_wasi_rows > counts.runnable_rows {
             return Err(schema_error(
-                &path,
+                path,
                 format!("zero-match catalog `{catalog}` has inconsistent counts"),
             ));
         }
     }
     if blocker.blocked_catalog_rows.is_empty() {
-        return Err(schema_error(&path, "blocker has no blocked catalog rows"));
+        return Err(schema_error(path, "blocker has no blocked catalog rows"));
     }
-
-    let mut ids = BTreeSet::new();
-    for id in blocker.blocked_catalog_rows {
-        require_nonempty(&path, "blocked catalog row", &id)?;
-        if !ids.insert(id.clone()) {
+    for id in &blocker.blocked_catalog_rows {
+        require_nonempty(path, "blocked catalog row", id)?;
+        if !active_ids.contains(id) {
             return Err(VerificationError::new(
-                ErrorCode::Duplicate,
-                format!("duplicate blocked catalog row `{id}`"),
+                ErrorCode::SetMismatch,
+                format!("{BLOCKER_PATH}: blocked catalog row `{id}` is not in {MANIFEST_PATH}"),
             ));
         }
     }
-    Ok(ids)
+    Ok(blocker.blocked_catalog_rows.into_iter().collect())
 }
 
 fn stream_ledger(
     root: &Path,
+    catalog_identifiers: BTreeMap<String, Vec<String>>,
     expected_ids: BTreeSet<String>,
 ) -> Result<(LedgerMetadata, LedgerState)> {
     let path = root.join(LEDGER_PATH);
     let file = File::open(&path).map_err(|error| io_error(&path, error))?;
     let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
-    let mut state = LedgerState::new(expected_ids);
+    let mut state = LedgerState::new(root.to_path_buf(), catalog_identifiers, expected_ids);
     let ledger = LedgerSeed { state: &mut state }
         .deserialize(&mut deserializer)
         .map_err(|error| json_error(&path, error))?;
@@ -866,6 +1003,16 @@ mod tests {
     const TEST_SHA512: &str =
         "9Yoji7DU6moRm1ofDaN+ftdxNcEGciiGbm7eN4MjlcCbfv7/Y/zchadcXXRmMZmN9oTPXUk9GmhjQOhADJsiSQ==";
     const TEST_COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HISTORICAL_BLOCKER: &[u8] =
+        include_bytes!("../../../verification/blockers/webassembly.json");
+    const FOURSLASH_CATALOG: &str = "typescript-7.0.2";
+    const INTERNAL_FOURSLASH_CASE: &str = "tests/cases/fourslash/internalDslOnly.ts";
+    const INTERNAL_FOURSLASH_RENDERED: &str =
+        "typescript-7.0.2/fourslash/tests/cases/fourslash/internalDslOnly.ts#default#parse";
+    const PUBLIC_FOURSLASH_CASE: &str = "tests/cases/fourslash/publicNoErrors.ts";
+    const PUBLIC_FOURSLASH_RENDERED: &str =
+        "typescript-7.0.2/fourslash/tests/cases/fourslash/publicNoErrors.ts#default#diagnostics";
+    const INTERNAL_FOURSLASH_REASON: &str = "Internal fourslash DSL has no public operation.";
     static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
 
     struct Fixture {
@@ -1085,11 +1232,90 @@ mod tests {
         format!("{catalog}:{}", fixture_case(catalog))
     }
 
+    fn fourslash_fixture() -> Fixture {
+        let fixture = fixture();
+        let internal_case_path = fixture.root.join(format!(
+            "target/authority/{FOURSLASH_CATALOG}-tests/tests/cases/fourslash/internalDslOnly.ts"
+        ));
+        let public_case_path = fixture.root.join(format!(
+            "target/authority/{FOURSLASH_CATALOG}-tests/tests/cases/fourslash/publicNoErrors.ts"
+        ));
+        fs::create_dir_all(internal_case_path.parent().unwrap()).unwrap();
+        fs::write(&internal_case_path, "//// const x = 1;\n").unwrap();
+        fs::write(&public_case_path, "//// const x = 1;\nverify.noErrors();\n").unwrap();
+
+        let manifest_path = fixture.root.join(MANIFEST_PATH);
+        let mut manifest = read_json(&manifest_path);
+        let identifiers = [INTERNAL_FOURSLASH_RENDERED, PUBLIC_FOURSLASH_RENDERED];
+        let catalog = manifest["catalogs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|catalog| catalog["id"] == FOURSLASH_CATALOG)
+            .unwrap();
+        catalog["identifiers"] = json!(identifiers);
+        catalog["identifier_count"] = json!(identifiers.len());
+        catalog["identifiers_sha256"] = json!(sha256_hex(
+            identifiers
+                .iter()
+                .map(|identifier| format!("{identifier}\n"))
+                .collect::<String>()
+                .as_bytes()
+        ));
+        write_json(&manifest_path, &manifest);
+
+        let manifest_sha256 = sha256_hex(&fs::read(&manifest_path).unwrap());
+        mutate_ledger(&fixture, |ledger| {
+            ledger["manifest_sha256"] = json!(manifest_sha256);
+            let rows = ledger["rows"].as_array_mut().unwrap();
+            rows.retain(|row| row["catalog"] != FOURSLASH_CATALOG);
+            rows.push(json!({
+                "catalog": FOURSLASH_CATALOG,
+                "citation": INTERNAL_FOURSLASH_CASE,
+                "id": format!("{FOURSLASH_CATALOG}:{INTERNAL_FOURSLASH_RENDERED}"),
+                "matcher": INTERNAL_FOURSLASH_RENDERED,
+                "owner": "compiler",
+                "reason": INTERNAL_FOURSLASH_REASON,
+                "state": "INAPPLICABLE_LANGUAGE_SERVICE",
+            }));
+            rows.push(json!({
+                "catalog": FOURSLASH_CATALOG,
+                "citation": PUBLIC_FOURSLASH_CASE,
+                "id": format!("{FOURSLASH_CATALOG}:{PUBLIC_FOURSLASH_RENDERED}"),
+                "matcher": PUBLIC_FOURSLASH_RENDERED,
+                "owner": "compiler",
+                "reason": "fixture classification",
+                "state": "BLOCKING_FAIL",
+            }));
+        });
+
+        fixture
+    }
+
     fn mutate_ledger(fixture: &Fixture, mutate: impl FnOnce(&mut Value)) {
         let path = fixture.root.join(LEDGER_PATH);
         let mut ledger = read_json(&path);
         mutate(&mut ledger);
         write_json(&path, &ledger);
+    }
+
+    fn set_catalog_state(fixture: &Fixture, catalog: &str, state: &str) {
+        mutate_ledger(fixture, |ledger| {
+            let row = ledger["rows"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["catalog"] == catalog)
+                .unwrap();
+            row["state"] = json!(state);
+        });
+    }
+
+    fn historical_fixture() -> Fixture {
+        let fixture = fixture();
+        set_catalog_state(&fixture, "test262", "BLOCKING_FAIL");
+        fs::write(fixture.root.join(BLOCKER_PATH), HISTORICAL_BLOCKER).unwrap();
+        fixture
     }
 
     fn mutate_blocker(fixture: &Fixture, mutate: impl FnOnce(&mut Value)) {
@@ -1187,7 +1413,7 @@ mod tests {
 
     #[test]
     fn a_row_id_must_name_a_case_in_its_catalog() {
-        for id in ["typescript-6.0.2:elsewhere", "typescript-7.0.2:"] {
+        for id in ["test262:elsewhere", "typescript-7.0.2:"] {
             let fixture = fixture();
             mutate_ledger(&fixture, |ledger| {
                 let row = &mut ledger["rows"].as_array_mut().unwrap()[0];
@@ -1267,6 +1493,176 @@ mod tests {
     }
 
     #[test]
+    fn historical_node_rows_are_not_active_ledger_obligations() {
+        let fixture = historical_fixture();
+        let report = verify_ledger_g0(&fixture.root).unwrap();
+        assert_eq!(report.gate, Gate::G0);
+        assert_eq!(report.checks, CATALOG_NAMES.len());
+        assert_eq!(
+            fs::read(fixture.root.join(BLOCKER_PATH)).unwrap(),
+            HISTORICAL_BLOCKER
+        );
+    }
+
+    #[test]
+    fn requires_the_blocker_even_without_active_blocked_rows() {
+        let fixture = historical_fixture();
+        fs::remove_file(fixture.root.join(BLOCKER_PATH)).unwrap();
+        assert_eq!(
+            verify_ledger_g0(&fixture.root).unwrap_err().code(),
+            ErrorCode::Io
+        );
+    }
+
+    #[test]
+    fn requires_exact_historical_node_rows_and_authority() {
+        #[track_caller]
+        fn reject(code: ErrorCode, change: impl FnOnce(&mut Vec<Value>)) {
+            let fixture = historical_fixture();
+            mutate_blocker(&fixture, |blocker| {
+                change(blocker["blocked_catalog_rows"].as_array_mut().unwrap());
+            });
+            assert_eq!(verify_ledger_g0(&fixture.root).unwrap_err().code(), code);
+        }
+
+        reject(ErrorCode::SetMismatch, |rows| {
+            rows[0] = json!("node-24.18.0:test/es-module/test-esm-wasm-unknown.mjs");
+        });
+        reject(ErrorCode::SetMismatch, |rows| {
+            rows.pop().unwrap();
+        });
+        reject(ErrorCode::SetMismatch, |rows| {
+            for row in rows {
+                let (_, case) = row.as_str().unwrap().split_once(':').unwrap();
+                *row = json!(format!("node-24.18.1:{case}"));
+            }
+        });
+        reject(ErrorCode::Duplicate, |rows| rows.push(rows[0].clone()));
+    }
+
+    #[test]
+    fn rejects_historical_owner_and_id_drift() {
+        for (field, value) in [
+            ("owner", "external:fixture"),
+            ("id", "wasmtime-pulley-node-unknown"),
+        ] {
+            let fixture = historical_fixture();
+            mutate_blocker(&fixture, |blocker| {
+                blocker[field] = json!(value);
+            });
+            assert_eq!(
+                verify_ledger_g0(&fixture.root).unwrap_err().code(),
+                ErrorCode::SetMismatch,
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_active_keys_in_node_history_even_when_the_ledger_matches_them() {
+        let fixture = historical_fixture();
+        set_catalog_state(&fixture, "test262", "EXTERNAL_BLOCKED");
+        assert_eq!(
+            verify_ledger_g0(&fixture.root).unwrap_err().code(),
+            ErrorCode::SetMismatch
+        );
+        mutate_blocker(&fixture, |blocker| {
+            blocker["blocked_catalog_rows"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(fixture_blocked_id()));
+        });
+        assert_eq!(
+            verify_ledger_g0(&fixture.root).unwrap_err().code(),
+            ErrorCode::SetMismatch
+        );
+        set_catalog_state(&fixture, "test262", "BLOCKING_FAIL");
+        assert_eq!(
+            verify_ledger_g0(&fixture.root).unwrap_err().code(),
+            ErrorCode::SetMismatch
+        );
+    }
+
+    #[test]
+    fn rejects_drift_in_the_historical_test262_zero_match_counts() {
+        for (field, value) in [("runnable_rows", 53_427), ("webassembly_or_wasi_rows", 1)] {
+            let fixture = historical_fixture();
+            mutate_blocker(&fixture, |blocker| {
+                blocker["zero_match_catalogs"]["test262"][field] = json!(value);
+            });
+            assert_eq!(
+                verify_ledger_g0(&fixture.root).unwrap_err().code(),
+                ErrorCode::SetMismatch,
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn active_blockers_require_exact_ledger_keys_in_both_directions() {
+        let fixture = fixture();
+        let catalog = "typescript-7.0.2";
+        set_catalog_state(&fixture, catalog, "EXTERNAL_BLOCKED");
+        assert_eq!(
+            verify_ledger_g0(&fixture.root).unwrap_err().code(),
+            ErrorCode::SetMismatch
+        );
+        set_catalog_state(&fixture, "test262", "BLOCKING_FAIL");
+        assert_eq!(
+            verify_ledger_g0(&fixture.root).unwrap_err().code(),
+            ErrorCode::SetMismatch
+        );
+
+        mutate_blocker(&fixture, |blocker| {
+            blocker["blocked_catalog_rows"][0] =
+                json!(format!("{catalog}:{}", fixture_case(catalog)));
+        });
+        let report = verify_ledger_g0(&fixture.root).unwrap();
+        assert_eq!(report.checks, CATALOG_NAMES.len());
+
+        set_catalog_state(&fixture, catalog, "BLOCKING_FAIL");
+        assert_eq!(
+            verify_ledger_g0(&fixture.root).unwrap_err().code(),
+            ErrorCode::SetMismatch
+        );
+    }
+
+    #[test]
+    fn active_blockers_require_each_blocked_key_once_in_any_order() {
+        let fixture = fixture();
+        let catalog = "typescript-7.0.2";
+        set_catalog_state(&fixture, catalog, "EXTERNAL_BLOCKED");
+        let test262 = fixture_blocked_id();
+        let typescript = format!("{catalog}:{}", fixture_case(catalog));
+        let verify = |rows: Value| {
+            mutate_blocker(&fixture, |blocker| blocker["blocked_catalog_rows"] = rows);
+            verify_ledger_g0(&fixture.root)
+        };
+
+        for rows in [json!([test262, typescript]), json!([typescript, test262])] {
+            assert_eq!(verify(rows).unwrap().checks, CATALOG_NAMES.len());
+        }
+        assert_eq!(
+            verify(json!([test262, typescript, test262]))
+                .unwrap_err()
+                .code(),
+            ErrorCode::Duplicate
+        );
+        assert_eq!(
+            verify(json!([test262, "test262:case-unknown", typescript]))
+                .unwrap_err()
+                .code(),
+            ErrorCode::SetMismatch
+        );
+        mutate_blocker(&fixture, |blocker| {
+            blocker["owner"] = json!("external:wasmtime-pulley");
+        });
+        for rows in [json!([test262, typescript]), json!([typescript, test262])] {
+            assert_eq!(verify(rows).unwrap().checks, CATALOG_NAMES.len());
+        }
+    }
+
+    #[test]
     fn rejects_blocker_drift() {
         let fixture = fixture();
         mutate_blocker(&fixture, |blocker| {
@@ -1278,6 +1674,61 @@ mod tests {
         assert_eq!(
             verify_ledger_g0(&fixture.root).unwrap_err().code(),
             ErrorCode::SetMismatch
+        );
+    }
+
+    #[test]
+    fn accepts_an_honest_internal_only_fourslash_exclusion() {
+        let fixture = fourslash_fixture();
+        let report = verify_ledger_g0(&fixture.root).unwrap();
+        assert_eq!(report.gate, Gate::G0);
+        assert_eq!(report.checks, CATALOG_NAMES.len() + 1);
+    }
+
+    #[test]
+    fn rejects_forged_internal_fourslash_policy_fields() {
+        let internal_id = format!("{FOURSLASH_CATALOG}:{INTERNAL_FOURSLASH_RENDERED}");
+        for (field, value) in [
+            ("matcher", internal_id.clone()),
+            ("owner", "P0".to_owned()),
+            ("reason", "fixture classification".to_owned()),
+            ("citation", PUBLIC_FOURSLASH_CASE.to_owned()),
+        ] {
+            let fixture = fourslash_fixture();
+            mutate_ledger(&fixture, |ledger| {
+                let row = ledger["rows"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|row| row["id"] == internal_id.as_str())
+                    .unwrap();
+                row[field] = json!(value);
+            });
+            assert_eq!(
+                verify_ledger_g0(&fixture.root).unwrap_err().code(),
+                ErrorCode::Transition,
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_public_no_errors_row_claimed_as_internal_only() {
+        let fixture = fourslash_fixture();
+        let public_id = format!("{FOURSLASH_CATALOG}:{PUBLIC_FOURSLASH_RENDERED}");
+        mutate_ledger(&fixture, |ledger| {
+            let row = ledger["rows"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["id"] == public_id.as_str())
+                .unwrap();
+            row["state"] = json!("INAPPLICABLE_LANGUAGE_SERVICE");
+            row["reason"] = json!(INTERNAL_FOURSLASH_REASON);
+        });
+        assert_eq!(
+            verify_ledger_g0(&fixture.root).unwrap_err().code(),
+            ErrorCode::Transition
         );
     }
 }

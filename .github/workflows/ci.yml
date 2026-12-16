@@ -237,8 +237,6 @@ jobs:
         id: authority
         run: |
           cargo run --locked -p bamts-verification -- source fetch typescript-primary-tests --dest target/authority/typescript-7.0.2-tests
-          cargo run --locked -p bamts-verification -- source fetch typescript-6.0-tests --dest target/authority/typescript-6.0.2-tests
-          cargo run --locked -p bamts-verification -- source fetch typescript-compat-tests --dest target/authority/typescript-5.9.3-tests
           cargo run --locked -p bamts-verification -- source fetch test262 --dest target/authority/test262
 
       - name: Verify catalog lock

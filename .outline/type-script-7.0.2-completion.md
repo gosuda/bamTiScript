@@ -14,8 +14,8 @@ Complete the clean-room Rust TypeScript compiler and native execution product ag
 
 ## Frozen scope
 
-- Stable authority: TypeScript tag `v7.0.2`, commit `1e4744d68260a7cb91b62b12edc3f6a2187faaf1`, and the published npm tarball digest already locked by `package-lock.json`.
-- Historical compatibility: retain TypeScript 5.9 and 6.0 inputs only when the stable 7.0.2 oracle still accepts them. They never act as oracles.
+- Stable authority: `package-lock.json` fixes the digest of `typescript@7.0.2`. The published package and the `microsoft/typescript-go` tag `typescript/v7.0.2` identify compiler commit `2bd066d87f5bafd315be9f40889d0a60b9e58e0b`. Its `_submodules/TypeScript` gitlink selects `microsoft/TypeScript` commit `4d4f005c8541e0255a9d8791205fdce326e462bc` for tests and baselines.
+- The compiler accepts only the pinned TypeScript 7.0.2 catalog as verification input.
 - Public package: package identity `bamti`; Node 24 host; current five artifact targets; `tsc`; package root; `package.json`; sync, async, filesystem, protocol, AST, is, factory, utils, scanner, visitor, and clone subpaths.
 - Public API behavior: program, project, snapshot, checker, symbol, type, signature, completion, reference, and disposal behavior reachable from those subpaths is blocking.
 - Exact exclusions: standalone LSP transport, VS Code extension, the internal fourslash DSL, V8 internals, proposal-stage test262 staging, full Node runtime parity, N-API, WebAssembly, and WASI. An excluded directory cannot hide an API-reachable operation.
@@ -25,7 +25,6 @@ Complete the clean-room Rust TypeScript compiler and native execution product ag
 - Execution hosts: Interpreter, JIT, AOT, and direct native executable output run on `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc`. `s390x-unknown-linux-gnu` and `riscv64gc-unknown-linux-gnu` remain target cells.
 - Evidence host: primary receipts for every catalog are produced on `aarch64-apple-darwin` through the repository `Justfile`. Other hosts are proven by their target cell, the corpus differential, and the clean-install contract.
 - Continuous integration: hosted workflows remain. Local `Justfile` recipes are an additional runner, not a replacement.
-- Historical catalogs are owned, measured locally, and filtered by the 7.0.2 applicability rule above.
 
 ## Product roots
 
@@ -49,7 +48,9 @@ A logical obligation identity is:
 <authority>/<runner>/<case>#<configuration>#<observable>#<mode>#<platform>
 ```
 
-`verification/evidence/<catalog>/<shard>.jsonl` uses `bamti.evidence/v1`. Its header binds the source authority digest, catalog manifest digest, candidate tree and binary digests, harness digest, execution mode, platform, normalized environment, and runner version. Every sorted row records the logical obligation, exact argv and working-directory policy, declared observable set, observed artifact digests, terminal state, duration, and diagnostic detail. A `PASS` without a matching current receipt is invalid.
+Each suite or formal shard MUST use `bamti.evidence/v2`. The header binds the shard to its catalog and obligation-set digests. It also records the source authority, candidate tree and binary digests, harness digest, toolchain, normalized environment and runner version. The execution binding identifies the workflow, run, attempt, source commit, job, host and runtime.
+
+Each sorted row records the logical obligation, including mode and platform, the exact arguments and working-directory policy, declared observables, observed artifact digests, terminal state, duration and diagnostic detail. The logical platform does not identify the execution host. A `PASS` without a matching current receipt is invalid. The reader MUST reject a v1 schema tag even if the receipt includes an execution binding.
 
 Shards use sorted-index striding: obligation at sorted index `i` belongs to shard `k/N` iff `i % N == k`. Merge rejects a missing shard, duplicate obligation, zero-case shard, mixed authority, mixed candidate, mixed harness, undeclared normalization, missing observable, timeout reclassified as PASS, and any unconsumed row.
 

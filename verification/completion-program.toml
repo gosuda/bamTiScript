@@ -7,600 +7,701 @@ id = "A1.1"
 cluster = "A1"
 owns = ["vendor/sources.toml"]
 catalogs = []
+checks = ["authority"]
 
 [[leaf]]
 id = "A1.2"
 cluster = "A1"
 owns = ["crates/bamts-verification/src/source_fetch.rs"]
 catalogs = []
+checks = ["authority"]
 
 [[leaf]]
 id = "A1.3"
 cluster = "A1"
 owns = ["crates/bamts-verification/src/catalog.rs"]
 catalogs = []
+checks = ["authority"]
 
 [[leaf]]
 id = "A1.4"
 cluster = "A1"
 owns = ["crates/bamts-verification/src/ledger.rs", "verification/manifest.lock.json"]
 catalogs = []
+checks = ["authority"]
 
 [[leaf]]
 id = "A1.5"
 cluster = "A1"
-owns = ["crates/bamts-verification/src/classification.rs", "verification/classification/*.toml"]
+owns = ["crates/bamts-verification/src/classification.rs", "crates/bamts-verification/src/classification/", "verification/classification/*.toml"]
 catalogs = []
+checks = ["authority"]
 
 [[leaf]]
 id = "A2.1"
 cluster = "A2"
 owns = ["crates/bamts-verification/src/lane.rs", "crates/bamts-verification/src/shard.rs", "crates/bamts-verification/src/evidence.rs"]
 catalogs = []
+checks = ["authority"]
 
 [[leaf]]
 id = "A2.2"
 cluster = "A2"
-owns = ["crates/bamts-verification/src/oracles/mod.rs", "crates/bamts-verification/src/oracles/tsc.rs"]
+owns = ["crates/bamts-verification/src/oracles/mod.rs", "crates/bamts-verification/src/oracles/tsc.rs", "crates/bamts-verification/src/oracles/tsc_driver.mjs", "crates/bamts-verification/src/oracle_pins.rs"]
 catalogs = []
+checks = ["authority"]
 
 [[leaf]]
 id = "A2.3"
 cluster = "A2"
 owns = ["crates/bamts-verification/src/oracles/test262.rs", "crates/bamts-verification/Cargo.toml"]
 catalogs = []
+checks = ["authority"]
 
 [[leaf]]
 id = "A2.6"
 cluster = "A2"
-owns = ["crates/bamts-verification/src/rebuild.rs"]
+owns = ["crates/bamts-verification/src/rebuild.rs", "crates/bamts-verification/src/completion.rs", "crates/bamts-verification/src/completion/", "crates/bamts-verification/src/suite/completion.rs", "crates/bamts-verification/src/suite/fourslash.rs", "crates/bamts-verification/src/suite/fourslash/", "verification/completion-program.toml"]
 catalogs = []
+checks = ["authority"]
 
 [[leaf]]
 id = "A2.7"
 cluster = "A2"
 owns = [".github/workflows/ci.yml", ".github/workflows/nightly.yml", ".github/workflows/release.yml"]
 catalogs = []
+checks = ["authority"]
 
 [[leaf]]
 id = "B1.1"
 cluster = "B1"
 owns = ["crates/bamts-compiler/src/tsc_directives.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B1.2"
 cluster = "B1"
 owns = ["crates/bamts-compiler/src/parser.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B1.3"
 cluster = "B1"
 owns = ["crates/bamts-compiler/src/diagnostics_parser.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B1.4"
 cluster = "B1"
 owns = ["crates/bamts-compiler/src/scanner.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B2.1"
 cluster = "B2"
 owns = ["crates/bamts-compiler/src/binder/merging.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B2.2"
 cluster = "B2"
 owns = ["crates/bamts-compiler/src/binder/exports.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B3.1"
 cluster = "B3"
 owns = ["crates/bamts-compiler/src/generated/diagnostic_messages.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B3.2"
 cluster = "B3"
 owns = ["crates/bamts-compiler/src/checker/relations.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B3.3"
 cluster = "B3"
 owns = ["crates/bamts-compiler/src/checker/conditional_types.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B3.4"
 cluster = "B3"
 owns = ["crates/bamts-compiler/src/checker/inference.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B3.5"
 cluster = "B3"
 owns = ["crates/bamts-compiler/src/checker/narrowing.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B3.6"
 cluster = "B3"
 owns = ["crates/bamts-compiler/src/checker/jsx.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B3.7"
 cluster = "B3"
 owns = ["crates/bamts-compiler/src/checker/overloads.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B3.8"
 cluster = "B3"
 owns = ["crates/bamts-compiler/src/checker/enum_namespace.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B3.9"
 cluster = "B3"
 owns = ["crates/bamts-compiler/src/checker/decorators.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B4.1"
 cluster = "B4"
 owns = ["crates/bamts-compiler/src/emitter/transforms.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B4.2"
 cluster = "B4"
 owns = ["crates/bamts-compiler/src/emitter/declarations.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B4.3"
 cluster = "B4"
 owns = ["crates/bamts-compiler/src/emitter/sourcemap.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B4.4"
 cluster = "B4"
 owns = ["crates/bamts-compiler/src/emitter/helpers.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B4.5"
 cluster = "B4"
 owns = ["crates/bamts-compiler/src/emitter/transpile.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B5.1"
 cluster = "B5"
 owns = ["crates/bamts-compiler/src/project/resolution.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B5.2"
 cluster = "B5"
 owns = ["crates/bamts-compiler/src/project/tsconfig.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B5.3"
 cluster = "B5"
 owns = ["crates/bamts-compiler/src/project/references.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B5.4"
 cluster = "B5"
 owns = ["crates/bamts-compiler/src/project/build_mode.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B6.1"
 cluster = "B6"
 owns = ["crates/bamts-cli/src/cli/tsc_args.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B6.2"
 cluster = "B6"
 owns = ["crates/bamts-cli/src/cli/diagnostic_format.rs"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B7.1"
 cluster = "B7"
 owns = ["corpus/manifest.toml", "corpus/cases/*.ts"]
 catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "B7.2"
 cluster = "B7"
-owns = ["crates/bamts-verification/src/historical.rs"]
-catalogs = ["typescript-6.0.2", "typescript-5.9.3"]
+owns = ["crates/bamts-verification/src/bin/ts_lane_worker.rs"]
+catalogs = ["typescript-7.0.2"]
+checks = []
 
 [[leaf]]
 id = "C0.1"
 cluster = "C0"
 owns = ["crates/bamts-runtime/src/host_objects.rs", "crates/bamts-verification/src/oracles/test262_harness.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C1.1"
 cluster = "C1"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/bigint.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C1.2"
 cluster = "C1"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/number_format.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C1.3"
 cluster = "C1"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/math.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C2.1"
 cluster = "C2"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/proxy.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C2.2"
 cluster = "C2"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/reflect.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C2.3"
 cluster = "C2"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/property_descriptor.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C2.4"
 cluster = "C2"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/object_statics.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C3.1"
 cluster = "C3"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/array.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C3.2"
 cluster = "C3"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/typedarray.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C3.3"
 cluster = "C3"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/dataview.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C3.4"
 cluster = "C3"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/arraybuffer.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C3.5"
 cluster = "C3"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/atomics.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C3.6"
 cluster = "C3"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/set_methods.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C3.7"
 cluster = "C3"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/collections.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C4.1"
 cluster = "C4"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/string.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C4.2"
 cluster = "C4"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/regexp_v/"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C4.3"
 cluster = "C4"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/uri.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C5.1"
 cluster = "C5"
 owns = ["crates/bamts-runtime/src/vm/generator_async.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C5.2"
 cluster = "C5"
 owns = ["crates/bamts-runtime/src/vm/async_iterators.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C5.3"
 cluster = "C5"
 owns = ["crates/bamts-runtime/src/vm/explicit_resource.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C5.4"
 cluster = "C5"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/error.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C6.1"
 cluster = "C6"
 owns = ["crates/bamts-runtime/src/vm/esm_eval.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C6.2"
 cluster = "C6"
 owns = ["crates/bamts-runtime/src/vm/import_attributes.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C6.3"
 cluster = "C6"
 owns = ["crates/bamts-runtime/src/vm/dynamic_import.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C7.1"
 cluster = "C7"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/weakref_finalization.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C7.2"
 cluster = "C7"
 owns = ["crates/bamts-runtime/src/gc/stress_hardening.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C8.1"
 cluster = "C8"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/json.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C8.2"
 cluster = "C8"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/date.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C8.3"
 cluster = "C8"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/structured_clone.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C9"
 cluster = "C9"
 owns = ["crates/bamts-runtime/src/intrinsics/builtins/annex_b.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C10.1"
 cluster = "C10"
 owns = ["crates/bamts-runtime/src/intl/locale_negotiation.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C10.2"
 cluster = "C10"
 owns = ["crates/bamts-runtime/src/intl/collator.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C10.3"
 cluster = "C10"
 owns = ["crates/bamts-runtime/src/intl/number_format.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C10.4"
 cluster = "C10"
 owns = ["crates/bamts-runtime/src/intl/date_time_format.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C10.5"
 cluster = "C10"
 owns = ["crates/bamts-runtime/src/intl/plural_rules.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C10.6"
 cluster = "C10"
 owns = ["crates/bamts-runtime/src/intl/canonical_locales.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C11.1"
 cluster = "C11"
 owns = ["crates/bamts-runtime/src/temporal/instant_duration.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C11.2"
 cluster = "C11"
 owns = ["crates/bamts-runtime/src/temporal/plain_types.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C11.3"
 cluster = "C11"
 owns = ["crates/bamts-runtime/src/temporal/zoned_date_time.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "C11.4"
 cluster = "C11"
 owns = ["crates/bamts-runtime/src/temporal/now_rounding.rs"]
 catalogs = ["test262"]
+checks = []
 
 [[leaf]]
 id = "E1.1"
 cluster = "E1"
 owns = ["crates/bamts-bytecode/src/isa.rs"]
 catalogs = []
+checks = ["native-execution"]
 
 [[leaf]]
 id = "E1.2"
 cluster = "E1"
 owns = ["crates/bamts-bytecode/src/verifier.rs"]
 catalogs = []
+checks = ["native-execution"]
 
 [[leaf]]
 id = "E2.1"
 cluster = "E2"
-owns = ["crates/bamts-codegen/src/jit/helpers.rs"]
+owns = ["crates/bamts-codegen/src/jit/helpers.rs", "crates/bamts-native/src/native_bridge.rs"]
 catalogs = []
+checks = ["native-execution"]
 
 [[leaf]]
 id = "E2.2"
 cluster = "E2"
-owns = ["crates/bamts-native/src/tiering.rs"]
+owns = ["crates/bamts-native/src/tiering.rs", "crates/bamts-runtime/src/native.rs"]
 catalogs = []
+checks = ["native-execution"]
 
 [[leaf]]
 id = "E2.3"
 cluster = "E2"
 owns = ["crates/bamts-codegen/tests/jit_differential.rs"]
 catalogs = []
+checks = ["native-execution"]
 
 [[leaf]]
 id = "E2.4"
 cluster = "E2"
 owns = ["crates/bamts-codegen/src/jit_memory.rs"]
 catalogs = []
+checks = ["native-execution"]
 
 [[leaf]]
 id = "E3.1"
 cluster = "E3"
 owns = ["crates/bamts-codegen/src/aot/emission.rs"]
 catalogs = []
+checks = ["target-objects"]
 
 [[leaf]]
 id = "E3.2"
 cluster = "E3"
 owns = ["crates/bamts-codegen/src/aot/linking.rs"]
 catalogs = []
+checks = ["target-objects"]
 
 [[leaf]]
 id = "E3.3"
 cluster = "E3"
 owns = ["crates/bamts-codegen/src/aot/reproducible.rs"]
 catalogs = []
+checks = ["target-objects"]
 
 [[leaf]]
 id = "E3.4"
 cluster = "E3"
-owns = ["crates/bamts-cli/src/driver.rs"]
+owns = ["crates/bamts-cli/src/driver.rs", "crates/bamts-cli/src/driver/native.rs", "crates/bamts-cli/build.rs"]
 catalogs = []
+checks = ["native-execution"]
 
 [[leaf]]
 id = "E3.5"
 cluster = "E3"
 owns = ["crates/bamts-cli/src/windows_link.rs"]
 catalogs = []
+checks = ["native-execution"]
 
 [[leaf]]
 id = "E3.6"
 cluster = "E3"
 owns = ["crates/bamts-platform/"]
 catalogs = []
+checks = ["performance"]
 
 [[leaf]]
 id = "E3.7"
 cluster = "E3"
 owns = ["crates/bamts-codegen/src/aot/in_process_link.rs"]
 catalogs = []
+checks = ["native-execution"]
 
 [[leaf]]
 id = "F1.1"
 cluster = "F1"
-owns = ["formal/ledger_wiring.rs"]
+owns = ["formal/ledger_wiring.rs", "crates/bamts-verification/src/formal_gates.rs", "crates/bamts-verification/src/formal_gates/", "crates/bamts-verification/src/formal_bridge.rs"]
 catalogs = ["formal-lean", "formal-quint", "formal-redex"]
+checks = []
 
 [[leaf]]
 id = "F1.2"
 cluster = "F1"
 owns = ["formal/extension_policy.md"]
 catalogs = ["formal-lean", "formal-quint", "formal-redex"]
+checks = []
 
 [[leaf]]
 id = "F2.1"
 cluster = "F2"
 owns = ["npm/bamti/package.json", "npm/bamti/index.js", "crates/bamts-cli/src/api_server/"]
-catalogs = ["typescript-7.0.2"]
+catalogs = []
+checks = ["package-exports"]
 
 [[leaf]]
 id = "F2.2"
 cluster = "F2"
 owns = ["crates/bamts-compiler/src/service/", "npm/bamti/unstable/sync.js", "npm/bamti/unstable/async.js", "npm/bamti/unstable/fs.js", "npm/bamti/unstable/proto.js"]
-catalogs = ["typescript-7.0.2"]
+catalogs = []
+checks = ["package-api"]
 
 [[leaf]]
 id = "F2.3"
 cluster = "F2"
 owns = ["crates/bamts-compiler/src/public_ast/", "npm/bamti/unstable/ast/"]
-catalogs = ["typescript-7.0.2"]
+catalogs = []
+checks = ["package-ast"]
 
 [[leaf]]
 id = "F2.4"
 cluster = "F2"
-owns = ["npm/test/bamti-api.test.mjs", "npm/artifacts/"]
-catalogs = ["typescript-7.0.2"]
+owns = ["npm/test/bamti-api.test.mjs", "npm/artifacts/", "npm/bamti/native-runner.js"]
+catalogs = []
+checks = ["package-install"]
 
 [[leaf]]
 id = "F3.1"
 cluster = "F3"
 owns = ["docs/release/runbook.md"]
 catalogs = []
+checks = ["release-runbook"]
 
 [[leaf]]
 id = "F3.2"
 cluster = "F3"
-owns = ["verification/release/typescript-7.0.2.json"]
+owns = []
+generated = ["verification/release/typescript-7.0.2.json"]
 catalogs = []
+checks = ["release-evidence"]
 
 [[node]]
 kind = "cluster"
@@ -765,5 +866,5 @@ children = ["cluster:F2"]
 [[node]]
 kind = "root"
 id = "product"
-children = ["root:compiler", "root:runtime", "root:native", "root:package", "cluster:F3"]
+children = ["root:authority", "root:compiler", "root:runtime", "root:native", "root:package", "cluster:F3"]
 

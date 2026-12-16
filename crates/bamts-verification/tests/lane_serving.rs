@@ -278,6 +278,233 @@ fn a_serving_worker_keeps_the_snapshot_of_a_binding_until_the_binding_changes() 
     assert!(status.success(), "{status}");
 }
 
+fn observe_fourslash(facet: &str, cases: &[(&str, &str, &str, TerminalState)]) -> Vec<String> {
+    let dir = scratch("fourslash");
+    let inputs = dir.join("extracted/tests/cases/fourslash");
+    fs::create_dir_all(&inputs).expect("inputs");
+    for (file, source, operation, _) in cases {
+        fs::write(
+            inputs.join(format!("{file}.ts")),
+            format!("//// {source}\n{operation}\n"),
+        )
+        .expect("write case");
+    }
+    let binding = bind_snapshot(&write_snapshot(&dir), RUN_ID);
+    let requests = (1..)
+        .zip(cases)
+        .map(|(id, (name, ..))| {
+            let key = ObligationKey::new(
+                CATALOG,
+                format!("fourslash/tests/cases/fourslash/{name}.ts"),
+                format!("default#{facet}"),
+                ExecutionMode::Aot,
+                "x86_64-unknown-linux-gnu",
+            )
+            .expect("key");
+            LaneRequest::new(
+                binding.clone(),
+                id,
+                key,
+                BTreeSet::from([facet.to_owned()]),
+                vec!["lane".into()],
+                WorkingDirectoryPolicy::RepositoryRoot,
+                30_000,
+            )
+            .expect("request")
+        })
+        .collect::<Vec<_>>();
+    let mut worker = ServingExecutor::new(WORKER, Vec::new(), &dir, dir.join("requests"));
+    let rows = run_lane(&mut worker, &requests).expect("observe");
+    drop(worker);
+    fs::remove_dir_all(&dir).expect("remove workspace");
+    assert_eq!(rows.len(), cases.len());
+    let mut artifacts = Vec::new();
+    for (row, (_, _, _, expected)) in rows.iter().zip(cases) {
+        assert_eq!(row.state(), *expected, "{}: {}", row.key(), row.detail());
+        assert_eq!(row.artifacts().contains_key(facet), expected.is_pass());
+        if expected.is_pass() {
+            artifacts.push(row.artifacts()[facet].clone());
+        }
+    }
+    artifacts
+}
+#[test]
+fn public_fourslash_results_depend_on_both_source_and_expected_errors() {
+    use TerminalState::{BlockingFail, Pass};
+    let valid = "const n: number = 42;";
+    let invalid = "const n: number = \"bad\";";
+    let none = "verify.noErrors();";
+    let one = "verify.numberOfErrorsInCurrentFile(1);";
+    let artifacts = observe_fourslash(
+        "diagnostics",
+        &[
+            ("number", valid, none, Pass),
+            ("wrongCount", valid, one, BlockingFail),
+            ("wrongType", invalid, none, BlockingFail),
+            ("oneError", invalid, one, Pass),
+            (
+                "laterError",
+                valid,
+                "verify.noErrors(); verify.numberOfErrorsInCurrentFile(1);",
+                BlockingFail,
+            ),
+            ("inert", valid, "// verify.noErrors();", BlockingFail),
+            (
+                "foreignFacet",
+                valid,
+                "verify.quickInfoExists();",
+                BlockingFail,
+            ),
+            (
+                "nonLiteral",
+                valid,
+                "verify.numberOfErrorsInCurrentFile(unknown);",
+                BlockingFail,
+            ),
+            (
+                "changed",
+                valid,
+                "edit.insert('bad'); verify.noErrors();",
+                BlockingFail,
+            ),
+        ],
+    );
+    assert_ne!(artifacts[0], artifacts[1]);
+}
+#[test]
+fn public_fourslash_quick_info_depends_on_the_marked_position_and_expectation() {
+    use TerminalState::{BlockingFail, Pass};
+    let hit = "const s = \"\u{10400}\"; const x = 1; /*hit*/x;";
+    let miss = "const s = \"\u{10400}\"; const x = 1; /*hit*/ x;";
+    let positive = "goTo.marker('hit'); verify.quickInfoExists();";
+    let negative = "goTo.marker('hit'); verify.not.quickInfoExists();";
+    observe_fourslash(
+        "types",
+        &[
+            ("hit", hit, positive, Pass),
+            ("hitNegated", hit, negative, BlockingFail),
+            ("miss", miss, positive, BlockingFail),
+            ("missNegated", miss, negative, Pass),
+            ("missingMarker", "const x = 1; x;", negative, BlockingFail),
+            (
+                "duplicateMarker",
+                "const /*hit*/x = 1; /*hit*/x;",
+                positive,
+                BlockingFail,
+            ),
+            (
+                "wrongDisplay",
+                hit,
+                "verify.quickInfoAt('hit', 'const x: 2');",
+                BlockingFail,
+            ),
+            (
+                "exactDisplay",
+                hit,
+                "verify.quickInfoAt('hit', 'const x: 1');",
+                Pass,
+            ),
+        ],
+    );
+}
+#[test]
+fn public_fourslash_never_ignores_source_or_reorders_input_and_script() {
+    use TerminalState::{BlockingFail, Pass};
+    let valid = "const x = 1;";
+    let none = "verify.noErrors();";
+    observe_fourslash(
+        "diagnostics",
+        &[
+            (
+                "afterScript",
+                valid,
+                "verify.noErrors();\n//// const y = 2;",
+                BlockingFail,
+            ),
+            (
+                "indented",
+                "const x = 1;\n  //// const y: number = \"bad\";",
+                none,
+                BlockingFail,
+            ),
+            (
+                "emptyFile",
+                valid,
+                "// @filename: empty.ts\nverify.noErrors();",
+                BlockingFail,
+            ),
+            (
+                "explicitEmpty",
+                valid,
+                "// @filename: empty.ts\n////\nverify.noErrors();",
+                Pass,
+            ),
+            (
+                "cr",
+                "const x = 1;\r//// const y: number = \"bad\";",
+                "verify.numberOfErrorsInCurrentFile(1);",
+                Pass,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn public_fourslash_preserves_each_typescript_line_terminator() {
+    use TerminalState::{BlockingFail, Pass};
+    for separator in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+        let source = format!("const a = 1;{separator}//// const b: number = \"bad\";");
+        observe_fourslash(
+            "diagnostics",
+            &[
+                ("none", &source, "verify.noErrors();", BlockingFail),
+                (
+                    "one",
+                    &source,
+                    "verify.numberOfErrorsInCurrentFile(1);",
+                    Pass,
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn public_fourslash_rename_requires_the_requested_symbol_and_all_marked_edits() {
+    use TerminalState::{BlockingFail, Pass};
+    let both = "const [|x|] = 1; [|/*use*/x|];";
+    let rename = "goTo.marker('use'); verify.renameInfoSucceeded('x');";
+    observe_fourslash(
+        "symbols",
+        &[
+            ("both", both, rename, Pass),
+            (
+                "wrongSymbol",
+                both,
+                "goTo.marker('use'); verify.renameInfoSucceeded('y');",
+                BlockingFail,
+            ),
+            (
+                "wrongSpan",
+                "const [|x|] = [|1|]; /*use*/x;",
+                rename,
+                BlockingFail,
+            ),
+            (
+                "incomplete",
+                "const x = 1; [|/*use*/x|];",
+                rename,
+                BlockingFail,
+            ),
+            (
+                "duplicate",
+                "const [|x|] = 1; [|[|/*use*/x|]|];",
+                rename,
+                BlockingFail,
+            ),
+        ],
+    );
+}
 #[test]
 fn the_serving_executor_records_the_rows_of_one_worker_per_request() {
     let dir = scratch("executors");

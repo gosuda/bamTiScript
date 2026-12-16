@@ -19,7 +19,6 @@ use bamts_verification::{
     ErrorCode, Result, VerificationError,
     check_cells::{CheckContext, baseline_groups},
     facets::load_diagnostic_code_map,
-    historical::{is_historical, observe_historical_lane},
     lane::{
         LANE_WORKER_DONE, LANE_WORKER_READY, LANE_WORKER_REQUEST, LANE_WORKER_SERVE, LaneBinding,
         LaneOutcome, LaneRequest, LaneResponse,
@@ -146,11 +145,7 @@ fn observe_from_workspace(
     let current = prepared
         .as_ref()
         .expect("the snapshot of this binding was prepared above");
-    if is_historical(request.key().catalog()) {
-        observe_historical_lane(workspace, &current.snapshot, &current.ctx, request)
-    } else {
-        Ok(observe_compiler_lane(&current.snapshot, &current.ctx, request).lane_outcome())
-    }
+    Ok(observe_compiler_lane(&current.snapshot, &current.ctx, request).lane_outcome())
 }
 
 /// Writes the response under a temporary name and renames it, so the parent never

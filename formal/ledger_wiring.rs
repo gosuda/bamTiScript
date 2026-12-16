@@ -51,9 +51,9 @@ pub const FORMAL_CATALOGS: [&str; 3] = ["formal-lean", "formal-quint", "formal-r
 
 const FORMAL_CONFIGURATION: &str = "default";
 const FORMAL_PLATFORM: &str = "x86_64-unknown-linux-gnu";
-const PROOF_OBSERVABLE: &str = "proof";
+pub(crate) const PROOF_OBSERVABLE: &str = "proof";
 const BLOCKING_REASON_SUFFIX: &str = " has not passed its proof or property gate.";
-const FORMAL_AUDIT_ARGV: [&str; 4] = ["formal", "audit", "--gates", "G1,G2,G5,G3,G4,G6"];
+pub(crate) const FORMAL_AUDIT_ARGV: [&str; 4] = ["formal", "audit", "--gates", "G1,G2,G5,G3,G4,G6"];
 
 /// One locked formal catalog identifier with its obligation key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -361,7 +361,7 @@ pub fn project_formal_ledger(
                 TerminalState::Pass,
                 String::new(),
                 String::new(),
-                Some(bound_proof_digest(&required, &by_gate)),
+                Some(bound_proof_digest(&required, current_digests)?),
             )
         } else {
             (
@@ -504,7 +504,28 @@ pub fn current_named_digests(root: &Path) -> Result<BTreeMap<String, String>> {
 /// Content digest of the named proof artifact for `gate`.
 pub fn digest_named_artifact(root: &Path, gate: Gate) -> Result<String> {
     let relative = named_proof_artifact(gate)?;
-    digest_path(&root.join(relative), relative)
+    let mut path = root.to_path_buf();
+    for part in Path::new(relative) {
+        path.push(part);
+        let kind = fs::symlink_metadata(&path)
+            .map_err(|error| {
+                VerificationError::new(ErrorCode::Io, format!("{}: {error}", path.display()))
+            })?
+            .file_type();
+        if kind.is_symlink() {
+            return Err(VerificationError::new(
+                ErrorCode::Schema,
+                format!("linked proof artifact {}", path.display()),
+            ));
+        }
+    }
+    if (gate == Gate::G5 && !path.is_dir()) || (gate != Gate::G5 && !path.is_file()) {
+        return Err(VerificationError::new(
+            ErrorCode::Schema,
+            format!("invalid proof artifact {relative}"),
+        ));
+    }
+    digest_path(&path, relative)
 }
 
 fn digest_path(path: &Path, relative: &str) -> Result<String> {
@@ -517,6 +538,12 @@ fn digest_path(path: &Path, relative: &str) -> Result<String> {
     if path.is_dir() {
         let mut files = Vec::new();
         collect_files(path, &mut files)?;
+        if files.is_empty() {
+            return Err(VerificationError::new(
+                ErrorCode::Schema,
+                format!("empty proof directory {relative}"),
+            ));
+        }
         files.sort();
         let mut hasher = Sha256::new();
         for file in files {
@@ -552,26 +579,13 @@ fn digest_path(path: &Path, relative: &str) -> Result<String> {
 }
 
 fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-    let mut entries = fs::read_dir(dir)
-        .map_err(|error| {
-            VerificationError::new(ErrorCode::Io, format!("{}: {error}", dir.display()))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| {
-            VerificationError::new(ErrorCode::Io, format!("{}: {error}", dir.display()))
-        })?;
-    entries.sort_by_key(|entry| entry.path());
+    let entries = fs::read_dir(dir).map_err(|error| {
+        VerificationError::new(ErrorCode::Io, format!("{}: {error}", dir.display()))
+    })?;
     for entry in entries {
-        let name = entry.file_name();
-        let name = name.to_str().ok_or_else(|| {
-            VerificationError::new(
-                ErrorCode::Schema,
-                format!("{} contains a non-UTF-8 path", dir.display()),
-            )
+        let entry = entry.map_err(|error| {
+            VerificationError::new(ErrorCode::Io, format!("{}: {error}", dir.display()))
         })?;
-        if name.starts_with('.') {
-            continue;
-        }
         let file_type = entry.file_type().map_err(|error| {
             VerificationError::new(
                 ErrorCode::Io,
@@ -582,6 +596,11 @@ fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             collect_files(&entry.path(), files)?;
         } else if file_type.is_file() {
             files.push(entry.path());
+        } else {
+            return Err(VerificationError::new(
+                ErrorCode::Schema,
+                format!("non-regular proof artifact {}", entry.path().display()),
+            ));
         }
     }
     Ok(())
@@ -685,31 +704,46 @@ fn validate_gate_prefix(gates: BTreeSet<Gate>) -> Result<()> {
     Ok(())
 }
 
-fn bound_proof_digest(
+pub(crate) fn bound_proof_digest(
     required: &BTreeSet<Gate>,
-    by_gate: &BTreeMap<Gate, &FormalAuditReceipt>,
-) -> String {
+    current_digests: &BTreeMap<String, String>,
+) -> Result<String> {
+    for gate in required {
+        if !Gate::FORMAL_ORDER.contains(gate) {
+            return Err(VerificationError::new(
+                ErrorCode::Digest,
+                format!("{} is not a formal proof gate", gate_label(*gate)),
+            ));
+        }
+    }
     let mut hasher = Sha256::new();
     for gate in Gate::FORMAL_ORDER {
         if !required.contains(&gate) {
             continue;
         }
-        let receipt = by_gate
-            .get(&gate)
-            .expect("PASS rows already checked required receipts");
+        let artifact = named_proof_artifact(gate)?;
+        let current = current_digests.get(artifact).ok_or_else(|| {
+            VerificationError::new(
+                ErrorCode::Digest,
+                format!("missing current digest for {artifact}"),
+            )
+        })?;
+        require_sha256("current artifact digest", current)?;
         hasher.update(gate_label(gate).as_bytes());
         hasher.update([0]);
-        hasher.update(receipt.artifact.as_bytes());
+        hasher.update(artifact.as_bytes());
         hasher.update([0]);
-        hasher.update(receipt.evidence_digest.as_bytes());
+        hasher.update(current.as_bytes());
         hasher.update([0x0a]);
     }
-    format!("{:x}", hasher.finalize())
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn formal_obligation(catalog: &str, case: &str) -> Result<FormalObligation> {
+pub(crate) fn formal_obligation(catalog: &str, case: &str) -> Result<FormalObligation> {
     require_token("formal catalog", catalog)?;
-    require_token("formal case", case)?;
+    for component in case.split("::") {
+        require_token("formal case", component)?;
+    }
     if !is_formal_catalog(catalog) {
         return Err(unknown_formal_catalog(catalog));
     }
@@ -1060,6 +1094,34 @@ mod tests {
         let mutated = digest_path(&redex, "formal/redex").unwrap();
         assert_ne!(digest, mutated);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_regular_redex_source_contributes_to_the_proof_digest() {
+        let root = scratch("hidden-redex");
+        let redex = root.join("formal/redex");
+        fs::create_dir_all(redex.join(".models")).unwrap();
+        fs::write(redex.join("control.rkt"), b"fixed").unwrap();
+        let original = digest_named_artifact(&root, Gate::G5).unwrap();
+        fs::write(redex.join(".models/extra.rkt"), b"extra").unwrap();
+        assert_ne!(digest_named_artifact(&root, Gate::G5).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_proof_tree_cannot_borrow_sources_through_links() {
+        use std::os::unix::fs::symlink;
+        let root = scratch("linked-proof");
+        let redex = root.join("formal/redex");
+        fs::create_dir_all(&redex).unwrap();
+        fs::write(root.join("external.rkt"), b"unbound").unwrap();
+        symlink(root.join("external.rkt"), redex.join("linked.rkt")).unwrap();
+        assert_eq!(
+            digest_named_artifact(&root, Gate::G5).unwrap_err().code(),
+            ErrorCode::Schema
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn receipt_for(receipts: &[FormalAuditReceipt], gate: Gate) -> FormalAuditReceipt {

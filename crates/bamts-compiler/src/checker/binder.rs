@@ -32035,7 +32035,6 @@ mod tests {
     fn generic_factory_preserves_return_types_through_method_result_cycles() {
         // The extracted method accepts `2`, and the class it returns
         // must accept `3` once `T` is specialized to `number`.
-        // Oracle (tsc 5.9.3, --strict --noEmit): clean.
         let (model, diagnostics) = bound(
             r#"
             function make<T extends number>(value: T) {

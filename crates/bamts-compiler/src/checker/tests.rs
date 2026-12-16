@@ -12928,9 +12928,9 @@ fn source_assignment_after_cache_saturation_rejects_leaf() {
 
 #[test]
 fn wider_source_parameter_satisfies_bounded_generic_target() {
-    // Oracle (tsc 5.9.3, --strict --noEmit): clean. Every call through
-    // `<T extends "x">` passes a `string`, so the non-generic source
-    // fulfills the generic target without instantiating `T` itself.
+    // Every call through `<T extends "x">` passes a `string`, so the
+    // non-generic source fulfills the generic target without instantiating
+    // `T` itself.
     let checked = check_text(
         "declare const log: (value: string) => void;\n\
          const narrow: <T extends \"x\">(value: T) => void = log;",
@@ -12944,8 +12944,8 @@ fn wider_source_parameter_satisfies_bounded_generic_target() {
 
 #[test]
 fn narrower_source_parameter_rejects_wider_bounded_generic_target() {
-    // Oracle (tsc 5.9.3, --strict --noEmit): TS2322. Erasing the target
-    // to its constraint shows the source only accepts `"x"`.
+    // Erasing the target to its constraint shows the source only accepts
+    // `"x"`.
     let checked = check_text(
         "declare const only_x: (value: \"x\") => void;\n\
          const either: <T extends \"x\" | \"y\">(value: T) => void = only_x;",
@@ -12961,9 +12961,8 @@ fn narrower_source_parameter_rejects_wider_bounded_generic_target() {
 
 #[test]
 fn concrete_key_satisfies_deferred_keyof_bound() {
-    // Oracle (tsc 5.9.3, --strict --noEmit): clean. Specializing
-    // `K extends keyof T` against `({ x: number }, "x")` resolves the
-    // operand, and `"x"` belongs to its key domain.
+    // Specializing `K extends keyof T` against `({ x: number }, "x")`
+    // resolves the operand, and `"x"` belongs to its key domain.
     let checked = check_text(
         "declare const get_key: <T, K extends keyof T>(obj: T, key: K) => K;\n\
          const get_x: (obj: { x: number }, key: \"x\") => \"x\" = get_key;",
@@ -12977,7 +12976,6 @@ fn concrete_key_satisfies_deferred_keyof_bound() {
 
 #[test]
 fn absent_key_rejects_deferred_keyof_bound() {
-    // Oracle (tsc 5.9.3, --strict --noEmit): TS2322.
     let checked = check_text(
         "declare const get_key: <T, K extends keyof T>(obj: T, key: K) => K;\n\
          const get_y: (obj: { x: number }, key: \"y\") => \"y\" = get_key;",
@@ -12993,9 +12991,8 @@ fn absent_key_rejects_deferred_keyof_bound() {
 
 #[test]
 fn union_key_validates_indexed_bound_by_read_union() {
-    // Oracle (tsc 5.9.3, --strict --noEmit): clean. The read of
-    // `obj[key]` over `"a" | "b"` is `number | string`, which the
-    // candidate `number` satisfies.
+    // The read of `obj[key]` over `"a" | "b"` is `number | string`,
+    // which the candidate `number` satisfies.
     let checked = check_text(
         "declare const take: <T extends { a: unknown; b: unknown }, K extends \"a\" | \"b\", U extends T[K]>(obj: T, key: K, value: U) => U;\n\
          const use_number: (obj: { a: number; b: string }, key: \"a\" | \"b\", value: number) => number = take;",
@@ -13009,8 +13006,7 @@ fn union_key_validates_indexed_bound_by_read_union() {
 
 #[test]
 fn unrelated_value_rejects_indexed_bound() {
-    // Oracle (tsc 5.9.3, --strict --noEmit): TS2322 (`boolean` is not
-    // assignable to `string | number`).
+    // `boolean` is not assignable to `string | number`.
     let checked = check_text(
         "declare const take: <T extends { a: unknown; b: unknown }, K extends \"a\" | \"b\", U extends T[K]>(obj: T, key: K, value: U) => U;\n\
          const use_boolean: (obj: { a: number; b: string }, key: \"a\" | \"b\", value: boolean) => boolean = take;",
@@ -13026,8 +13022,8 @@ fn unrelated_value_rejects_indexed_bound() {
 
 #[test]
 fn single_key_with_union_property_accepts_member() {
-    // Oracle (tsc 5.9.3, --strict --noEmit): clean. `T["a"]` reads
-    // `number | string`, which the candidate `string` satisfies.
+    // `T["a"]` reads `number | string`, which the candidate `string`
+    // satisfies.
     let checked = check_text(
         "declare const take_one: <T extends { a: unknown }, K extends \"a\", U extends T[K]>(obj: T, key: K, value: U) => U;\n\
          const use_string: (obj: { a: number | string }, key: \"a\", value: string) => string = take_one;",

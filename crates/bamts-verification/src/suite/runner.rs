@@ -6,20 +6,19 @@ use super::snapshot::{
     verify_snapshot,
 };
 use super::{
-    AOT_SCRATCH_CAP_BYTES, AssetKind, BackendFilter, COMPILER_CATALOG, CellResult, FailureClass,
-    IndexEntry, OUTPUT_CAP_BYTES, RunFilterOptions, RunState, SnapshotAssets, StatusFilter,
-    SuiteRunReport, SuiteSnapshot,
+    AOT_SCRATCH_CAP_BYTES, AssetKind, BackendFilter, CellResult, FailureClass, IndexEntry,
+    OUTPUT_CAP_BYTES, RunFilterOptions, RunState, SnapshotAssets, StatusFilter, SuiteRunReport,
+    SuiteSnapshot,
 };
 use crate::catalog::{self, ObservableKind};
 use crate::check_cells::{self, CasePragmas, CheckContext};
 use crate::corpus::{
     ArtifactDirectory, CaseSpec, DigestAlgorithm, ExecutionMode as CorpusExecutionMode,
-    NODE_VERSION, OracleLimits, Provenance, bounded_output, cli_args, drain_stream, normalized_env,
-    run_process,
+    NODE_VERSION, OracleLimits, Provenance, bounded_output, cli_args, normalized_env, run_process,
 };
 use crate::facets;
 use crate::lane::{LaneOutcome, LaneRequest};
-use crate::schema::sha256_hex;
+use crate::schema::{TYPESCRIPT_RELEASE, sha256_hex};
 use crate::shard::{ExecutionMode, ObligationKey};
 use crate::ts_ledger::{Backend, Entry, Facet, Status, TimeoutClass, TsLedger};
 use crate::{ErrorCode, Result, VerificationError};
@@ -623,7 +622,6 @@ fn execute_process_cell(
         normalized_env as fn() -> Vec<(String, String)>,
         run_process,
         cli_args,
-        drain_stream::<std::io::Empty>,
     );
     Ok(CellResult {
         entry_id: plan.entry.id.clone(),
@@ -920,7 +918,7 @@ pub fn observe_compiler_lane(
             "compiler lane request is missing snapshot binding",
         );
     }
-    if request.binding().snapshot_catalog() != Some(COMPILER_CATALOG) {
+    if request.binding().snapshot_catalog() != Some(TYPESCRIPT_RELEASE) {
         return CompilerLaneObservation::blocking(
             "",
             "",
@@ -939,13 +937,13 @@ pub fn observe_compiler_lane(
             "compiler snapshot binding root does not match loaded snapshot",
         );
     }
-    if key.catalog() != COMPILER_CATALOG {
+    if key.catalog() != TYPESCRIPT_RELEASE {
         return CompilerLaneObservation::blocking(
             "",
             "",
             "",
             BTreeMap::new(),
-            format!("catalog `{}` is not `{COMPILER_CATALOG}`", key.catalog()),
+            format!("catalog `{}` is not `{TYPESCRIPT_RELEASE}`", key.catalog()),
         );
     }
     if key.mode() != ExecutionMode::Aot {
@@ -957,10 +955,9 @@ pub fn observe_compiler_lane(
             format!("compiler lane does not bind mode `{}`", key.mode().as_str()),
         );
     }
-    if compiler_snapshot_input(key.case()).is_none() {
+    let Some(snapshot_input) = compiler_snapshot_input(key.case()) else {
         return project_trace_lane(snapshot, ctx, request, key);
-    }
-    let snapshot_input = compiler_snapshot_input(key.case()).unwrap_or_default();
+    };
     let Some((variant, observable)) = split_configuration(key.configuration()) else {
         return CompilerLaneObservation::blocking(
             snapshot_input,
@@ -1037,6 +1034,17 @@ pub fn observe_compiler_lane(
             format!("case `{snapshot_input}` has no configuration `{variant}`"),
         );
     };
+    if catalog::is_fourslash_input(snapshot_input) {
+        let check = super::fourslash::observe(snapshot_input, text, kind);
+        return bind_compiler_observation(
+            snapshot_input,
+            variant,
+            observable,
+            configuration.options.clone(),
+            declared,
+            check,
+        );
+    }
     if !configuration.observables.contains(&kind) {
         return CompilerLaneObservation::blocking(
             snapshot_input,
@@ -1593,7 +1601,7 @@ fn materialize_project(
 fn project_config(
     fixture: &serde_json::Value,
     project_dir: &Path,
-    forced: &[(&str, &str)],
+    module: Option<&str>,
 ) -> std::result::Result<ProjectConfig, ProjectEmitError> {
     let root = ProjectRoot::new(project_dir)
         .map_err(|error| ProjectEmitError::Harness(format!("project root: {error}")))?;
@@ -1608,47 +1616,8 @@ fn project_config(
     } else {
         "{}".to_owned()
     };
-    let mut disk_value: serde_json::Value = serde_json::from_str(&on_disk)
-        .map_err(|error| ProjectEmitError::Harness(format!("project config parse: {error}")))?;
-    if !disk_value.is_object() {
-        return Err(ProjectEmitError::Harness(
-            "project config is not an object".to_owned(),
-        ));
-    }
-    let fixture_object = fixture.as_object().cloned().unwrap_or_default();
-    let ignored = [
-        "scenario",
-        "projectRoot",
-        "inputFiles",
-        "baselineCheck",
-        "runTest",
-        "resolvedInputFiles",
-        "emittedFiles",
-    ];
-    let disk_object = disk_value
-        .as_object_mut()
-        .ok_or_else(|| ProjectEmitError::Harness("project config is not an object".to_owned()))?;
-    let compiler_options = disk_object
-        .entry("compilerOptions")
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if let serde_json::Value::Object(map) = compiler_options {
-        for (key, value) in &fixture_object {
-            if ignored.contains(&key.as_str()) {
-                continue;
-            }
-            map.insert(key.clone(), value.clone());
-        }
-        for (key, value) in forced {
-            map.entry((*key).to_owned())
-                .or_insert_with(|| serde_json::Value::String((*value).to_owned()));
-        }
-        if !forced.is_empty() {
-            map.entry("moduleResolution".to_owned())
-                .or_insert_with(|| serde_json::Value::String("classic".to_owned()));
-        }
-    }
-    let merged_source = serde_json::to_string(&disk_value)
-        .map_err(|error| ProjectEmitError::Harness(format!("project config serialize: {error}")))?;
+    let merged_source = merged_fixture_config(&on_disk, fixture, module)
+        .map_err(|error| ProjectEmitError::Harness(error.to_string()))?;
     ProjectConfig::parse(&root, &config_path, &merged_source)
         .map_err(|error| ProjectEmitError::Harness(format!("project config: {error}")))
 }
@@ -1713,7 +1682,7 @@ fn produce_project_declaration(
         .collect();
     expected_dts.sort();
     let (_temp, project_dir) = materialize_project(snapshot, &project_root, "bamts-project-decl")?;
-    let config = project_config(&fixture, &project_dir, &[])?;
+    let config = project_config(&fixture, &project_dir, None)?;
     if !config.options().declaration() {
         if expected_dts.is_empty() {
             return Ok((Vec::new(), 0));
@@ -1890,11 +1859,7 @@ fn produce_project_javascript(
         expected.sort();
         let (_temp, project_dir) =
             materialize_project(snapshot, &fixture.root, "bamts-project-javascript")?;
-        let mut forced: Vec<(&str, &str)> = vec![("module", module), ("target", "es5")];
-        if fixture.value.get("strict") != Some(&serde_json::Value::Bool(false)) {
-            forced.push(("alwaysStrict", "true"));
-        }
-        let config = project_config(&fixture.value, &project_dir, &forced)?;
+        let config = project_config(&fixture.value, &project_dir, Some(module))?;
         let produced = if expected.is_empty() {
             BTreeMap::new()
         } else {
@@ -2257,7 +2222,8 @@ fn project_diagnostic_actual(
     } else {
         "{}".to_owned()
     };
-    let merged_source = merged_fixture_config(&on_disk, fixture)?;
+    let merged_source = merged_fixture_config(&on_disk, fixture, None)
+        .map_err(|error| ProjectEmitError::Harness(error.to_string()))?;
     let config = ProjectConfig::parse(&root, &config_path, &merged_source)
         .map_err(|error| ProjectEmitError::Harness(format!("project config: {error}")))?;
     let mut roots: Vec<PathBuf> = input_files.iter().map(PathBuf::from).collect();
@@ -2340,36 +2306,58 @@ fn project_diagnostic_actual(
 fn merged_fixture_config(
     on_disk: &str,
     fixture: &serde_json::Value,
-) -> std::result::Result<String, ProjectEmitError> {
-    let mut disk_value: serde_json::Value = serde_json::from_str(on_disk)
-        .map_err(|error| ProjectEmitError::Harness(format!("project config parse: {error}")))?;
-    let disk_object = disk_value
+    module: Option<&str>,
+) -> Result<String> {
+    const METADATA: &[&str] = &[
+        "scenario",
+        "projectRoot",
+        "inputFiles",
+        "baselineCheck",
+        "runTest",
+        "resolvedInputFiles",
+        "emittedFiles",
+    ];
+    let invalid = |reason| VerificationError::new(ErrorCode::Schema, reason);
+    let mut config: serde_json::Value =
+        crate::schema::parse_json(Path::new("tsconfig.json"), on_disk.as_bytes())?;
+    let options = config
         .as_object_mut()
-        .ok_or_else(|| ProjectEmitError::Harness("project config is not an object".to_owned()))?;
-    let compiler_options = disk_object
+        .ok_or_else(|| invalid("project config is not an object"))?
         .entry("compilerOptions")
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if let (Some(map), Some(fixture_object)) =
-        (compiler_options.as_object_mut(), fixture.as_object())
-    {
-        let ignored = [
-            "scenario",
-            "projectRoot",
-            "inputFiles",
-            "baselineCheck",
-            "runTest",
-            "resolvedInputFiles",
-            "emittedFiles",
-        ];
-        for (key, value) in fixture_object {
-            if ignored.contains(&key.as_str()) {
-                continue;
-            }
-            map.insert(key.clone(), value.clone());
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| invalid("compilerOptions must be an object"))?;
+    let fixture = fixture
+        .as_object()
+        .ok_or_else(|| invalid("project fixture must be an object"))?;
+    for (key, value) in fixture {
+        if !METADATA.contains(&key.as_str()) {
+            options.insert(key.clone(), value.clone());
         }
     }
-    serde_json::to_string(&disk_value)
-        .map_err(|error| ProjectEmitError::Harness(format!("project config serialize: {error}")))
+    if let Some(module) = module {
+        options.insert(
+            "module".to_owned(),
+            serde_json::Value::String(module.to_owned()),
+        );
+        options
+            .entry("target")
+            .or_insert_with(|| serde_json::Value::String("es5".to_owned()));
+        options
+            .entry("moduleResolution")
+            .or_insert_with(|| serde_json::Value::String("classic".to_owned()));
+        if options.get("strict") != Some(&serde_json::Value::Bool(false)) {
+            options
+                .entry("alwaysStrict")
+                .or_insert(serde_json::Value::Bool(true));
+        }
+    }
+    serde_json::to_string(&config).map_err(|error| {
+        VerificationError::new(
+            ErrorCode::Json,
+            format!("project config serialize: {error}"),
+        )
+    })
 }
 
 fn collect_project_sources(project_dir: &Path) -> std::result::Result<Vec<PathBuf>, String> {

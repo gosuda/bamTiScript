@@ -22,16 +22,23 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 use bamts_compiler::telemetry::Phase;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
+use crate::corpus::{NodeOracle, OracleLimits};
 use crate::fixtures::checked_root_path;
+use crate::oracle_pins;
+use crate::oracles::{
+    CorpusProcessBoundary, ProcessBoundary, ProcessInvocation, pinned_environment,
+};
 use crate::suite::{BackendFilter, RunFilterOptions, StatusFilter, run_suite_with_telemetry};
 
 /// Schema version accepted by every perf schema loader.
@@ -650,7 +657,7 @@ pub struct MeasureResult {
     pub selected: bool,
 }
 
-/// Official TypeScript comparator measurements captured under a pinned host contract.
+/// Compiler measurements captured under a pinned host contract.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scorecard {
@@ -701,6 +708,20 @@ struct ScorecardFixture {
 }
 
 const SCORECARD_REPEATS: usize = 30;
+const SCORECARD_TIMEOUT: Duration = Duration::from_secs(120);
+const CANDIDATE_PROGRAM: &str = "target/release/bamts";
+
+pub(crate) enum ScorecardCompiler {
+    TypeScript,
+    Candidate(sha2::digest::Output<Sha256>),
+}
+
+pub(crate) struct ScorecardInputs<'a> {
+    pub(crate) root: PathBuf,
+    host: HostManifest,
+    manifest: BenchmarkManifest,
+    out_path: &'a Path,
+}
 
 const SCORECARD_FIXTURES: [ScorecardFixture; 5] = [
     ScorecardFixture {
@@ -1173,6 +1194,13 @@ fn sample_max(samples: &[f64]) -> f64 {
     samples.iter().copied().fold(f64::NEG_INFINITY, f64::max)
 }
 
+pub(crate) fn measured_millis(value: f64) -> Option<Duration> {
+    let duration = Duration::try_from_secs_f64(value / 1_000.0).ok()?;
+    let measured = duration.as_secs_f64() * 1_000.0;
+    (!duration.is_zero() && (measured - value).abs() <= 4.0 * f64::EPSILON * value)
+        .then_some(duration)
+}
+
 /// Validates the retained raw sample matrix for one fixture and requires the
 /// authored derived values to be exactly the nearest-rank statistics of that
 /// evidence.
@@ -1188,9 +1216,9 @@ fn validate_scorecard_raw_evidence(id: &str, score: &FixtureScore) -> Result<()>
         )));
     }
     for (index, sample) in score.wall_ms_samples.iter().enumerate() {
-        if !sample.is_finite() || *sample <= 0.0 {
+        if measured_millis(*sample).is_none_or(|duration| duration >= SCORECARD_TIMEOUT) {
             return Err(PerfError::harness(format!(
-                "scorecard fixture `{id}` wall_ms_samples[{index}] must be finite and positive, found {sample}"
+                "scorecard fixture `{id}` wall_ms_samples[{index}] must be a positive nanosecond measurement below the timeout, found {sample}"
             )));
         }
     }
@@ -1281,36 +1309,138 @@ fn require_positive_peak_rss(id: &str, peak: u64) -> Result<u64> {
 
 /// Captures the pinned official TypeScript scorecard under valid BH1 conditions.
 pub fn capture_scorecard(options: &ScorecardOptions) -> Result<Scorecard> {
-    crate::oracle_pins::verify_oracle_pins(&options.workspace_root)
-        .map_err(|error| PerfError::harness(error.to_string()))?;
-    let host = load_host(&options.host_path)?;
-    let _ = read_validated_host(&host)?;
+    capture_compiler_scorecard(scorecard_inputs(options)?, ScorecardCompiler::TypeScript)
+}
 
-    let version = Command::new("node")
-        .arg("--version")
-        .output()
-        .map_err(|error| PerfError::harness(format!("node --version: {error}")))?;
-    let node_version = String::from_utf8_lossy(&version.stdout).trim().to_owned();
-    if !version.status.success() || node_version != crate::corpus::NODE_VERSION_OUTPUT {
+pub(crate) fn scorecard_inputs(options: &ScorecardOptions) -> Result<ScorecardInputs<'_>> {
+    let root = &options.workspace_root;
+    let host = load_host(&options.host_path)?;
+    if host.host != "BH1" || host != load_host(&checked_root_path(root, "perf/hosts/bh1.toml")?)? {
+        return Err(PerfError::new(
+            PerfErrorCode::InvalidHost,
+            "scorecard requires the workspace BH1 host manifest",
+        ));
+    }
+    let manifest = load_manifest(&options.manifest_path)?;
+    if manifest != load_manifest(&checked_root_path(root, "perf/benchmarks.toml")?)? {
+        return Err(PerfError::new(
+            PerfErrorCode::FixtureMismatch,
+            "scorecard requires the workspace benchmark manifest",
+        ));
+    }
+    read_validated_host(&host)?;
+    let root = root
+        .canonicalize()
+        .map_err(|error| PerfError::harness(format!("{}: {error}", root.display())))?;
+    verify_bench_fixture_hashes(&root, &manifest)?;
+    Ok(ScorecardInputs {
+        root,
+        host,
+        manifest,
+        out_path: &options.out_path,
+    })
+}
+
+impl ScorecardCompiler {
+    pub(crate) fn comparator(&self) -> String {
+        match self {
+            Self::TypeScript => oracle_pins::NPM_SPECIFIER.to_owned(),
+            Self::Candidate(digest) => format!("{CANDIDATE_PROGRAM}#sha256:{digest:x}"),
+        }
+    }
+}
+
+pub(crate) fn require_candidate_digest(sha256: &str) -> Result<()> {
+    if sha256 == oracle_pins::TYPESCRIPT_LINUX_X64.sha256 {
+        return Err(PerfError::harness(
+            "BH1 candidate must not be the official TypeScript Linux x64 executable",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn capture_compiler_scorecard(
+    inputs: ScorecardInputs<'_>,
+    compiler: ScorecardCompiler,
+) -> Result<Scorecard> {
+    let ScorecardInputs {
+        root,
+        host,
+        manifest,
+        out_path,
+    } = inputs;
+    let root = root.as_path();
+    let pins = oracle_pins::verify_oracle_pins(root)
+        .map_err(|error| PerfError::harness(error.to_string()))?;
+    let program = match compiler {
+        ScorecardCompiler::TypeScript => oracle_pins::TYPESCRIPT_LINUX_X64
+            .program(root, &pins.compiler_commit)
+            .map_err(|error| PerfError::harness(error.to_string()))?,
+        ScorecardCompiler::Candidate(_) => root.join(CANDIDATE_PROGRAM),
+    };
+    let digest = scorecard_compiler_digest(&program)?;
+    match &compiler {
+        ScorecardCompiler::TypeScript => {
+            if format!("{digest:x}") != oracle_pins::TYPESCRIPT_LINUX_X64.sha256 {
+                return Err(PerfError::harness(format!(
+                    "{} does not match the pinned TypeScript Linux x64 executable",
+                    program.display()
+                )));
+            }
+        }
+        ScorecardCompiler::Candidate(assigned) => {
+            require_candidate_digest(&format!("{digest:x}"))?;
+            if &digest != assigned {
+                return Err(PerfError::harness(format!(
+                    "{} does not match the assigned BH1 build digest",
+                    program.display()
+                )));
+            }
+        }
+    }
+    NodeOracle::discover(root).map_err(|error| PerfError::harness(error.to_string()))?;
+    verify_scorecard_version(root, &program)?;
+    let fixtures = measure_scorecard_fixtures(root, &program, &manifest)?;
+    let (_, observed) = read_validated_host(&host)?;
+    let final_digest = scorecard_compiler_digest(&program)?;
+    if final_digest != digest {
         return Err(PerfError::harness(format!(
-            "node version must be `{}`, found `{node_version}`",
-            crate::corpus::NODE_VERSION_OUTPUT
+            "scorecard compiler changed during capture: {}",
+            program.display()
         )));
     }
+    let repeats = u32::try_from(SCORECARD_REPEATS)
+        .map_err(|_| PerfError::harness("scorecard repeat count exceeds u32"))?;
+    let card = Scorecard {
+        schema: PERF_SCHEMA_VERSION,
+        comparator: compiler.comparator(),
+        node_version: crate::corpus::NODE_VERSION_OUTPUT.to_owned(),
+        host: host.host.clone(),
+        fingerprint: host.fingerprint.clone(),
+        conditions_expected: host.conditions.clone(),
+        conditions_observed: observed,
+        conditions_match: true,
+        repeats,
+        fixtures,
+    };
+    validate_scorecard(&card, &host, &compiler.comparator())?;
+    let json = serde_json::to_string_pretty(&card)
+        .map_err(|error| PerfError::harness(format!("serialize scorecard: {error}")))?;
+    write_text(out_path, &json)?;
+    Ok(card)
+}
 
-    let manifest = load_manifest(&options.manifest_path)?;
-    verify_bench_fixture_hashes(&options.workspace_root, &manifest)?;
-    let repeats = SCORECARD_REPEATS as u32;
+fn measure_scorecard_fixtures(
+    root: &Path,
+    program: &Path,
+    manifest: &BenchmarkManifest,
+) -> Result<BTreeMap<String, FixtureScore>> {
     let mut fixtures = BTreeMap::new();
     for fixture in manifest
         .fixtures
         .iter()
         .filter(|fixture| fixture.group == FixtureGroup::Bench)
     {
-        let relative = fixture.path.as_deref().ok_or_else(|| {
-            PerfError::harness(format!("bench fixture `{}` is missing path", fixture.id))
-        })?;
-        let fixture_path = checked_root_path(&options.workspace_root, relative)?;
         let contract = SCORECARD_FIXTURES
             .iter()
             .find(|contract| contract.id == fixture.id)
@@ -1320,83 +1450,210 @@ pub fn capture_scorecard(options: &ScorecardOptions) -> Result<Scorecard> {
                     fixture.id
                 ))
             })?;
-        if contract.path != relative {
+        if fixture.path.as_deref() != Some(contract.path) {
             return Err(PerfError::harness(format!(
-                "bench fixture `{}` path must be `{}`, found `{relative}`",
+                "bench fixture `{}` path must be `{}`",
                 fixture.id, contract.path
             )));
         }
-        let argv = canonical_scorecard_argv(relative);
-        let command_argv = canonical_scorecard_argv(&fixture_path.to_string_lossy());
-        let mut wall = Vec::with_capacity(SCORECARD_REPEATS);
-        let mut rss = Vec::with_capacity(SCORECARD_REPEATS);
-        for _ in 0..repeats {
-            let started = Instant::now();
-            let mut child = Command::new("node_modules/typescript/bin/tsc")
-                .args(&command_argv)
-                .current_dir(&options.workspace_root)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|error| PerfError::harness(format!("spawn tsc: {error}")))?;
-            let pid = child.id();
-            let sampler = thread::spawn(move || poll_child_peak_rss(pid));
-            let status = child
-                .wait()
-                .map_err(|error| PerfError::harness(format!("wait for tsc: {error}")))?;
-            let peak = sampler
-                .join()
-                .map_err(|_| PerfError::harness("RSS sampler panicked"))?;
-            let exit_code = status.code().ok_or_else(|| {
-                PerfError::harness(format!(
-                    "tsc terminated by signal for fixture `{}`",
-                    fixture.id
-                ))
-            })?;
-            if exit_code != contract.exit_code {
-                return Err(PerfError::harness(format!(
-                    "tsc exit drift for fixture `{}`: expected {}, found {exit_code}",
-                    fixture.id, contract.exit_code
-                )));
-            }
-            wall.push(started.elapsed().as_secs_f64() * 1_000.0);
-            rss.push(require_positive_peak_rss(&fixture.id, peak)?);
-        }
-        let rss_view: Vec<f64> = rss.iter().map(|&bytes| bytes as f64).collect();
         fixtures.insert(
             fixture.id.clone(),
-            FixtureScore {
-                wall_ms: Quantiles::from_samples(&wall),
-                wall_ms_max: sample_max(&wall),
-                wall_ms_samples: wall,
-                rss_bytes: Quantiles::from_samples(&rss_view),
-                rss_bytes_max: rss.iter().copied().max().unwrap_or_default(),
-                rss_bytes_samples: rss,
-                argv,
-                exit_code: contract.exit_code,
-            },
+            measure_fixture(root, program, contract)?,
         );
     }
 
-    let (_machine, observed) = read_validated_host(&host)?;
-    let card = Scorecard {
-        schema: PERF_SCHEMA_VERSION,
-        comparator: crate::oracle_pins::NPM_SPECIFIER.to_owned(),
-        node_version,
-        host: host.host.clone(),
-        fingerprint: host.fingerprint.clone(),
-        conditions_expected: host.conditions.clone(),
-        conditions_observed: observed,
-        conditions_match: true,
-        repeats,
-        fixtures,
+    Ok(fixtures)
+}
+
+fn verify_scorecard_version(root: &Path, program: &Path) -> Result<()> {
+    let version = CorpusProcessBoundary
+        .invoke(&ProcessInvocation {
+            program: program.to_owned(),
+            argv: vec!["--version".into()],
+            cwd: root.to_owned(),
+            environment: pinned_environment(),
+            limits: OracleLimits {
+                timeout: Duration::from_secs(10),
+                max_output_bytes: 128,
+            },
+        })
+        .map_err(|error| PerfError::harness(error.to_string()))?;
+    let expected = format!("Version {}\n", oracle_pins::NPM_VERSION);
+    if !version.is_reliable()
+        || version.exit_code != Some(0)
+        || version.stdout != expected.as_bytes()
+        || !version.stderr.is_empty()
+    {
+        return Err(PerfError::harness(format!(
+            "{} --version must exit 0 and print {expected:?}",
+            program.display()
+        )));
+    }
+    Ok(())
+}
+
+fn require_scorecard_file(path: &Path) -> Result<()> {
+    let failure = |error: io::Error| PerfError::harness(format!("{}: {error}", path.display()));
+    if !path.symlink_metadata().map_err(failure)?.is_file()
+        || path.canonicalize().map_err(failure)? != path
+    {
+        return Err(PerfError::harness(format!(
+            "{} must be a canonical regular file without symlinks",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn scorecard_compiler_digest(program: &Path) -> Result<sha2::digest::Output<Sha256>> {
+    const ELF64_LE: &[u8] = b"\x7fELF\x02\x01";
+    const EM_X86_64: u16 = 62;
+
+    require_scorecard_file(program)?;
+    let failure = |error: io::Error| PerfError::harness(format!("{}: {error}", program.display()));
+    let mut binary = fs::File::open(program).map_err(failure)?;
+    let mut header = [0; 20];
+    binary.read_exact(&mut header).map_err(failure)?;
+    if !header.starts_with(ELF64_LE) || header[18..] != EM_X86_64.to_le_bytes() {
+        return Err(PerfError::harness(format!(
+            "{} must be a native BH1 x86_64 ELF executable",
+            program.display()
+        )));
+    }
+    let mut digest = Sha256::new();
+    digest.update(header);
+    io::copy(&mut binary, &mut digest).map_err(failure)?;
+    Ok(digest.finalize())
+}
+
+fn measure_fixture(
+    root: &Path,
+    program: &Path,
+    fixture: &ScorecardFixture,
+) -> Result<FixtureScore> {
+    let argv = canonical_scorecard_argv(fixture.path);
+    let mut command = Command::new(program);
+    command
+        .args(&argv)
+        .current_dir(root)
+        .env_clear()
+        .envs(pinned_environment())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut wall = Vec::with_capacity(SCORECARD_REPEATS);
+    let mut rss = Vec::with_capacity(SCORECARD_REPEATS);
+    let mut exit_code = None;
+    for _ in 0..SCORECARD_REPEATS {
+        let (status, elapsed, peak) = scorecard_sample(&mut command, fixture.id)?;
+        exit_code = status.code();
+        if exit_code != Some(fixture.exit_code) {
+            return Err(PerfError::harness(format!(
+                "{} exit drift for fixture `{}`: expected {}, found {status}",
+                program.display(),
+                fixture.id,
+                fixture.exit_code
+            )));
+        }
+        wall.push(elapsed.as_secs_f64() * 1_000.0);
+        rss.push(peak);
+    }
+    let rss_view: Vec<f64> = rss.iter().map(|&bytes| bytes as f64).collect();
+    Ok(FixtureScore {
+        wall_ms: Quantiles::from_samples(&wall),
+        wall_ms_max: sample_max(&wall),
+        wall_ms_samples: wall,
+        rss_bytes: Quantiles::from_samples(&rss_view),
+        rss_bytes_max: rss
+            .iter()
+            .copied()
+            .max()
+            .ok_or_else(|| PerfError::harness("empty RSS series"))?,
+        rss_bytes_samples: rss,
+        argv,
+        exit_code: exit_code.ok_or_else(|| PerfError::harness("no scorecard samples"))?,
+    })
+}
+
+fn scorecard_sample(command: &mut Command, id: &str) -> Result<(ExitStatus, Duration, u64)> {
+    if !cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+        return Err(PerfError::new(
+            PerfErrorCode::InvalidHost,
+            "BH1 measurements require 64-bit Linux",
+        ));
+    }
+    let started = Instant::now();
+    let mut child = command
+        .spawn()
+        .map_err(|error| PerfError::harness(format!("spawn for fixture `{id}`: {error}")))?;
+    collect_scorecard_sample(&mut child, id, started).map_err(|mut failure| {
+        match child.try_wait() {
+            Ok(None) => {
+                if let Err(error) = crate::corpus::terminate_process_group(&mut child, id) {
+                    failure.detail.push_str(&format!("; kill failed: {error}"));
+                }
+                let grace = Instant::now() + Duration::from_secs(5);
+                if let Err(error) = wait_for_scorecard_exit(&mut child, grace) {
+                    failure.detail.push_str(&format!("; reap failed: {error}"));
+                }
+            }
+            Ok(Some(_)) => {}
+            Err(error) => failure.detail.push_str(&format!("; reap failed: {error}")),
+        }
+        failure
+    })
+}
+
+fn collect_scorecard_sample(
+    child: &mut Child,
+    id: &str,
+    started: Instant,
+) -> Result<(ExitStatus, Duration, u64)> {
+    let deadline = started + SCORECARD_TIMEOUT;
+    let timeout = || PerfError::harness(format!("RSS sampling timed out for fixture `{id}`"));
+    let peak = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout());
+        }
+        if let Some(peak) =
+            bamts_platform::exited_child_peak_bytes(child).map_err(platform_error)?
+        {
+            break require_positive_peak_rss(id, peak)?;
+        }
+        thread::sleep(remaining.min(Duration::from_micros(250)));
     };
-    validate_scorecard(&card, &host, crate::oracle_pins::NPM_SPECIFIER)?;
-    let json = serde_json::to_string_pretty(&card)
-        .map_err(|error| PerfError::harness(format!("serialize scorecard: {error}")))?;
-    write_text(&options.out_path, &json)?;
-    Ok(card)
+    let status = child
+        .try_wait()
+        .map_err(|error| PerfError::harness(format!("scorecard fixture `{id}`: {error}")))?
+        .ok_or_else(|| PerfError::harness(format!("missing exit status for fixture `{id}`")))?;
+    let finished = Instant::now();
+    if finished >= deadline {
+        return Err(timeout());
+    }
+    if status.code().is_none() {
+        return Err(PerfError::harness(format!(
+            "scorecard fixture `{id}` terminated without an exit code: {status}"
+        )));
+    }
+    Ok((status, finished - started, peak))
+}
+
+fn wait_for_scorecard_exit(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_micros(250));
+    }
 }
 
 fn verify_bench_fixture_hashes(root: &Path, manifest: &BenchmarkManifest) -> Result<()> {
@@ -1458,32 +1715,6 @@ fn invalid_conditions(observed: &ObservedConditions, expected: &HostConditions) 
             expected.memory_nodes,
         ),
     )
-}
-
-/// Polls the peak memory of a child until it is gone, and returns the highest
-/// value seen. Run it beside the `wait` that reaps the child: `ProcessGone` comes
-/// after the reap on Linux and macOS. On Windows it comes as soon as the child has
-/// exited, so what the child used after the last read is not seen.
-fn poll_child_peak_rss(pid: u32) -> u64 {
-    poll_peak(|| bamts_platform::peak_memory_bytes(pid))
-}
-
-fn poll_peak(
-    mut read: impl FnMut() -> std::result::Result<u64, bamts_platform::PlatformError>,
-) -> u64 {
-    let mut peak = 0_u64;
-    loop {
-        match read() {
-            Ok(bytes) => peak = peak.max(bytes),
-            // Not the end: Linux reads this for most of a child's exit, and
-            // macOS while a live child execs.
-            Err(bamts_platform::PlatformError::NoAddressSpace(_)) => {}
-            // Gone, or unreadable. Stop on every other error, so a
-            // persistent one cannot hang the thread that joins this poller.
-            Err(_) => return peak,
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
 }
 
 fn write_text(path: &Path, text: &str) -> Result<()> {
@@ -1718,6 +1949,10 @@ fn budget_breach(name: &str, ratio: f64, ceiling: f64) -> PerfError {
 }
 
 #[cfg(test)]
+#[path = "../../bamts-platform/src/peak_window_probe.rs"]
+mod peak_window_probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1931,6 +2166,73 @@ mod tests {
         );
     }
 
+    fn compiler_free_scorecard_workspace(root: &Path) -> ScorecardOptions {
+        let host_path = root.join("perf/hosts/bh1.toml");
+        let manifest_path = root.join("perf/benchmarks.toml");
+        fs::create_dir_all(root.join("perf/hosts")).unwrap();
+        fs::write(&host_path, bh1_toml()).unwrap();
+        fs::write(
+            &manifest_path,
+            include_str!("../../../perf/benchmarks.toml"),
+        )
+        .unwrap();
+        ScorecardOptions {
+            host_path,
+            manifest_path,
+            out_path: root.join("scorecard.json"),
+            workspace_root: root.to_owned(),
+        }
+    }
+
+    fn assert_capture_rejected(options: &ScorecardOptions, expected: PerfErrorCode) {
+        let codes = [
+            capture_scorecard,
+            crate::completion::capture_candidate_scorecard,
+        ]
+        .map(|capture| {
+            let result = capture(options);
+            assert!(!options.out_path.try_exists().unwrap());
+            result.unwrap_err().code
+        });
+        assert_eq!(codes, [expected; 2]);
+    }
+
+    #[test]
+    fn scorecard_capture_rejects_substituted_bench_hash_before_host_probe() {
+        let temp = crate::suite::TempDir::new("perf-scorecard-workload").unwrap();
+        let mut options = compiler_free_scorecard_workspace(temp.path());
+        let mut manifest = load_manifest(&options.manifest_path).unwrap();
+        let fixture = manifest
+            .fixtures
+            .iter_mut()
+            .find(|fixture| fixture.group == FixtureGroup::Bench)
+            .unwrap();
+        fixture.sha256 = Some(crate::schema::sha256_hex(b"substituted workload"));
+        options.manifest_path = temp.path().join("alternate.toml");
+        fs::write(&options.manifest_path, toml::to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(load_manifest(&options.manifest_path).unwrap(), manifest);
+        assert_capture_rejected(&options, PerfErrorCode::FixtureMismatch);
+    }
+
+    #[test]
+    fn scorecard_capture_rejects_substituted_bh1_even_when_it_matches_the_machine() {
+        let temp = crate::suite::TempDir::new("perf-scorecard-host").unwrap();
+        let mut options = compiler_free_scorecard_workspace(temp.path());
+        let mut host = load_host(&options.host_path).unwrap();
+        let machine = read_machine_fingerprint().unwrap();
+        let mut alternate = host_fingerprint_from_machine(&machine);
+        alternate.kernel_version = machine.kernel_version.split(' ').next().unwrap().to_owned();
+        assert_ne!(alternate, host.fingerprint);
+        host.fingerprint = alternate;
+        options.host_path = temp.path().join("alternate.toml");
+        fs::write(&options.host_path, toml::to_string(&host).unwrap()).unwrap();
+        load_host(&options.host_path)
+            .unwrap()
+            .require_match(&machine)
+            .unwrap();
+        assert_capture_rejected(&options, PerfErrorCode::InvalidHost);
+    }
+
     #[test]
     fn validate_scorecard_rejects_conditions_and_fingerprint_drift() {
         let host = sample_host();
@@ -2096,6 +2398,70 @@ mod tests {
                 .unwrap_err()
                 .code,
             PerfErrorCode::HarnessError
+        );
+    }
+
+    fn validate_constant_wall_ms(ms: f64) -> Result<(), PerfErrorCode> {
+        let host = sample_host();
+        let mut card = sample_scorecard(&host);
+        let score = card.fixtures.get_mut("bench-checker-ts").unwrap();
+        score.wall_ms_samples.fill(ms);
+        score.wall_ms = Quantiles {
+            p50: ms,
+            p95: ms,
+            p99: ms,
+        };
+        score.wall_ms_max = ms;
+        validate_scorecard(&card, &host, "typescript@7.0.2").map_err(|error| error.code)
+    }
+
+    #[test]
+    fn validate_scorecard_accepts_wall_times_from_one_nanosecond_until_deadline() {
+        for elapsed in [
+            Duration::from_nanos(1),
+            Duration::from_millis(125),
+            Duration::new(119, 999_999_999),
+        ] {
+            let ms = elapsed.as_secs_f64() * 1_000.0;
+            assert_eq!(validate_constant_wall_ms(ms), Ok(()), "{elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn validate_scorecard_rejects_positive_subnanosecond_wall_time() {
+        let tick_ms = Duration::from_nanos(1).as_secs_f64() * 1_000.0;
+        assert_eq!(
+            validate_constant_wall_ms(tick_ms / 2.0),
+            Err(PerfErrorCode::HarnessError)
+        );
+    }
+
+    #[test]
+    fn a_millisecond_float_that_rounds_to_the_deadline_cannot_be_a_completed_sample() {
+        let deadline = Duration::from_secs(120);
+        let rounded_down = (deadline.as_secs_f64() * 1_000.0).next_down();
+        assert_eq!(Duration::from_secs_f64(rounded_down / 1_000.0), deadline);
+        assert_eq!(
+            validate_constant_wall_ms(rounded_down),
+            Err(PerfErrorCode::HarnessError)
+        );
+    }
+
+    #[test]
+    fn validate_scorecard_rejects_wall_time_at_deadline() {
+        let ms = Duration::from_secs(120).as_secs_f64() * 1_000.0;
+        assert_eq!(
+            validate_constant_wall_ms(ms),
+            Err(PerfErrorCode::HarnessError)
+        );
+    }
+
+    #[test]
+    fn validate_scorecard_rejects_wall_time_after_deadline() {
+        let ms = Duration::new(120, 1).as_secs_f64() * 1_000.0;
+        assert_eq!(
+            validate_constant_wall_ms(ms),
+            Err(PerfErrorCode::HarnessError)
         );
     }
 
@@ -2542,34 +2908,22 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Whether this host can open a peak-memory window.
-    ///
-    /// On Linux the window resets the kernel high-water mark through
-    /// `/proc/self/clear_refs`, which a sandbox may deny while leaving
-    /// `VmHWM` readable. The probe checks that capability directly by opening
-    /// the file for write, without running the production open-and-close path,
-    /// so a `PeakWindow::start` regression on a capable host flips the tests to
-    /// the measuring branch and fails instead of silently taking the
-    /// unavailable branch. Hosts that sample instead of resetting are assumed
-    /// capable.
-    fn peak_window_available() -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open("/proc/self/clear_refs")
-                .is_ok()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            true
-        }
+    fn assert_reset_denied_before_work(source: &str, denial: &std::io::Error) {
+        let error = measure_peak::<()>(|| panic!("work ran despite a denied peak reset"))
+            .expect_err("a denied peak reset must prevent measurement");
+        let expected = bamts_platform::PlatformError::Read {
+            source: source.to_owned(),
+            detail: denial.to_string(),
+        };
+        assert_eq!(error.code, PerfErrorCode::HarnessError);
+        assert_eq!(error.detail, expected.to_string());
     }
 
     #[test]
     fn the_peak_window_reports_a_touched_allocation() {
         const BYTES: usize = 64 * 1024 * 1024;
         const BEFORE_BYTES: usize = 256 * 1024 * 1024;
+        const HOLD_FOR_SAMPLER: Duration = Duration::from_millis(150);
         const TEST_NAME: &str = "perf::tests::the_peak_window_reports_a_touched_allocation";
         const CHILD: &str = "BAMTS_PEAK_WINDOW_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -2587,9 +2941,9 @@ mod tests {
             );
             return;
         }
-        if peak_window_available() {
-            // Reset property: a large allocation made and dropped before the
-            // window opens must not raise the window's peak.
+        if let Some((source, denial)) = peak_window_probe::reset_denial() {
+            assert_reset_denied_before_work(source, &denial);
+        } else {
             {
                 let block = vec![1_u8; BEFORE_BYTES];
                 assert_eq!(
@@ -2599,8 +2953,7 @@ mod tests {
             }
             let (marker, peak) = measure_peak(|| {
                 let block = vec![1_u8; BYTES];
-                // Hold it long enough for the 1 ms macOS sampler to see it.
-                thread::sleep(Duration::from_millis(150));
+                thread::sleep(HOLD_FOR_SAMPLER);
                 assert_eq!(block.iter().filter(|byte| **byte == 1).count(), BYTES);
                 Ok("done")
             })
@@ -2611,105 +2964,106 @@ mod tests {
                 peak < BEFORE_BYTES as u64,
                 "peak {peak} still includes the allocation made before the window"
             );
-        } else {
-            let error = measure_peak(|| Ok("done")).unwrap_err();
-            assert_eq!(error.code, PerfErrorCode::HarnessError);
-            #[cfg(target_os = "linux")]
-            assert!(
-                error.detail.contains("clear_refs"),
-                "the precondition names the missing capability: {error}"
-            );
         }
     }
 
     #[test]
     fn a_failed_measurement_returns_the_work_error() {
-        if peak_window_available() {
-            let error = measure_peak(|| -> Result<()> { Err(PerfError::harness("work failed")) })
-                .unwrap_err();
-            assert!(error.detail.contains("work failed"));
+        if let Some((source, denial)) = peak_window_probe::reset_denial() {
+            assert_reset_denied_before_work(source, &denial);
         } else {
-            // The window cannot start, so the work must never run: the setup
-            // error is the correct result, not the work error.
-            let error = measure_peak(|| -> Result<()> {
-                panic!("work ran although the peak window could not start")
-            })
-            .unwrap_err();
+            let error = measure_peak::<()>(|| Err(PerfError::harness("work failed"))).unwrap_err();
             assert_eq!(error.code, PerfErrorCode::HarnessError);
-            #[cfg(target_os = "linux")]
-            assert!(
-                error.detail.contains("clear_refs"),
-                "the precondition names the missing capability: {error}"
-            );
-            assert!(
-                !error.detail.contains("work failed"),
-                "unstarted work reports no work error: {error}"
-            );
+            assert_eq!(error.detail, "work failed");
         }
     }
 
-    fn scripted(script: Vec<std::result::Result<u64, bamts_platform::PlatformError>>) -> u64 {
-        let mut reads = script.into_iter();
-        poll_peak(|| reads.next().expect("the poller read past its script"))
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_reaped_child_peak_is_a_scorecard_harness_error() {
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start finite child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = wait_for_scorecard_exit(&mut child, deadline).unwrap_or_else(|error| {
+            let _ = child.kill();
+            wait_for_scorecard_exit(&mut child, Instant::now() + Duration::from_secs(5))
+                .expect("reap failed probe");
+            panic!("wait for probe: {error}");
+        });
+        assert_eq!(status.code(), Some(0));
+
+        let error = bamts_platform::exited_child_peak_bytes(&child)
+            .expect_err("a reaped child has no waitable peak");
+        assert_eq!(
+            error,
+            bamts_platform::PlatformError::ProcessGone(child.id())
+        );
+        let failure = collect_scorecard_sample(&mut child, "reaped probe", Instant::now())
+            .expect_err("a reaped child cannot supply a scorecard sample");
+        assert_eq!(failure.code, PerfErrorCode::HarnessError);
+        assert_eq!(failure.detail, error.to_string());
     }
 
     #[test]
-    fn the_poller_keeps_the_highest_peak_until_the_child_is_gone() {
-        use bamts_platform::PlatformError::ProcessGone;
-        assert_eq!(scripted(vec![Ok(5), Ok(9), Ok(7), Err(ProcessGone(1))]), 9);
-    }
+    fn scorecard_sample_measures_a_successful_compiler_child() {
+        use std::io::Write;
 
-    /// Nearly every Linux child reads this way for most of its exit, and macOS
-    /// reads it while a child execs. Neither is the end.
-    #[test]
-    fn the_poller_keeps_polling_through_a_missing_address_space() {
-        use bamts_platform::PlatformError::{NoAddressSpace, ProcessGone};
-        let script = vec![
-            Ok(5),
-            Err(NoAddressSpace(1)),
-            Err(NoAddressSpace(1)),
-            Ok(9),
-            Err(ProcessGone(1)),
-        ];
-        assert_eq!(scripted(script), 9);
-    }
+        use crate::corpus::{BamtsRunner, ExecutionMode, load_corpus};
 
-    /// A persistent read error must end the poll, or `sampler.join()` would hang.
-    #[test]
-    fn the_poller_stops_on_any_other_error() {
-        use bamts_platform::PlatformError::Read;
-        let broken = Read {
-            source: "peak".to_owned(),
-            detail: "denied".to_owned(),
-        };
-        assert_eq!(scripted(vec![Ok(5), Err(broken.clone())]), 5);
-        assert_eq!(scripted(vec![Err(broken)]), 0);
-    }
-
-    /// A child that outlives a few polls: `sleep 0.3` on Unix, and on Windows
-    /// `ping` with two echoes, which are one second apart.
-    fn short_lived_child() -> Command {
-        if cfg!(windows) {
-            let mut command =
-                Command::new(crate::test_programs::windows_system_program("PING.EXE"));
-            command
-                .args(["-n", "2", "127.0.0.1"])
-                .stdout(std::process::Stdio::null());
-            command
-        } else {
-            let mut command = Command::new("/bin/sh");
-            command.args(["-c", "sleep 0.3"]);
-            command
+        const CASE: &str = "tiny-invariant";
+        const REPORT: &str = "BAMTS_SCORECARD_CHILD_EXIT_REPORT";
+        if !cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+            let error = scorecard_sample(&mut Command::new(""), CASE)
+                .expect_err("unsupported hosts must refuse before spawning");
+            assert_eq!(error.code, PerfErrorCode::InvalidHost);
+            return;
         }
-    }
+        if let Some(path) = std::env::var_os(REPORT) {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .expect("workspace root");
+            let corpus = load_corpus(root).expect("validated corpus");
+            let case = corpus.case(CASE).expect("compiler workload");
+            let outcome = BamtsRunner::new(root)
+                .run_case(case, ExecutionMode::Interpreter)
+                .expect("compile and run case");
+            assert!(outcome.is_reliable());
+            let code = outcome.exit_code.expect("case exited normally");
+            fs::File::create_new(path)
+                .expect("create case exit report")
+                .write_all(&code.to_le_bytes())
+                .expect("report case exit");
+            return;
+        }
 
-    #[test]
-    fn polling_beside_a_real_child_ends_when_it_is_reaped() {
-        let mut child = short_lived_child().spawn().unwrap();
-        let pid = child.id();
-        let poller = thread::spawn(move || poll_child_peak_rss(pid));
-        child.wait().unwrap();
-        assert!(poller.join().unwrap() > 0);
+        let temp = crate::suite::TempDir::new("scorecard-child").expect("case report directory");
+        let report = temp.path().join("exit-code");
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args([
+                "--exact",
+                "perf::tests::scorecard_sample_measures_a_successful_compiler_child",
+            ])
+            .env(REPORT, &report)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+
+        let (status, elapsed, peak) = scorecard_sample(&mut command, CASE).expect("child sample");
+        assert_eq!(status.code(), Some(0));
+        let case_exit = fs::read(report).expect("child must have run the selected case");
+        assert_eq!(case_exit, 0_i32.to_le_bytes());
+        assert!(!elapsed.is_zero());
+        assert!(peak > 0, "missing compiler peak");
     }
 
     #[test]

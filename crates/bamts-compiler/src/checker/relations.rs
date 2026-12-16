@@ -5443,9 +5443,9 @@ mod tests {
             false,
         );
         let relations = TypeRelations::new(&table);
-        // Oracle (tsc 5.9.3, --strict --noEmit): TS2322. The target's
-        // inputs may have any type under the implicit `unknown` bound, so a
-        // source that accepts only `number` cannot satisfy the contract.
+        // The target's inputs may have any type under the implicit
+        // `unknown` bound, so a source that accepts only `number`
+        // cannot satisfy the contract.
         assert!(
             !relations.assignable(source, target),
             "(x: number) => number must not be assignable to <T>(x: T) => T"

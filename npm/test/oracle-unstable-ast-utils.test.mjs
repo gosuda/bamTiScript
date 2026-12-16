@@ -4,6 +4,7 @@ import {
   NESTED_SOURCE,
   RICH_SOURCE,
   ancestorsOrSelf,
+  comparison,
   pairByUniqueRange,
   pinnedAst,
   pinnedRange,
@@ -23,8 +24,9 @@ function pinnedTokenAt(sf, position) {
   return token;
 }
 
-test("package shape: the utils subpath declares exactly five operations (bamti package.json, not an oracle comparison)", () => {
-  assert.deepStrictEqual(Object.keys(utils).sort(), [
+test("package shape: the utils subpath declares exactly five operations (bamti package.json, not an oracle comparison)", (t) => {
+  const compare = comparison(t, "exports");
+  compare(Object.keys(utils).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), [
     "containsPosition",
     "containsRange",
     "narrowestContaining",
@@ -33,26 +35,29 @@ test("package shape: the utils subpath declares exactly five operations (bamti p
   ]);
 });
 
-test("utils.textOfRange equals pinned Node.getText at every pinned node range", async () => {
+test("utils.textOfRange equals pinned Node.getText at every pinned node range", async (t) => {
+  const compare = comparison(t, "text-of-range");
   await withSession(RICH_SOURCE, async (session) => {
     await withPinnedSourceFile(RICH_SOURCE, async ({ sf, preorder }) => {
       for (const node of preorder) {
         const range = pinnedRange(node, sf);
-        assert.strictEqual(await utils.textOfRange(session, { path: "a.ts", range }), node.getText(sf));
+        compare(await utils.textOfRange(session, { path: "a.ts", range }), node.getText(sf));
       }
     });
   });
 });
 
-test("utils.nodeText equals pinned Node.getText of the pinned node with the same unique range", async () => {
+test("utils.nodeText equals pinned Node.getText of the pinned node with the same unique range", async (t) => {
+  const compare = comparison(t, "node-text");
   await withVisited(RICH_SOURCE, async ({ session, sf, preorder, visited }) => {
     for (const { pinned, bamti } of pairByUniqueRange(visited, preorder, sf)) {
-      assert.strictEqual(await utils.nodeText(session, { path: "a.ts", nodeId: bamti.id }), pinned.getText(sf));
+      compare(await utils.nodeText(session, { path: "a.ts", nodeId: bamti.id }), pinned.getText(sf));
     }
   });
 });
 
-test("utils.containsPosition equals whether the pinned getTokenAtPosition token descends from the node", async () => {
+test("utils.containsPosition equals whether the pinned getTokenAtPosition token descends from the node", async (t) => {
+  const compare = comparison(t, "contains-position");
   await withSession(RICH_SOURCE, async (session) => {
     await withPinnedSourceFile(RICH_SOURCE, async ({ sf, preorder }) => {
       const covered = new Set();
@@ -72,7 +77,7 @@ test("utils.containsPosition equals whether the pinned getTokenAtPosition token 
           }
           const expected = ancestorsOrSelf(pinnedTokenAt(sf, position)).includes(node);
           covered.add(`${where}:${expected}`);
-          assert.strictEqual(
+          compare(
             await utils.containsPosition(session, { range, position }),
             expected,
             `${JSON.stringify(range)} contains ${position}`,
@@ -86,7 +91,8 @@ test("utils.containsPosition equals whether the pinned getTokenAtPosition token 
   });
 });
 
-test("utils.narrowestContaining range equals the nearest pinned visitEachChild node on the pinned getTokenAtPosition ancestor chain", async () => {
+test("utils.narrowestContaining range equals the nearest pinned visitEachChild node on the pinned getTokenAtPosition ancestor chain", async (t) => {
+  const compare = comparison(t, "narrowest-containing");
   await withSession(NESTED_SOURCE, async (session) => {
     await withPinnedSourceFile(NESTED_SOURCE, async ({ sf, preorder }) => {
       const visitedByPinned = new Set(preorder);
@@ -99,7 +105,7 @@ test("utils.narrowestContaining range equals the nearest pinned visitEachChild n
         const nearest = ancestorsOrSelf(token).find((node) => visitedByPinned.has(node));
         assert.ok(nearest, `position ${position} has no pinned visited ancestor`);
         const node = await utils.narrowestContaining(session, { path: "a.ts", position });
-        assert.deepStrictEqual(node?.range, pinnedRange(nearest, sf), `position ${position}`);
+        compare(node?.range ?? null, pinnedRange(nearest, sf), `position ${position}`);
         compared += 1;
       }
       assert.ok(compared > 0);
@@ -107,7 +113,8 @@ test("utils.narrowestContaining range equals the nearest pinned visitEachChild n
   });
 });
 
-test("utils.containsRange equals ordinary UTF-16 interval containment on pinned ranges", async () => {
+test("utils.containsRange equals ordinary UTF-16 interval containment on pinned ranges", async (t) => {
+  const compare = comparison(t, "contains-range");
   await withSession(RICH_SOURCE, async (session) => {
     await withPinnedSourceFile(RICH_SOURCE, async ({ sf, preorder }) => {
       const outers = preorder
@@ -135,7 +142,7 @@ test("utils.containsRange equals ordinary UTF-16 interval containment on pinned 
         for (const [label, inner] of inners) {
           const expected = outer.start <= inner.start && inner.end <= outer.end;
           const actual = await utils.containsRange(session, { outer, inner });
-          assert.strictEqual(
+          compare(
             actual,
             expected,
             `${label} ${JSON.stringify(outer)} vs ${JSON.stringify(inner)}`,

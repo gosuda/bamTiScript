@@ -1,204 +1,553 @@
 #!/usr/bin/env node
-/**
- * bamti TypeScript oracle driver.
- *
- * Original public-API / protocol adapter. Speaks `bamti.oracle.tsc/v1` on an
- * exact argv surface and never parses human tsc diagnostics. Unit tests inject
- * a fake process boundary and do not execute this file.
- *
- * Argv (exact):
- *   --protocol bamti.oracle.tsc/v1 --request-file <path>
- *
- * stdout: one DriverResponse JSON object
- * stderr: evidence only
- */
-
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname, join, posix } from "node:path";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { pathToFileURL } from "node:url";
+import { lstat, readFile, readdir, realpath, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
+import { isDeclarationName, isExpression, isIdentifier, isLiteralExpression, isPrivateIdentifier, isPropertyName } from "typescript/unstable/ast/is";
+import { visitEachChild } from "typescript/unstable/ast/visitor";
+import { API } from "typescript/unstable/sync";
+import manifest from "typescript/package.json" with { type: "json" };
 
 const PROTOCOL = "bamti.oracle.tsc/v1";
+const CLI_ERROR = /^(?:(.+)\(\d+,\d+\): )?error TS(\d+): (.*)$/;
+const FILE_FAMILIES = ["javascript", "declaration", "source_map", "build_info"];
+const MAX_OUTPUT = 1 << 20;
+const OPTIONS = new Map();
 
-function fail(message, code = 2) {
-  process.stderr.write(JSON.stringify({ protocol: PROTOCOL, error: message }) + "\n");
-  process.exit(code);
+function accept(name, key, valid) {
+  OPTIONS.set(name, { key, valid });
 }
 
-function parseArgv(argv) {
-  if (
-    argv.length !== 4 ||
-    argv[0] !== "--protocol" ||
-    argv[1] !== PROTOCOL ||
-    argv[2] !== "--request-file"
-  ) {
-    fail("exact argv required: --protocol bamti.oracle.tsc/v1 --request-file <path>");
+function choice(values) {
+  const allowed = new Set(values.split(" "));
+  return (value) => typeof value === "string" && allowed.has(value);
+}
+
+const isBoolean = (value) => typeof value === "boolean";
+accept("strict", "strict", isBoolean);
+accept("no_implicit_any", "noImplicitAny", isBoolean);
+accept("strict_null_checks", "strictNullChecks", isBoolean);
+accept("always_strict", "alwaysStrict", isBoolean);
+accept("declaration", "declaration", isBoolean);
+accept("source_map", "sourceMap", isBoolean);
+accept("declaration_map", "declarationMap", isBoolean);
+accept("no_emit", "noEmit", isBoolean);
+accept("no_lib", "noLib", isBoolean);
+accept("skip_lib_check", "skipLibCheck", isBoolean);
+accept("isolated_modules", "isolatedModules", isBoolean);
+accept("es_module_interop", "esModuleInterop", isBoolean);
+accept("allow_js", "allowJs", isBoolean);
+accept("check_js", "checkJs", isBoolean);
+accept("incremental", "incremental", isBoolean);
+accept("composite", "composite", isBoolean);
+accept("pretty", "pretty", isBoolean);
+accept("target", "target", choice("es3 es5 es2015 es2016 es2017 es2018 es2019 es2020 es2021 es2022 es2023 es2024 es2025 esnext"));
+accept("module", "module", choice("none commonjs amd umd system es2015 es2020 es2022 esnext node16 node18 node20 nodenext preserve"));
+accept("jsx", "jsx", choice("preserve react react-native react-jsx react-jsxdev"));
+accept("module_resolution", "moduleResolution", choice("classic node10 node16 nodenext bundler"));
+
+function compilerOptions(options) {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new Error("options must be an object");
   }
-  return argv[3];
+  const result = new Map();
+  for (const [name, raw] of Object.entries(options)) {
+    const rule = OPTIONS.get(name);
+    const value = name === "jsx" && typeof raw === "string" ? raw.replace(/^react(native|jsx(?:dev)?)$/, "react-$1") : raw;
+    if (!rule || !rule.valid(value) || result.has(rule.key)) {
+      throw new Error(`unsupported compiler option or value: ${name}`);
+    }
+    result.set(rule.key, value);
+  }
+  return Object.fromEntries([...result].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+}
+
+function requestedArtifacts(observables) {
+  if (!Array.isArray(observables) || !observables.length) throw new Error("missing observables");
+  const declared = new Set(observables);
+  if (declared.size !== observables.length || declared.has("javascript")) throw new Error("invalid observables");
+  declared.delete("diagnostics");
+  if (declared.delete("java_script")) declared.add("javascript");
+  for (const kind of declared) {
+    if (!FILE_FAMILIES.includes(kind) && !["trace", "write_set", "types", "symbols"].includes(kind)) {
+      throw new Error(`unsupported observable: ${kind}`);
+    }
+  }
+  return declared;
+}
+
+function virtualPath(cwd, fileName) {
+  return relative(cwd, resolve(cwd, fileName)).replaceAll(sep, "/");
+}
+
+async function projectFiles(cwd) {
+  const files = new Set();
+  for (const entry of await readdir(cwd, { recursive: true, withFileTypes: true })) {
+    if (entry.isDirectory()) continue;
+    if (!entry.isFile()) throw new Error("project contains a non-regular file");
+    files.add(virtualPath(cwd, join(entry.parentPath, entry.name)));
+  }
+  return files;
+}
+
+function projectPaths(requestName, files) {
+  const sources = new Set();
+  const folded = new Set([requestName.toLowerCase(), "tsconfig.json"]);
+  for (const file of files) {
+    if (!file || typeof file !== "object" || Array.isArray(file)
+      || (Object.getPrototypeOf(file) !== Object.prototype && Object.getPrototypeOf(file) !== null)
+      || Object.keys(file).length !== 2 || !Object.hasOwn(file, "path") || !Object.hasOwn(file, "text")) {
+      throw new Error(`invalid or conflicting project file: ${file?.path}`);
+    }
+    const { path, text } = file;
+    if (typeof path !== "string" || typeof text !== "string" || /[\0\r\n\\:]/.test(path)
+      || path.split("/").some((part) => !part || part === "." || part === "..")
+      || folded.has(path.toLowerCase())) {
+      throw new Error(`invalid or conflicting project file: ${path}`);
+    }
+    sources.add(path);
+    folded.add(path.toLowerCase());
+  }
+  return { sources, folded };
+}
+
+async function rejectAncestorPackages(cwd) {
+  let directory = cwd;
+  while (directory !== dirname(directory)) {
+    directory = dirname(directory);
+    const path = join(directory, "package.json");
+    try {
+      await lstat(path);
+    } catch (error) {
+      if (error.code === "ENOENT") continue;
+      throw error;
+    }
+    throw new Error(`undeclared ancestor package.json: ${path}`);
+  }
+}
+
+async function prepareProject(requestPath) {
+  const cwd = await realpath(dirname(resolve(requestPath)));
+  const requestName = basename(requestPath);
+  const request = JSON.parse(await readFile(requestPath, "utf8"));
+  if (!request || typeof request !== "object" || Array.isArray(request)) {
+    throw new Error("invalid TypeScript oracle request");
+  }
+  const expectedKeys = ["protocol", "phase", "files", "options", "observables"];
+  const actualKeys = Object.keys(request);
+  const extraKeys = actualKeys.filter((key) => !expectedKeys.includes(key));
+  const missingKeys = expectedKeys.filter((key) => !actualKeys.includes(key));
+  if (extraKeys.length || missingKeys.length) {
+    const details = [];
+    if (extraKeys.length) details.push(`unexpected keys: ${extraKeys.join(", ")}`);
+    if (missingKeys.length) details.push(`missing keys: ${missingKeys.join(", ")}`);
+    throw new Error(`invalid TypeScript oracle request: ${details.join("; ")}`);
+  }
+  const { files, phase } = request;
+  if (request.protocol !== PROTOCOL || !["parse", "check"].includes(phase)
+    || !Array.isArray(files) || !files.length) throw new Error("invalid TypeScript oracle request");
+  const declared = requestedArtifacts(request.observables);
+  const options = compilerOptions(request.options);
+  const { sources, folded } = projectPaths(requestName, files);
+  const roots = [...sources];
+  const inputs = await projectFiles(cwd);
+  if (!inputs.delete(requestName) || sources.symmetricDifference(inputs).size) {
+    throw new Error("unexpected project files");
+  }
+  for (const { path, text } of files) {
+    if (await readFile(join(cwd, path), "utf8") !== text) throw new Error(`input mismatch: ${path}`);
+  }
+  if (!sources.has("package.json")) await rejectAncestorPackages(cwd);
+  const config = join(cwd, "tsconfig.json");
+  await writeFile(config, JSON.stringify({ compilerOptions: options, files: roots }), { flag: "wx" });
+  inputs.add(requestName).add("tsconfig.json");
+  const emit = declared.has("trace") || declared.has("write_set") || FILE_FAMILIES.some((kind) => declared.has(kind));
+  return { cwd, config, inputs, sources, folded, roots, options, phase, declared, emit };
+}
+
+function checkOutput(path, { cwd, folded }) {
+  const output = virtualPath(cwd, path);
+  if (!output || output === ".." || output.startsWith("../") || isAbsolute(output)) {
+    throw new Error("output escaped project");
+  }
+  if (folded.has(output.toLowerCase())) throw new Error(`output would overwrite input: ${output}`);
+}
+
+function checkOutputs(path, project) {
+  if (/\.d\.[cm]?ts$/i.test(path)) return;
+  const { options } = project;
+  const source = /\.([cm]?)[jt]s(x?)$/i.exec(path);
+  if (!source) throw new Error(`unsupported program input: ${path}`);
+  const [, module, jsx] = source;
+  function output(extension) {
+    const file = path.slice(0, -source[0].length) + extension;
+    checkOutput(file, project);
+    return file;
+  }
+  const suffix = jsx && options.jsx === "preserve" ? "x" : "";
+  const js = output(`.${module}js${suffix}`);
+  if (options.sourceMap) checkOutput(`${js}.map`, project);
+  if (options.declaration || options.composite || options.declarationMap) {
+    const declaration = output(`.d.${module}ts`);
+    if (options.declarationMap) checkOutput(`${declaration}.map`, project);
+  }
+}
+
+function libraryPath(program, name, folded) {
+  const source = program.getSourceFile(name);
+  if (!source || !program.isSourceFileDefaultLibrary(source)) {
+    throw new Error("program resolved a source outside the selected inputs");
+  }
+  const library = `lib/${basename(name)}`;
+  if (folded.has(library.toLowerCase())) {
+    throw new Error(`default library conflicts with project input: ${library}`);
+  }
+  return library;
+}
+
+function programLocations(program, project) {
+  const { cwd, sources, roots, options, declared, emit } = project;
+  const remaining = new Set(roots);
+  const names = new Map([["tsconfig.json", "tsconfig.json"]]);
+  const files = new Map();
+  const semantic = declared.has("types") || declared.has("symbols");
+  for (const name of program.getSourceFileNames()) {
+    const path = virtualPath(cwd, name);
+    if (!sources.has(path)) {
+      names.set(path, libraryPath(program, name, project.folded));
+      continue;
+    }
+    if (emit && !options.noEmit) checkOutputs(path, project);
+    remaining.delete(path);
+    names.set(path, path);
+    if (!semantic) continue;
+    const source = program.getSourceFile(name);
+    if (!source) throw new Error(`missing program source: ${path}`);
+    if (!program.isSourceFileDefaultLibrary(source)) files.set(path, source);
+  }
+  if (remaining.size) throw new Error("compiler omitted a root file");
+  return { cwd, names, files };
+}
+
+function span(node, source) {
+  const start = node.getStart(source);
+  const end = node.end;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > source.text.length) {
+    throw new Error("invalid checker span");
+  }
+  return [start, end];
+}
+
+function utf8Order(a, b) {
+  return Buffer.compare(Buffer.from(a), Buffer.from(b));
+}
+
+function symbolRecord(symbol, { cwd, names }) {
+  if (symbol === undefined) return undefined;
+  const declarations = Array.from(symbol.declarations, (handle) => {
+    const declaration = handle.resolve();
+    if (!declaration) throw new Error("unresolved declaration handle");
+    const source = declaration.getSourceFile();
+    const file = names.get(virtualPath(cwd, source.fileName));
+    if (!file) throw new Error("unknown declaration location");
+    const anchor = declaration.name?.getStart ? declaration.name : declaration;
+    return [file, ...span(anchor, source)];
+  });
+  declarations.sort((a, b) => utf8Order(a[0], b[0]) || a[1] - b[1] || a[2] - b[2]);
+  return [symbol.name, declarations];
+}
+
+function digestRows(rows) {
+  rows.sort((a, b) => a[0] - b[0] || b[1] - a[1] || utf8Order(a[2], b[2]));
+  const hash = createHash("sha256").update("[");
+  let previous;
+  for (const [, , row] of rows) {
+    if (row === previous) continue;
+    if (previous !== undefined) hash.update(",");
+    hash.update(row);
+    previous = row;
+  }
+  return hash.update("]").digest("hex");
+}
+
+function semanticDigest(source, nodes, query, describe) {
+  if (!nodes.length) return sha256Hex("[]");
+  const values = query(nodes);
+  if (!Array.isArray(values) || values.length !== nodes.length) throw new Error("incomplete checker batch");
+  const cache = new Map();
+  const rows = [];
+  for (const [index, node] of nodes.entries()) {
+    if (!Object.hasOwn(values, index)) throw new Error("missing checker batch entry");
+    const value = values[index];
+    let record = cache.get(value);
+    if (!record) {
+      record = describe(value);
+      if (record === undefined) continue;
+      if (typeof record[0] !== "string") throw new Error("invalid checker display");
+      cache.set(value, record);
+    }
+    const [start, end] = span(node, source);
+    rows.push([start, end, JSON.stringify([start, end, ...record])]);
+  }
+  return digestRows(rows);
+}
+
+function semanticNodes(source, declared) {
+  const types = declared.has("types") ? [] : undefined;
+  const symbols = declared.has("symbols") ? [] : undefined;
+  function visit(node) {
+    const name = isDeclarationName(node) && node.parent?.name === node;
+    if (types && (isExpression(node) || isIdentifier(node) || name)) types.push(node);
+    if (symbols && (isIdentifier(node) || isPrivateIdentifier(node)
+      || name && isPropertyName(node) && isLiteralExpression(node))) symbols.push(node);
+    visitEachChild(node, visit);
+    return node;
+  }
+  visit(source);
+  return { types, symbols };
+}
+
+function semanticArtifacts(checker, locations, declared) {
+  const artifacts = {};
+  function typeRecord(type) {
+    if (!type) throw new Error("missing checker type");
+    return [checker.typeToString(type)];
+  }
+  for (const [path, source] of locations.files) {
+    const { types, symbols } = semanticNodes(source, declared);
+    if (types) {
+      artifacts.types ??= Object.create(null);
+      artifacts.types[path] = semanticDigest(source, types, (nodes) => checker.getTypeAtLocation(nodes), typeRecord);
+    }
+    if (symbols) {
+      artifacts.symbols ??= Object.create(null);
+      artifacts.symbols[path] = semanticDigest(source, symbols,
+        (nodes) => checker.getSymbolAtLocation(nodes), (symbol) => symbolRecord(symbol, locations));
+    }
+  }
+  return artifacts;
+}
+
+function virtualMessage(cwd, text) {
+  const prefix = cwd.replaceAll(sep, "/");
+  return text.replaceAll(`${cwd}${sep}`, "").replaceAll(`${prefix}/`, "")
+    .replaceAll(cwd, "/").replaceAll(prefix, "/");
+}
+
+function note(entry, { cwd, names }) {
+  const message = virtualMessage(cwd, entry.text);
+  if (!entry.fileName) return { message };
+  const file = names.get(virtualPath(cwd, entry.fileName));
+  if (!file) throw new Error("unknown diagnostic location");
+  return { message, file, span: { start: entry.pos, end: entry.end } };
+}
+
+function diagnostic(entry, phase, locations) {
+  const category = ["warning", "error", "suggestion", "message"][entry.category];
+  if (!category) throw new Error(`unknown diagnostic category: ${entry.category}`);
+  const result = { code: entry.code, category, phase, ...note(entry, locations) };
+  if (entry.relatedInformation?.length) {
+    result.related = entry.relatedInformation.map((related) => {
+      if (related.messageChain?.length || related.relatedInformation?.length) {
+        throw new Error("nested related information is not representable in v1");
+      }
+      return note(related, locations);
+    });
+  }
+  if (entry.messageChain?.length) {
+    result.message_chain = entry.messageChain.map((child) => diagnostic(child, phase, locations));
+  }
+  return result;
+}
+
+function observeProgram(project, tsserverPath) {
+  const { cwd, config, options, phase } = project;
+  const api = new API({ cwd, tsserverPath });
+  try {
+    using snapshot = api.updateSnapshot({ openProjects: [config] });
+    const selected = snapshot.getProject(config);
+    if (!selected) throw new Error("compiler did not open the requested project");
+    const { program } = selected;
+    const locations = programLocations(program, project);
+    const diagnostics = new Map();
+    function collect(entries, phase) {
+      for (const entry of entries) {
+        const result = diagnostic(entry, phase, locations);
+        const key = JSON.stringify(result, (name, value) => name === "phase" ? undefined : value);
+        if (!diagnostics.has(key)) diagnostics.set(key, result);
+      }
+    }
+    collect(program.getSyntacticDiagnostics(), "parse");
+    if (phase === "check") {
+      collect(program.getBindDiagnostics(), phase);
+      collect(program.getProgramDiagnostics(), phase);
+      collect(program.getGlobalDiagnostics(), phase);
+      collect(program.getConfigFileParsingDiagnostics(), phase);
+      collect(program.getSemanticDiagnostics(), phase);
+      if (options.declaration ?? options.composite) collect(program.getDeclarationDiagnostics(), phase);
+    }
+    return { diagnostics: [...diagnostics.values()], artifacts: semanticArtifacts(selected.checker, locations, project.declared) };
+  } finally {
+    api.close();
+  }
 }
 
 function sha256Hex(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function requireObject(value, label) {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    fail(`${label} must be an object`);
-  }
-  return value;
-}
-
-function loadRequest(path) {
-  let text;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch (error) {
-    fail(`cannot read request file: ${error.message}`);
-  }
-  let request;
-  try {
-    request = JSON.parse(text);
-  } catch (error) {
-    fail(`request is not JSON: ${error.message}`);
-  }
-  requireObject(request, "request");
-  if (request.protocol !== PROTOCOL) {
-    fail(`unsupported protocol ${JSON.stringify(request.protocol)}`);
-  }
-  if (request.phase !== "parse" && request.phase !== "check") {
-    fail("phase must be parse or check");
-  }
-  if (!Array.isArray(request.files) || request.files.length === 0) {
-    fail("files must be a nonempty array");
-  }
-  if (!Array.isArray(request.observables) || request.observables.length === 0) {
-    fail("observables must be a nonempty array");
-  }
-  return request;
-}
-
-function diagnosticFromApi(entry, phase) {
-  const fileName = entry.fileName ?? null;
-  const hasFile = typeof fileName === "string" && fileName.length > 0;
-  const diagnostic = {
-    code: entry.code,
-    category: categoryName(entry.category),
-    message: entry.text,
-    phase,
-  };
-  if (hasFile) {
-    diagnostic.file = posix.normalize(fileName).replaceAll("\\", "/");
-    diagnostic.span = { start: entry.pos, end: entry.end };
-  }
-  if (Array.isArray(entry.relatedInformation) && entry.relatedInformation.length > 0) {
-    diagnostic.related = entry.relatedInformation.map((related) =>
-      diagnosticFromApi(related, phase),
-    );
-  }
-  if (Array.isArray(entry.messageChain) && entry.messageChain.length > 0) {
-    diagnostic.message_chain = entry.messageChain.map((chain) =>
-      diagnosticFromApi(chain, phase),
-    );
-  }
-  return diagnostic;
-}
-
-function categoryName(category) {
-  switch (category) {
-    case 0:
-      return "warning";
-    case 1:
-      return "error";
-    case 2:
-      return "suggestion";
-    case 3:
-      return "message";
-    default:
-      fail(`unknown diagnostic category ${category}`);
-  }
-}
-
 function writeSetDigest(artifacts) {
   const rows = [];
-  for (const kind of ["javascript", "declaration", "source_map", "trace", "build_info"]) {
+  for (const kind of FILE_FAMILIES) {
     const table = artifacts[kind];
-    if (!table) {
+    if (!table) continue;
+    const paths = Object.keys(table).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+    for (const path of paths) rows.push(`${kind}\0${path}\0${table[path]}`);
+  }
+  return sha256Hex(rows.join("\n"));
+}
+
+function artifactKind(path) {
+  if (/\.d\.[cm]?ts$/.test(path)) return "declaration";
+  if (/\.(?:d\.[cm]?ts|[cm]?js|jsx)\.map$/.test(path)) return "source_map";
+  if (/\.(?:[cm]?js|jsx)$/.test(path)) return "javascript";
+  if (path.endsWith(".tsbuildinfo")) return "build_info";
+  throw new Error(`unrecognized emitted file: ${path}`);
+}
+
+function diagnosticLines(entry) {
+  const lines = entry.message.split(/\r?\n/);
+  for (const child of entry.message_chain ?? []) lines.push(...diagnosticLines(child));
+  return lines;
+}
+
+function requireCompilerErrors(lines, diagnostics, cwd) {
+  const errors = diagnostics.filter((entry) => entry.category === "error");
+  let continuation = [];
+  for (const line of lines) {
+    const text = virtualMessage(cwd, line);
+    if (continuation.length && text.startsWith("  ") && text.trimStart() === continuation[0].trimStart()) {
+      continuation.shift();
       continue;
     }
-    for (const [path, digest] of Object.entries(table).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      rows.push(`${kind}\0${path}\0${digest}`);
-    }
+    if (continuation.length !== 0) throw new Error("incomplete compiler diagnostic");
+    const match = CLI_ERROR.exec(text);
+    if (!match) throw new Error("unexpected compiler output");
+    const code = Number(match[2]);
+    const file = match[1] && virtualPath(cwd, match[1]);
+    const index = errors.findIndex((entry) => entry.code === code
+      && (!file || entry.file === file)
+      && entry.message.split(/\r?\n/, 1)[0] === match[3]);
+    if (index < 0) throw new Error("compiler failure not backed by API diagnostics");
+    const [entry] = errors.splice(index, 1);
+    continuation = diagnosticLines(entry).slice(1);
   }
-  return sha256Hex(Buffer.from(rows.join("\n"), "utf8"));
+  if (continuation.length !== 0) throw new Error("incomplete compiler diagnostic");
 }
 
-async function compileWithPublicApi(request, projectRoot) {
-  let apiModule;
+function traceLine(line, prefix) {
+  if (/\b(?:error|warning) TS\d+:/.test(line)) throw new Error("ambiguous resolution trace");
+  const normalized = line.replaceAll(sep, "/");
+  for (const [, path] of normalized.matchAll(/'((?:[A-Za-z]:)?\/[^']*)'/g)) {
+    if (path !== prefix && !path.startsWith(`${prefix}/`)) throw new Error("trace escaped project");
+  }
+  return normalized.replaceAll(`${prefix}/`, "/").replaceAll(prefix, "/");
+}
+
+async function runCompiler(project, tsserverPath) {
+  const { cwd, config, declared, options } = project;
+  if (options.incremental || options.composite) {
+    checkOutput(join(cwd, "tsconfig.tsbuildinfo"), project);
+  }
+  const args = ["--project", config, "--pretty", "false", "--listEmittedFiles"];
+  if (declared.has("trace")) args.push("--traceResolution");
+  let output;
   try {
-    apiModule = await import("typescript/unstable/sync");
+    output = await promisify(execFile)(tsserverPath, args, { cwd, maxBuffer: MAX_OUTPUT });
   } catch (error) {
-    fail(`typescript public API is unavailable: ${error.message}`);
+    if (error.signal || error.killed || ![1, 2].includes(error.code)) throw error;
+    output = error;
   }
-  const { API } = apiModule;
+  if (output.stderr) throw new Error(`tsc wrote to stderr: ${output.stderr}`);
+  return output;
+}
+
+function emittedFiles(stdout, { cwd, folded }) {
+  const emitted = new Set();
+  const lines = [];
+  const prefix = cwd.replaceAll(sep, "/");
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    if (!line.startsWith("TSFILE: ")) {
+      lines.push(line);
+      continue;
+    }
+    const file = line.slice(8);
+    const path = virtualPath(cwd, file);
+    if (!isAbsolute(file) || file.replaceAll(sep, "/") !== `${prefix}/${path}`
+      || path.startsWith("../") || folded.has(path.toLowerCase()) || emitted.has(path)) {
+      throw new Error("invalid or conflicting emitted path");
+    }
+    emitted.add(path);
+  }
+  return { emitted, lines };
+}
+
+async function emitArtifacts(project, tsserverPath, diagnostics, artifacts) {
+  const { cwd, declared, inputs } = project;
+  const { stdout, code } = await runCompiler(project, tsserverPath);
+  const { emitted, lines } = emittedFiles(stdout, project);
+  if (code) {
+    const first = lines.findIndex((line) => CLI_ERROR.test(line));
+    if (first < 0) throw new Error("compiler failed without a diagnostic");
+    requireCompilerErrors(lines.splice(first), diagnostics, cwd);
+  }
+  if (declared.has("trace")) {
+    const prefix = cwd.replaceAll(sep, "/");
+    artifacts.trace = { "trace.json": sha256Hex(JSON.stringify(lines.map((line) => traceLine(line, prefix)))) };
+  } else if (lines.length) {
+    throw new Error("unexpected compiler output");
+  }
+  if ((await projectFiles(cwd)).symmetricDifference(inputs.union(emitted)).size) {
+    throw new Error("emitted file list does not match project writes");
+  }
+  for (const path of emitted) {
+    const kind = artifactKind(path);
+    if (!declared.has(kind) && !declared.has("write_set")) continue;
+    artifacts[kind] ??= {};
+    artifacts[kind][path] = sha256Hex(await readFile(join(cwd, path)));
+  }
+  if (declared.has("write_set")) artifacts.write_set = writeSetDigest(artifacts);
+  for (const kind of FILE_FAMILIES) {
+    if (!declared.has(kind)) delete artifacts[kind];
+  }
+}
+
+async function main(argv) {
+  if (argv.length !== 4 || argv[0] !== "--protocol" || argv[1] !== PROTOCOL || argv[2] !== "--request-file") {
+    throw new Error("exact argv required: --protocol bamti.oracle.tsc/v1 --request-file <path>");
+  }
   const tsserverPath = process.env.BAMTS_STABLE_TSC;
-  if (!tsserverPath) {
-    fail("BAMTS_STABLE_TSC must name the pinned tsc binary; PATH lookup is forbidden");
+  if (!tsserverPath || !isAbsolute(tsserverPath)) throw new Error("BAMTS_STABLE_TSC must be absolute");
+  const stableApi = `${manifest.name}@${manifest.version}#${manifest.gitHead}`;
+  if (stableApi !== process.env.BAMTS_STABLE_API) {
+    throw new Error(`BAMTS_STABLE_API mismatch: expected ${process.env.BAMTS_STABLE_API}, got ${stableApi}`);
   }
-  const api = new API({ tsserverPath, cwd: projectRoot });
-  const snapshot = api.updateSnapshot({
-    openProjects: [join(projectRoot, "tsconfig.json")],
-  });
-  const project = snapshot.projects[0];
-  const phase = request.phase;
-  const syntactic = [...project.getSyntacticDiagnostics()];
-  const semantic = phase === "check" ? [...project.getSemanticDiagnostics()] : [];
-  const diagnostics = [
-    ...syntactic.map((entry) => diagnosticFromApi(entry, "parse")),
-    ...semantic.map((entry) => diagnosticFromApi(entry, "check")),
-  ];
-  const artifacts = {};
-  const declared = new Set(request.observables);
-  if (declared.has("javascript") || declared.has("declaration") || declared.has("source_map")
-    || declared.has("trace") || declared.has("build_info") || declared.has("write_set")) {
-    const emitted = project.emit();
-    const kindOf = (fileName) => {
-      if (fileName.endsWith(".d.ts")) return "declaration";
-      if (fileName.endsWith(".d.ts.map") || fileName.endsWith(".js.map")) return "source_map";
-      if (fileName.endsWith(".tsbuildinfo")) return "build_info";
-      if (fileName.endsWith(".trace.json") || fileName.endsWith(".trace")) return "trace";
-      return "javascript";
-    };
-    for (const file of emitted.outputFiles ?? []) {
-      const kind = kindOf(file.name);
-      if (!declared.has(kind) && !declared.has("write_set")) {
-        continue;
-      }
-      artifacts[kind] ??= {};
-      artifacts[kind][file.name] = sha256Hex(Buffer.from(file.text, "utf8"));
-    }
-    if (declared.has("write_set")) {
-      artifacts.write_set = writeSetDigest(artifacts);
-    }
+  const project = await prepareProject(argv[3]);
+  const { diagnostics, artifacts } = observeProgram(project, tsserverPath);
+  if (project.emit) await emitArtifacts(project, tsserverPath, diagnostics, artifacts);
+  for (const kind of project.declared) {
+    if (!Object.hasOwn(artifacts, kind)) throw new Error(`missing ${kind}`);
   }
-  snapshot.dispose?.();
-  api.dispose?.();
-  return { protocol: PROTOCOL, phase, diagnostics, artifacts };
+  return { protocol: PROTOCOL, phase: project.phase, diagnostics, artifacts };
 }
 
-function writeTsconfig(projectRoot, request) {
-  const config = {
-    compilerOptions: { ...(request.options ?? {}), skipLibCheck: true },
-    files: request.files.map((file) => file.path),
-  };
-  mkdirSync(projectRoot, { recursive: true });
-  writeFileSync(join(projectRoot, "tsconfig.json"), JSON.stringify(config), "utf8");
+try {
+  const response = JSON.stringify(await main(process.argv.slice(2)));
+  if (Buffer.byteLength(response) > MAX_OUTPUT) throw new Error("oracle response exceeds output limit");
+  process.stdout.write(response);
+} catch (error) {
+  process.stderr.write(`${JSON.stringify({ protocol: PROTOCOL, error: error.message })}\n`);
+  process.exitCode = 2;
 }
-
-const requestPath = parseArgv(process.argv.slice(2));
-const request = loadRequest(requestPath);
-const projectRoot = dirname(requestPath);
-writeTsconfig(projectRoot, request);
-
-const response = await compileWithPublicApi(request, projectRoot);
-process.stdout.write(JSON.stringify(response));
-void pathToFileURL;

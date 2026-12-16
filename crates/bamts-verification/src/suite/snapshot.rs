@@ -1,7 +1,7 @@
 use super::ci::build_provisional_ledger;
 use super::{
-    AssetKind, COMPILER_CATALOG, CompilerSnapshot, ImportedAsset, IndexEntry, SnapshotAssets,
-    SuiteIndex, SuiteSnapshot, SyncOptions, VerifiedSuite,
+    AssetKind, CompilerSnapshot, ImportedAsset, IndexEntry, SnapshotAssets, SuiteIndex,
+    SuiteSnapshot, SyncOptions, VerifiedSuite,
 };
 use crate::catalog::ObservableKind;
 use crate::lane::LaneBinding;
@@ -10,7 +10,7 @@ use crate::oracle_pins::{
     NPM_INTEGRITY, NPM_SPECIFIER, OraclePins, SUITE_COMMIT, SUITE_DIGEST, SUITE_REPOSITORY,
     SUITE_URL, verify_oracle_pins,
 };
-use crate::schema::sha256_hex;
+use crate::schema::{TYPESCRIPT_RELEASE, sha256_hex};
 use crate::ts_ledger::{Facet, Partition, TsLedgerReader, TsLedgerWriter};
 use crate::{ErrorCode, Result, VerificationError};
 use serde::{Deserialize, Serialize};
@@ -169,6 +169,7 @@ pub fn classify_logical_path(logical_path: &str) -> Result<PathClassification> {
         let partition = match rest.split('/').next().unwrap_or("") {
             "compiler" => Partition::Compiler,
             "conformance" => Partition::Conformance,
+            "fourslash" if crate::catalog::is_fourslash_input(logical_path) => Partition::Fourslash,
             "project" => Partition::Project,
             "projects" => Partition::Projects,
             "transpile" => Partition::Transpile,
@@ -512,7 +513,7 @@ pub fn load_bound_compiler_snapshot(
         fs::canonicalize(snapshot_root).map_err(|error| io_err(snapshot_root, &error))?;
     let (pin_bytes, index_bytes, ledger_bytes) = read_snapshot_metadata_bytes(&snapshot_root)?;
     binding.verify_snapshot(
-        COMPILER_CATALOG,
+        TYPESCRIPT_RELEASE,
         &snapshot_root,
         &pin_bytes,
         &index_bytes,
@@ -1071,21 +1072,17 @@ pub fn materialize_from_extracted(
 }
 
 pub(super) fn compiler_snapshot_input(case: &str) -> Option<&str> {
-    let (input, partition) = if let Some(input) = case.strip_prefix("compiler/") {
-        (input, "tests/cases/compiler/")
-    } else {
-        (
-            case.strip_prefix("conformance/")?,
-            "tests/cases/conformance/",
-        )
+    let (runner, input) = case.split_once('/')?;
+    let matches = match runner {
+        "compiler" => input.starts_with("tests/cases/compiler/"),
+        "conformance" => input.starts_with("tests/cases/conformance/"),
+        "fourslash" => crate::catalog::is_fourslash_input(input),
+        _ => false,
     };
-    if !input.starts_with(partition) || !is_safe_logical_path(input) {
-        return None;
-    }
-    Some(input)
+    (matches && is_safe_logical_path(input)).then_some(input)
 }
 
-pub(super) fn is_safe_logical_path(path: &str) -> bool {
+pub(crate) fn is_safe_logical_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && path

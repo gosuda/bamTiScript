@@ -11,7 +11,6 @@ pub mod fixtures;
 pub mod formal_bridge;
 pub mod formal_gates;
 pub(crate) mod fsync;
-pub mod historical;
 pub mod lane;
 pub mod ledger;
 #[path = "../../../formal/ledger_wiring.rs"]

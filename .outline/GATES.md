@@ -6,7 +6,7 @@ Scope: Complete the clean-room Rust compiler, TypeScript-compatible Node 24 API 
   CHECK: cargo run -p bamts-verification -- completion verify --root authority
   EXPECT: AUTHORITY COMPLETE release=typescript-7.0.2
 
-- [ ] G3: Every applicable stable TypeScript 7.0.2 compiler, toolchain, CLI, and historical-compatibility obligation has an observed PASS receipt
+- [ ] G3: Every applicable stable TypeScript 7.0.2 compiler, toolchain, and CLI obligation has an observed PASS receipt
   CHECK: cargo run -p bamts-verification -- completion verify --root compiler
   EXPECT: COMPILER COMPLETE release=typescript-7.0.2 blocking=0 external_blocked=0
 

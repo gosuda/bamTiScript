@@ -11,7 +11,11 @@
 //! as provenance. The published package `repository` field identifies the
 //! npm distribution metadata only and never substitutes for the compiler pin.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -77,6 +81,98 @@ const SOURCE_COMPILER: &str = TYPESCRIPT_COMPILER_SOURCE;
 const SOURCE_SUITE: &str = TYPESCRIPT_SUITE_SOURCE;
 const SOURCE_KIND_NPM: &str = "npm";
 const SOURCE_KIND_GIT_ARCHIVE: &str = "git-archive";
+
+#[derive(Clone, Copy)]
+pub(crate) struct NativeCompiler {
+    package: &'static str,
+    pub(crate) sha256: &'static str,
+}
+
+pub(crate) const TYPESCRIPT_LINUX_X64: NativeCompiler = NativeCompiler {
+    package: "@typescript/typescript-linux-x64",
+    sha256: "4f2de678286401759b3fb4475bafe35b8f32b4b3a07d92642bbf37eadc9b34a4",
+};
+
+const TYPESCRIPT_WIN32_X64: NativeCompiler = NativeCompiler {
+    package: "@typescript/typescript-win32-x64",
+    sha256: "f9ecfbdc93753d2c972d66a8d0d75f5bd737fd4a5f88b422d9091ea282bcb2c7",
+};
+
+pub(crate) const fn host_compiler() -> Option<NativeCompiler> {
+    if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    )) {
+        Some(TYPESCRIPT_LINUX_X64)
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "aarch64",
+        target_env = "gnu"
+    )) {
+        Some(NativeCompiler {
+            package: "@typescript/typescript-linux-arm64",
+            sha256: "f86e8070c267b12d6c119bf567cb82d8b245e9d93da1864bc7c603cea10a8b2f",
+        })
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some(NativeCompiler {
+            package: "@typescript/typescript-darwin-arm64",
+            sha256: "a82f731365ad69d5c4c15f5e18fba4584bf3b7b839960172a76c3462b5114bf2",
+        })
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some(NativeCompiler {
+            package: "@typescript/typescript-darwin-x64",
+            sha256: "76e4987d060ef8207875a53a73619ce665ff16fb2800c0d57a452e21c829bd7b",
+        })
+    } else if cfg!(all(
+        target_os = "windows",
+        target_arch = "x86_64",
+        target_env = "msvc"
+    )) {
+        Some(TYPESCRIPT_WIN32_X64)
+    } else {
+        None
+    }
+}
+
+impl NativeCompiler {
+    pub(crate) fn program(self, root: &Path, compiler_commit: &str) -> Result<PathBuf> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Package {
+            name: String,
+            version: String,
+            git_head: String,
+        }
+
+        require_pin_match("native compiler commit", compiler_commit, COMPILER_COMMIT)?;
+        let mut path = root.canonicalize().map_err(|error| io_error(root, error))?;
+        require_canonical_package(&path.join(TYPESCRIPT_PACKAGE_PATH))?;
+        path.push("node_modules");
+        path.push(self.package);
+        path.push("package.json");
+        require_canonical_package(&path)?;
+        let bytes = fs::read(&path).map_err(|error| io_error(&path, error))?;
+        let package: Package = crate::schema::parse_json(&path, &bytes)?;
+        if package.name != self.package
+            || package.version != NPM_VERSION
+            || package.git_head != compiler_commit
+        {
+            return Err(provenance_mismatch(format!(
+                "{}: expected {}@{NPM_VERSION} from {compiler_commit}",
+                path.display(),
+                self.package
+            )));
+        }
+        path.pop();
+        path.push(if self.package == TYPESCRIPT_WIN32_X64.package {
+            "lib/tsc.exe"
+        } else {
+            "lib/tsc"
+        });
+        Ok(path)
+    }
+}
 
 /// The four-part TypeScript 7.0.2 oracle identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,6 +475,19 @@ fn verify_source_record(record: &SourceRecord, expected: &SourceExpectation) -> 
             &record.repository,
             repository,
         )?;
+    }
+    Ok(())
+}
+
+fn require_canonical_package(path: &Path) -> Result<()> {
+    let failure = |error| io_error(path, error);
+    if !path.symlink_metadata().map_err(failure)?.is_file()
+        || path.canonicalize().map_err(failure)? != path
+    {
+        return Err(provenance_mismatch(format!(
+            "{} must be a canonical regular file without symlinks",
+            path.display()
+        )));
     }
     Ok(())
 }
