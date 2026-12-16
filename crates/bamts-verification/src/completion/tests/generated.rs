@@ -44,10 +44,20 @@ fn regeneration_preserves_release_declaration_without_blocking_unrelated_leaves(
         [path] if path.as_str() == Some(RELEASE_INDEX)
     ));
     assert!(!f.0.join(RELEASE_INDEX).try_exists().unwrap());
+    fs::remove_file(f.0.join(COMPLETENESS_LEDGER_PATH)).unwrap();
     let report = verify_completion(&f.0, &CompletionScope::Leaf("B1.1".into())).unwrap();
-    assert!(report.is_pass(), "{report:?}");
     assert_eq!(report.checked_leaves, 1);
-    assert_eq!(report.checked_obligations, 1);
+    assert_eq!(report.checked_obligations, 0);
+    assert_eq!(
+        report.failures,
+        [CompletionFailure::MissingReceipt {
+            id: "completeness-ledger".into(),
+        }]
+    );
+    let path = f.0.join(RELEASE_INDEX);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, b"{").unwrap();
+    assert_eq!(verify_completion(&f.0, &report.scope).unwrap(), report);
 }
 
 fn release_reports(f: &Scratch) -> impl Iterator<Item = CompletionReport> {

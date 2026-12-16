@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 fn declare_owners(f: &Scratch, first: &[&str], second: &str) {
     let program = program_text(f)
@@ -8,6 +9,23 @@ fn declare_owners(f: &Scratch, first: &[&str], second: &str) {
             &format!("owns = [{second:?}]"),
         );
     fs::write(f.0.join(PROGRAM_PATH), program).unwrap();
+}
+
+fn assert_owner_resolved(root: &Path, leaf: &str) {
+    let ledger = root.join(COMPLETENESS_LEDGER_PATH);
+    if ledger.exists() {
+        fs::remove_file(&ledger).unwrap();
+    }
+    let report = verify_completion(root, &CompletionScope::Leaf(leaf.into())).unwrap();
+    assert_eq!(report.scope, CompletionScope::Leaf(leaf.into()));
+    assert_eq!(report.checked_leaves, 1);
+    assert_eq!(report.checked_obligations, 0);
+    assert_eq!(
+        report.failures,
+        [CompletionFailure::MissingReceipt {
+            id: "completeness-ledger".into(),
+        }]
+    );
 }
 
 fn assert_invalid_ownership(f: &Scratch, expected: CompletionFailure) {
@@ -88,9 +106,7 @@ fn a_checkout_root_may_be_a_symlink_but_its_owned_source_may_not() {
             regenerate_completion_program(root, RegenerateMode::Check).unwrap(),
             RegenerateOutcome::Identical
         );
-        let report = verify_completion(root, &CompletionScope::Leaf("B1.1".into())).unwrap();
-        assert!(report.is_pass(), "{report:?}");
-        assert_eq!(report.checked_obligations, 1);
+        assert_owner_resolved(root, "B1.1");
     }
 
     let source = checkout.0.join("src/x.rs");
@@ -140,9 +156,7 @@ fn a_nested_directory_and_a_glob_leave_nonmatching_neighbors_available() {
         RegenerateOutcome::Identical
     );
     for id in ["B1.1", "B1.2"] {
-        let report = verify_completion(&f.0, &CompletionScope::Leaf(id.into())).unwrap();
-        assert!(report.is_pass(), "{report:?}");
-        assert_eq!(report.checked_obligations, 1);
+        assert_owner_resolved(&f.0, id);
     }
     #[cfg(unix)]
     {
@@ -172,9 +186,11 @@ fn a_non_utf8_neighbor_neither_invalidates_nor_satisfies_a_source_glob() {
     fs::write(f.0.join("other.txt"), "other").unwrap();
     declare_owners(&f, &["src/*.rs"], "other.txt");
     regenerate_completion_program(&f.0, RegenerateMode::Write).unwrap();
-    let report = verify_completion(&f.0, &CompletionScope::Leaf("B1.1".into())).unwrap();
-    assert!(report.is_pass(), "{report:?}");
-    assert_eq!(report.checked_obligations, 1);
+    assert_eq!(
+        regenerate_completion_program(&f.0, RegenerateMode::Check).unwrap(),
+        RegenerateOutcome::Identical
+    );
+    assert_owner_resolved(&f.0, "B1.1");
 
     fs::remove_file(f.0.join("src/x.rs")).unwrap();
     assert_invalid_ownership(

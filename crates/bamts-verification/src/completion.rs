@@ -5,35 +5,60 @@
 //! observation checked against that set.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     fmt,
     fs::{self, File},
-    io::{self, BufReader, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use serde::{
-    Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
-};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     ErrorCode, VerificationError, authority, catalog, diagnostic_catalog, perf,
-    rebuild::LEDGER_SCHEMA,
-    schema::{TYPESCRIPT_RELEASE, sha256_hex},
+    schema::TYPESCRIPT_RELEASE,
 };
 
 mod assignments;
 mod hierarchy;
+mod obligations;
 mod observations;
 mod ownership;
 
 const PROGRAM_PATH: &str = "verification/completion-program.toml";
-const COMPLETENESS_LEDGER_PATH: &str = "proof/completeness-ledger.json";
+#[cfg(test)]
+const COMPLETENESS_LEDGER_PATH: &str = crate::rebuild::LEDGER_PATH;
 const PROGRAM_SCHEMA: &str = "bamti.completion-program/v2";
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+struct DigestReader {
+    input: File,
+    digest: Sha256,
+}
+
+impl DigestReader {
+    fn open(root: &Path, path: &str) -> crate::Result<Self> {
+        Ok(Self {
+            input: ownership::open_artifact(root, path)?,
+            digest: Sha256::new(),
+        })
+    }
+
+    fn sha256(self) -> String {
+        crate::shard::hex_digest(self.digest)
+    }
+}
+
+impl Read for DigestReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.digest.update(&buf[..n]);
+        Ok(n)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompletionScope {
@@ -304,10 +329,13 @@ pub fn verify_completion(
             reason: error.to_string(),
         });
     }
-    if !checks.is_empty() {
-        observations::verify(root, &checks, &mut failures);
+    let selected = obligations::select(root, scope, &leaves, &mut failures);
+    let mut checked_obligations = 0;
+    if (!checks.is_empty() || selected.is_some())
+        && observations::verify(root, &checks, selected.as_ref(), &mut failures)
+    {
+        checked_obligations = selected.as_ref().map_or(0, |scope| scope.index.len());
     }
-    let checked_obligations = verify_obligations(root, scope, &leaves, &mut failures)?;
 
     failures.sort_by_key(ToString::to_string);
     failures.dedup();
@@ -383,275 +411,6 @@ fn validated_leaves<'a>(
         failures.extend(errors);
     }
     Err(CompletionError::Invalid(failures))
-}
-
-struct RawLedgerRow {
-    id: String,
-    state: String,
-    public_surface: Option<String>,
-}
-
-#[derive(Deserialize, PartialEq, Eq, Hash)]
-#[serde(field_identifier, rename_all = "snake_case")]
-enum RowField {
-    Id,
-    State,
-    PublicSurface,
-    Catalog,
-    Other(String),
-}
-
-struct RowSeed<'a> {
-    fields: &'a mut HashSet<RowField>,
-}
-
-impl<'de> serde::de::DeserializeSeed<'de> for RowSeed<'_> {
-    type Value = RawLedgerRow;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for RowSeed<'_> {
-    type Value = RawLedgerRow;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("ledger row object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut id = None;
-        let mut state = None;
-        let mut public_surface = None;
-        self.fields.clear();
-        while let Some(field) = map.next_key::<RowField>()? {
-            match field {
-                RowField::Id => id = Some(map.next_value()?),
-                RowField::State => state = Some(map.next_value()?),
-                RowField::PublicSurface => public_surface = map.next_value()?,
-                RowField::Catalog | RowField::Other(_) => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-            if !self.fields.insert(field) {
-                return Err(serde::de::Error::custom("duplicate ledger row field"));
-            }
-        }
-        Ok(RawLedgerRow {
-            id: id.ok_or_else(|| serde::de::Error::missing_field("id"))?,
-            state: state.ok_or_else(|| serde::de::Error::missing_field("state"))?,
-            public_surface,
-        })
-    }
-}
-
-struct LedgerScan<'a> {
-    catalogs: &'a BTreeSet<String>,
-    failures: &'a mut Vec<CompletionFailure>,
-    expected_manifest: String,
-    current: bool,
-    matched: usize,
-}
-
-struct LedgerVisitor<'a, 'b> {
-    scan: &'a mut LedgerScan<'b>,
-}
-
-impl<'de> Visitor<'de> for LedgerVisitor<'_, '_> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("completion ledger object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let mut schema_current = None;
-        let mut manifest_current = None;
-        let mut rows_seen = false;
-        let mut extra_fields = BTreeSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "schema" => {
-                    if schema_current.is_some() {
-                        return Err(serde::de::Error::duplicate_field("schema"));
-                    }
-                    schema_current = Some(map.next_value::<String>()? == LEDGER_SCHEMA);
-                }
-                "manifest_sha256" => {
-                    if manifest_current.is_some() {
-                        return Err(serde::de::Error::duplicate_field("manifest_sha256"));
-                    }
-                    manifest_current =
-                        Some(map.next_value::<String>()? == self.scan.expected_manifest);
-                }
-                "rows" => {
-                    if rows_seen {
-                        return Err(serde::de::Error::duplicate_field("rows"));
-                    }
-                    map.next_value_seed(RowsSeed { scan: self.scan })?;
-                    rows_seen = true;
-                }
-                _ => {
-                    if !extra_fields.insert(key) {
-                        return Err(serde::de::Error::custom("duplicate ledger field"));
-                    }
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-        if !rows_seen {
-            return Err(serde::de::Error::missing_field("rows"));
-        }
-        self.scan.current = matches!((schema_current, manifest_current), (Some(true), Some(true)));
-        Ok(())
-    }
-}
-
-struct RowsSeed<'a, 'b> {
-    scan: &'a mut LedgerScan<'b>,
-}
-
-impl<'de> serde::de::DeserializeSeed<'de> for RowsSeed<'_, '_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_seq(RowsVisitor { scan: self.scan })
-    }
-}
-
-struct RowsVisitor<'a, 'b> {
-    scan: &'a mut LedgerScan<'b>,
-}
-
-impl<'de> Visitor<'de> for RowsVisitor<'_, '_> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("ledger rows")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let mut ids = HashSet::new();
-        let mut fields = HashSet::new();
-        while let Some(row) = seq.next_element_seed(RowSeed {
-            fields: &mut fields,
-        })? {
-            let catalog = row.id.split_once(':').map_or("", |value| value.0);
-            let selected = self.scan.catalogs.contains(catalog);
-            self.scan.matched += usize::from(selected);
-            if selected && row.state != "PASS" {
-                let public = !matches!(
-                    row.public_surface.as_deref(),
-                    Some("internal-harness" | "proposal-stage" | "non-public")
-                );
-                let exact_exclusion = matches!(
-                    row.state.as_str(),
-                    "INAPPLICABLE_LANGUAGE_SERVICE"
-                        | "INAPPLICABLE_OUT_OF_SCOPE_HOST_FEATURE"
-                        | "INAPPLICABLE_V8_INTERNAL"
-                );
-                if exact_exclusion && public {
-                    self.scan
-                        .failures
-                        .push(CompletionFailure::PublicReachabilityExclusion {
-                            obligation: row.id.clone(),
-                            state: row.state,
-                        });
-                } else if !exact_exclusion {
-                    self.scan.failures.push(CompletionFailure::NonPassTerminal {
-                        obligation: row.id.clone(),
-                        state: row.state,
-                    });
-                }
-            }
-            if !ids.insert(row.id) {
-                return Err(serde::de::Error::custom("duplicate ledger row id"));
-            }
-        }
-        Ok(())
-    }
-}
-
-fn ledger_is_missing(root: &Path) -> bool {
-    let mut path = root.to_owned();
-    for part in Path::new(COMPLETENESS_LEDGER_PATH) {
-        path.push(part);
-        match path.symlink_metadata() {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return false,
-            Err(error) => return error.kind() == io::ErrorKind::NotFound,
-        }
-    }
-    false
-}
-
-fn verify_obligations(
-    root: &Path,
-    scope: &CompletionScope,
-    leaves: &[&Leaf],
-    failures: &mut Vec<CompletionFailure>,
-) -> Result<usize, CompletionError> {
-    let catalogs: BTreeSet<String> = leaves
-        .iter()
-        .flat_map(|leaf| leaf.catalogs.iter().cloned())
-        .collect();
-    if catalogs.is_empty() {
-        return Ok(0);
-    }
-    let file = match ownership::open_artifact(root, COMPLETENESS_LEDGER_PATH) {
-        Ok(file) => file,
-        Err(_) if ledger_is_missing(root) => {
-            failures.push(CompletionFailure::MissingReceipt {
-                id: "completeness-ledger".into(),
-            });
-            return Ok(0);
-        }
-        Err(error) => {
-            failures.push(CompletionFailure::CheckFailed {
-                id: "completeness-ledger".into(),
-                reason: error.to_string(),
-            });
-            return Ok(0);
-        }
-    };
-    let manifest_path = root.join("verification/manifest.lock.json");
-    let manifest = fs::read(&manifest_path).map_err(|source| CompletionError::Io {
-        path: manifest_path,
-        source,
-    })?;
-    let independent_failures = failures.len();
-    let mut scan = LedgerScan {
-        catalogs: &catalogs,
-        failures,
-        expected_manifest: sha256_hex(&manifest),
-        current: false,
-        matched: 0,
-    };
-    let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
-    let result = deserializer
-        .deserialize_map(LedgerVisitor { scan: &mut scan })
-        .and_then(|()| deserializer.end());
-    if let Err(error) = result {
-        scan.failures.truncate(independent_failures);
-        scan.failures.push(CompletionFailure::CheckFailed {
-            id: "completeness-ledger".into(),
-            reason: format!("{}: {error}", root.join(COMPLETENESS_LEDGER_PATH).display()),
-        });
-        return Ok(0);
-    }
-    if !scan.current {
-        scan.failures.push(CompletionFailure::StaleEvidence {
-            id: "completeness-ledger".into(),
-        });
-    }
-    if scan.matched == 0 {
-        let (CompletionScope::Leaf(id) | CompletionScope::Cluster(id) | CompletionScope::Root(id)) =
-            scope;
-        scan.failures
-            .push(CompletionFailure::MissingReceipt { id: id.clone() });
-    }
-    Ok(scan.matched)
 }
 
 fn canonical_program(p: &Program) -> String {
@@ -737,11 +496,13 @@ fn replace_atomically(path: &Path, bytes: &[u8]) -> Result<(), CompletionError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::sha256_hex;
     use std::sync::atomic::{AtomicU64, Ordering};
     mod assignments;
     mod generated;
     mod hierarchy;
     mod ownership;
+    mod selected_catalog;
 
     struct Scratch(PathBuf);
     impl Scratch {
@@ -881,11 +642,40 @@ mod tests {
     }
 
     #[test]
-    fn exact_non_public_exclusion_is_eligible() {
+    fn fabricated_pass_ledger_without_inventory_is_not_completion() {
+        let fixture = fixture("PASS", None);
+        let report = verify_completion(&fixture.0, &CompletionScope::Leaf("B1.1".into())).unwrap();
+        assert!(!report.is_pass(), "{:?}", report.failures);
+        assert_eq!(report.checked_obligations, 0, "{:?}", report.failures);
+        assert_eq!(
+            report
+                .failures
+                .iter()
+                .filter(|failure| matches!(
+                    failure,
+                    CompletionFailure::CheckFailed { id, reason }
+                        if id.as_str() == "completeness-ledger"
+                            && !reason.trim().is_empty()
+                ))
+                .count(),
+            1,
+            "{:?}",
+            report.failures
+        );
+    }
+
+    #[test]
+    fn fabricated_non_public_exclusion_on_public_row_is_rejected() {
         let fixture = fixture("INAPPLICABLE_OUT_OF_SCOPE_HOST_FEATURE", Some("non-public"));
         let report = verify_completion(&fixture.0, &CompletionScope::Leaf("B1.1".into())).unwrap();
-        assert!(report.is_pass(), "{:?}", report.failures);
-        assert_eq!(report.checked_obligations, 1);
+        assert!(!report.is_pass(), "{:?}", report.failures);
+        assert_eq!(
+            report.failures,
+            [CompletionFailure::PublicReachabilityExclusion {
+                obligation: TS_OBLIGATION.into(),
+                state: "INAPPLICABLE_OUT_OF_SCOPE_HOST_FEATURE".into(),
+            }]
+        );
     }
 
     #[test]

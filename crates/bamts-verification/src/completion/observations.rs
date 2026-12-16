@@ -3,6 +3,7 @@ use std::{collections::BTreeSet, env, fs::File, io::Read, path::Path, time::Dura
 use serde::Deserialize;
 use sha2::{Digest, Sha256, digest::Output};
 
+use super::obligations::Selection;
 use super::{CompletionFailure, assignments::OBSERVED_CHECKS, ownership::open_artifact};
 use crate::{
     ErrorCode, Result, VerificationError,
@@ -271,12 +272,18 @@ fn verify_check(
     })
 }
 
+struct Required<'a> {
+    checks: &'a BTreeSet<&'a str>,
+    ledger: Option<&'a Selection>,
+}
+
 fn verify_capture(
     root: &Path,
     capture: &Capture,
-    checks: &BTreeSet<&str>,
+    required: Required<'_>,
     failures: &mut Vec<CompletionFailure>,
 ) -> Result<()> {
+    let checks = required.checks;
     let release = checks.contains(INDEX);
     let selected = OBSERVED_CHECKS
         .into_iter()
@@ -285,6 +292,8 @@ fn verify_capture(
     let mut verified = Vec::with_capacity(ids.len());
     if release {
         ids.extend(index::catalog_ids().map(str::to_owned));
+    } else if let Some(ledger) = required.ledger {
+        ids.extend(ledger.catalogs.keys().cloned());
     }
     let bindings = current_run_bindings(root, &ids).map_err(|error| {
         invalid(format!(
@@ -311,8 +320,25 @@ fn verify_capture(
             }),
         }
     }
-    if release {
-        index::verify(root, capture, &verified, &bindings)?;
+    if let Some(ledger) = required.ledger {
+        if ledger.manifest_sha256 != capture.manifest_sha256
+            || ledger.source_ledger_sha256 != capture.source_ledger_sha256
+        {
+            return Err(invalid(
+                "source pins or catalog changed after reading the ledger",
+            ));
+        }
+        let session = index::Verification {
+            root,
+            capture,
+            bindings: &bindings,
+            ledger,
+        };
+        session.verify_index(release.then_some(verified.as_slice()))?;
+    } else if release {
+        return Err(invalid(
+            "release index is missing the complete ledger projection",
+        ));
     }
     if source_revision(root)? != capture.source_sha {
         return Err(invalid(
@@ -322,7 +348,25 @@ fn verify_capture(
     Ok(())
 }
 
-pub(super) fn verify(root: &Path, checks: &BTreeSet<&str>, failures: &mut Vec<CompletionFailure>) {
+pub(super) fn verify(
+    root: &Path,
+    checks: &BTreeSet<&str>,
+    ledger: Option<&Selection>,
+    failures: &mut Vec<CompletionFailure>,
+) -> bool {
+    if checks.is_empty()
+        && let Some(selection) = ledger
+        && matches!(release_index_kind(root), Ok(None))
+    {
+        failures.extend(
+            selection
+                .catalogs
+                .keys()
+                .cloned()
+                .map(|id| CompletionFailure::MissingReceipt { id }),
+        );
+        return false;
+    }
     let has_index = checks.contains(INDEX)
         && match release_index_kind(root) {
             Ok(Some(kind)) if kind.is_file() => true,
@@ -336,7 +380,7 @@ pub(super) fn verify(root: &Path, checks: &BTreeSet<&str>, failures: &mut Vec<Co
             }
         };
     let result = match Capture::assigned(root) {
-        Ok(Some(capture)) => verify_capture(root, &capture, checks, failures),
+        Ok(Some(capture)) => verify_capture(root, &capture, Required { checks, ledger }, failures),
         Ok(None) => {
             failures.extend(
                 checks
@@ -348,7 +392,16 @@ pub(super) fn verify(root: &Path, checks: &BTreeSet<&str>, failures: &mut Vec<Co
             if has_index {
                 failures.push(CompletionFailure::StaleEvidence { id: "F3.2".into() });
             }
-            return;
+            if let Some(ledger) = ledger {
+                failures.extend(
+                    ledger
+                        .catalogs
+                        .keys()
+                        .cloned()
+                        .map(|id| CompletionFailure::MissingReceipt { id }),
+                );
+            }
+            return false;
         }
         Err(error) => Err(error),
     };
@@ -360,5 +413,7 @@ pub(super) fn verify(root: &Path, checks: &BTreeSet<&str>, failures: &mut Vec<Co
             id: "capture".into(),
             reason: error.to_string(),
         });
+        return false;
     }
+    true
 }

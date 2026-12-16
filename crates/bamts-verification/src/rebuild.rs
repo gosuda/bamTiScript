@@ -41,7 +41,7 @@ use crate::{
     catalog::extract_catalog_cells,
     classification::{ClassificationState, LockedPolicy, NonPassState, load_assignments},
     evidence::{EvidenceReader, EvidenceRow, RunBinding, TerminalState},
-    ledger_wiring::FORMAL_CATALOGS,
+    ledger_wiring::{self, FORMAL_CATALOGS},
     schema::{
         MANIFEST_PATH, VerificationManifest, load_sources, parse_json, read_bytes, sha256_hex,
         validate_manifest,
@@ -349,6 +349,7 @@ pub struct ObligationIndex {
     rows: BTreeMap<String, String>,
     /// Sparse, keyed by row id, holding only non-PASS bound policies.
     policies: BTreeMap<String, LockedPolicy>,
+    proofs: BTreeMap<&'static str, String>,
 }
 
 /// A lane cell as one string.  Key tokens cannot contain NUL, so this is injective.
@@ -404,7 +405,100 @@ impl ObligationIndex {
             slots,
             rows,
             policies: BTreeMap::new(),
+            proofs: BTreeMap::new(),
         })
+    }
+
+    fn bind_formal_proofs(&mut self, root: &Path) -> Result<()> {
+        let current = ledger_wiring::current_named_digests(root)?;
+        for catalog in FORMAL_CATALOGS {
+            let required = ledger_wiring::required_gates(catalog)?;
+            let digest = ledger_wiring::bound_proof_digest(&required, &current)?;
+            self.proofs.insert(catalog, digest);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_selection(
+        root: &Path,
+        ids: &BTreeSet<String>,
+        catalogs: &BTreeMap<String, Vec<String>>,
+    ) -> Result<Self> {
+        let mut index = Self::from_row_ids(ids)?;
+        if FORMAL_CATALOGS.iter().any(|&id| catalogs.contains_key(id)) {
+            index.bind_formal_proofs(root)?;
+        }
+        for (catalog, identifiers) in catalogs {
+            if FORMAL_CATALOGS.contains(&catalog.as_str()) {
+                continue;
+            }
+            let policies = crate::classification::catalog_policies(root, catalog, identifiers)?;
+            for (id, policy) in policies {
+                let row_id = format!("{catalog}:{id}");
+                if !index.slots.contains_key(&row_id) {
+                    return Err(VerificationError::new(
+                        ErrorCode::SetMismatch,
+                        format!("policy names unknown row `{row_id}`"),
+                    ));
+                }
+                index.policies.insert(row_id, policy);
+            }
+        }
+        Ok(index)
+    }
+
+    pub(crate) fn verify_exclusions(
+        &self,
+        rows: &BTreeMap<String, (String, LedgerProse)>,
+    ) -> Result<()> {
+        if let Some(id) = self.policies.keys().find(|id| !rows.contains_key(*id)) {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!("missing ledger exclusion `{id}`"),
+            ));
+        }
+        for (id, (state, prose)) in rows {
+            let policy = self.policies.get(id).ok_or_else(|| {
+                VerificationError::new(
+                    ErrorCode::SetMismatch,
+                    format!("undeclared ledger exclusion `{id}`"),
+                )
+            })?;
+            if policy.state.as_str() != state
+                || policy.citation != prose.citation
+                || policy.owner != prose.owner
+                || policy.reason != prose.reason
+                || policy.matcher != prose.matcher
+            {
+                return Err(VerificationError::new(
+                    ErrorCode::Transition,
+                    format!("unbound ledger exclusion `{id}`"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_observation(&self, row: &EvidenceRow) -> Result<()> {
+        let (id, slot) = self.resolve(row.key()).ok_or_else(|| {
+            VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!("undeclared observation `{}`", row.key()),
+            )
+        })?;
+        if let Some(reason) = admit(self, id, slot, row) {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!("observation `{id}`: {reason}"),
+            ));
+        }
+        if !row.state().is_pass() && !self.policies.contains_key(id) {
+            return Err(VerificationError::new(
+                ErrorCode::Transition,
+                format!("observation `{id}` lacks a current exclusion"),
+            ));
+        }
+        Ok(())
     }
 
     /// The manifest row a receipt key proves, if it proves one.
@@ -643,6 +737,7 @@ fn load_projection_inputs(root: &Path) -> Result<(ObligationIndex, String)> {
     let manifest: VerificationManifest = parse_json(&manifest_path, &manifest_bytes)?;
     let row_ids = validate_manifest(&manifest, &manifest_path, &source_ledger_sha256, &sources)?;
     let mut index = ObligationIndex::from_row_ids(&row_ids)?;
+    index.bind_formal_proofs(root)?;
 
     let mut universes = BTreeMap::new();
     for catalog in [
@@ -875,7 +970,7 @@ fn record_outcome(
         });
         return;
     };
-    let reason = admit(slot, index.policies.get(row_id), row);
+    let reason = admit(index, row_id, slot, row);
     let recorded = outcomes.entry(row_id.to_owned()).or_default();
     match recorded.entry(row.key().mode()) {
         Entry::Vacant(slot) => {
@@ -894,8 +989,9 @@ fn record_outcome(
 }
 
 fn admit(
+    index: &ObligationIndex,
+    row_id: &str,
     slot: &ObligationSlot,
-    policy: Option<&LockedPolicy>,
     row: &EvidenceRow,
 ) -> Option<RejectionReason> {
     let key = row.key();
@@ -936,7 +1032,7 @@ fn admit(
     if rejection.is_some() {
         return rejection;
     }
-    if let Some(policy) = policy
+    if let Some(policy) = index.policies.get(row_id)
         && !policy.accepts(row)
     {
         return Some(RejectionReason::StaleBinding {
@@ -945,6 +1041,18 @@ fn admit(
     }
     if !state.is_pass() {
         return None;
+    }
+    if FORMAL_CATALOGS.contains(&slot.catalog.as_str())
+        && (index
+            .proofs
+            .get(slot.catalog.as_str())
+            .is_none_or(|proof| artifacts.get(ledger_wiring::PROOF_OBSERVABLE) != Some(proof))
+            || row.argv() != ledger_wiring::FORMAL_AUDIT_ARGV
+            || !row.detail().is_empty())
+    {
+        return Some(RejectionReason::StaleBinding {
+            field: "proof".into(),
+        });
     }
     observables
         .iter()
@@ -2146,7 +2254,7 @@ mod tests {
         ("formal-redex", "control::x::z"),
     ];
 
-    fn formal_proof_rows() -> Vec<EvidenceRow> {
+    fn formal_proof_rows(root: &Path) -> Vec<EvidenceRow> {
         use crate::{
             Gate,
             ledger_wiring::{
@@ -2183,6 +2291,7 @@ mod tests {
             catalogs,
         })
         .expect("formal universe");
+        use crate::ledger_wiring::{digest_named_artifact, named_proof_artifact};
         let mut current = BTreeMap::new();
         let receipts = Gate::FORMAL_ORDER.map(|gate| {
             let keys = universe
@@ -2194,7 +2303,15 @@ mod tests {
                 })
                 .map(|row| row.key().clone())
                 .collect();
-            let digest = sha256_hex(gate_label(gate).as_bytes());
+            let artifact = root.join(named_proof_artifact(gate).expect("named artifact"));
+            let file = if gate == Gate::G5 {
+                artifact.join("control.rkt")
+            } else {
+                artifact
+            };
+            fs::create_dir_all(file.parent().unwrap()).expect("proof directory");
+            fs::write(&file, gate_label(gate)).expect("named artifact");
+            let digest = digest_named_artifact(root, gate).expect("artifact digest");
             let receipt = FormalAuditReceipt::new(gate, 1, digest.clone(), keys).expect("gate");
             current.insert(receipt.artifact().to_owned(), digest);
             receipt
@@ -2204,7 +2321,19 @@ mod tests {
     }
 
     fn project_formal_rows(root: &Path, rows: &[EvidenceRow]) -> RebuildReport {
-        let index = multi_index(&FORMAL_CASES);
+        let ids = FORMAL_CASES
+            .iter()
+            .map(|(catalog, case)| format!("{catalog}:{case}"))
+            .collect();
+        let mut catalogs = BTreeMap::<String, Vec<String>>::new();
+        for (catalog, case) in FORMAL_CASES {
+            catalogs
+                .entry(catalog.into())
+                .or_default()
+                .push(case.into());
+        }
+        let index =
+            ObligationIndex::for_selection(root, &ids, &catalogs).expect("named proof inputs");
         let expected = BTreeMap::from([
             ("formal-lean".to_owned(), run_binding(DIGEST, DIGEST)),
             ("formal-quint".to_owned(), run_binding(OTHER, DIGEST)),
@@ -2235,7 +2364,7 @@ mod tests {
             state: String,
         }
         let root = scratch("formal-pass");
-        let rows = formal_proof_rows();
+        let rows = formal_proof_rows(&root);
         assert_eq!(rows.len(), FORMAL_CASES.len());
         for (row, (catalog, case)) in rows.iter().zip(FORMAL_CASES) {
             let key = ObligationKey::new(
@@ -2263,9 +2392,62 @@ mod tests {
     }
 
     #[test]
+    fn each_formal_proof_must_bind_its_own_gates_before_publication() {
+        use crate::{Gate, ledger_wiring::named_proof_artifact};
+        let root = scratch("changed-proofs");
+        let rows = formal_proof_rows(&root);
+        let accepted = project_formal_rows(&root, &rows);
+        assert!(accepted.is_clean(), "{:?}", accepted.rejections);
+        let previous = fs::read(&accepted.ledger_path).expect("prior proof ledger");
+        let mut changed = rows.clone();
+        for (n, row) in rows.iter().enumerate() {
+            changed[n] = EvidenceRow::new(
+                row.key().clone(),
+                row.argv().to_vec(),
+                WorkingDirectoryPolicy::RepositoryRoot,
+                row.observables().clone(),
+                BTreeMap::from([("proof".into(), OTHER.into())]),
+                TerminalState::Pass,
+                0,
+                "",
+            )
+            .expect("well-formed stale proof");
+            let report = project_formal_rows(&root, &changed);
+            assert_eq!(
+                report.rejections,
+                [RebuildRejection {
+                    row_id: format!("{}:{}", row.key().catalog(), row.key().case()),
+                    reason: RejectionReason::StaleBinding {
+                        field: "proof".into()
+                    },
+                }]
+            );
+            assert_eq!(fs::read(&accepted.ledger_path).unwrap(), previous);
+            changed[n].clone_from(row);
+        }
+        fs::write(
+            root.join(named_proof_artifact(Gate::G3).unwrap()),
+            "changed assumptions",
+        )
+        .unwrap();
+        let stale = project_formal_rows(&root, &rows);
+        assert_eq!(
+            stale.rejections,
+            [RebuildRejection {
+                row_id: "formal-lean:Bamti/Abi.lean::Abi::layout".into(),
+                reason: RejectionReason::StaleBinding {
+                    field: "proof".into()
+                },
+            }]
+        );
+        assert_eq!(fs::read(&accepted.ledger_path).unwrap(), previous);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn missing_formal_proof_rejects_only_its_full_key() {
         let root = scratch("formal-missing");
-        let mut rows = formal_proof_rows();
+        let mut rows = formal_proof_rows(&root);
         rows.retain(|row| row.key().case() != CONTROL);
         let report = project_formal_rows(&root, &rows);
         assert_eq!(
@@ -2284,7 +2466,7 @@ mod tests {
     #[test]
     fn formal_proof_pass_rejects_split_keys_wrong_modes_platforms_and_observables() {
         let root = scratch("formal-forged");
-        let mut rows = formal_proof_rows();
+        let mut rows = formal_proof_rows(&root);
         let control = rows
             .iter()
             .position(|row| row.key().case() == CONTROL)
