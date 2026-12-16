@@ -1751,8 +1751,13 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn holder_is_live(leader: &str, holder: &str, deadline: Instant) -> bool {
         let runner_and_holder = format!("{},{holder}", std::process::id());
+        let select_pids = if cfg!(target_os = "linux") {
+            "-q"
+        } else {
+            "-p"
+        };
         let mut child = Command::new("/bin/ps")
-            .args(["-p", &runner_and_holder])
+            .args([select_pids, &runner_and_holder])
             .args(["-o", "pid=", "-o", "pgid=", "-o", "state="])
             .stdout(Stdio::piped())
             .spawn()
