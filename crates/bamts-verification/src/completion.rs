@@ -25,7 +25,7 @@ use crate::{
 mod assignments;
 mod hierarchy;
 mod obligations;
-mod observations;
+pub(crate) mod observations;
 mod ownership;
 
 const PROGRAM_PATH: &str = "verification/completion-program.toml";

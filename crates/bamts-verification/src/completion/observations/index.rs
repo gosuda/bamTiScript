@@ -86,7 +86,7 @@ fn producer(runner: SuiteRunner) -> Option<&'static str> {
     }
 }
 
-fn require_adapter(base: &Path, runner: SuiteRunner) -> Result<()> {
+pub(super) fn require_adapter(base: &Path, runner: SuiteRunner) -> Result<()> {
     let name = format!(
         "BAMTS_SUITE_{}_ADAPTER",
         runner.as_str().to_ascii_uppercase()
@@ -100,6 +100,25 @@ fn require_adapter(base: &Path, runner: SuiteRunner) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+pub(super) fn require_primary(root: &Path, host: &str) -> Result<std::path::PathBuf> {
+    if host != PRIMARY || bamts_platform::host_triple() != PRIMARY {
+        return Err(invalid(format!(
+            "catalog evidence requires primary host `{PRIMARY}`"
+        )));
+    }
+    let base = root
+        .canonicalize()
+        .map_err(|error| schema::io_error(root, error))?;
+    let harness =
+        env::current_exe().map_err(|error| schema::io_error(Path::new(VERIFIER), error))?;
+    if harness != base.join(VERIFIER) {
+        return Err(invalid(format!(
+            "catalog verification requires `{VERIFIER}`"
+        )));
+    }
+    Ok(base)
 }
 
 impl Receipt {
@@ -197,22 +216,7 @@ impl Verification<'_> {
     }
 
     pub(super) fn verify_index(&self, checks: Option<&[Artifact]>) -> Result<()> {
-        if self.capture.host != PRIMARY || bamts_platform::host_triple() != PRIMARY {
-            return Err(invalid(format!(
-                "catalog evidence requires primary host `{PRIMARY}`"
-            )));
-        }
-        let base = self
-            .root
-            .canonicalize()
-            .map_err(|error| schema::io_error(self.root, error))?;
-        let harness =
-            env::current_exe().map_err(|error| schema::io_error(Path::new(VERIFIER), error))?;
-        if harness != base.join(VERIFIER) {
-            return Err(invalid(format!(
-                "catalog verification requires `{VERIFIER}`"
-            )));
-        }
+        let base = require_primary(self.root, &self.capture.host)?;
         for (_, runner) in self.lanes() {
             require_adapter(&base, runner)?;
         }

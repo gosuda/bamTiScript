@@ -69,7 +69,7 @@ fn invalid(detail: impl Into<String>) -> VerificationError {
     VerificationError::new(ErrorCode::SetMismatch, detail)
 }
 
-fn source_revision(root: &Path) -> Result<String> {
+pub(crate) fn source_revision(root: &Path) -> Result<String> {
     let outcome = CorpusProcessBoundary.invoke(&ProcessInvocation {
         program: "git".into(),
         argv: ["rev-parse", "--verify", "HEAD"].map(Into::into).into(),
@@ -146,6 +146,13 @@ pub(super) fn assigned_bh1_compiler(root: &Path) -> Result<crate::perf::Scorecar
     performance::candidate_compiler(root, &capture, &capture.directory())
 }
 
+fn runtime(binding: &RunBinding) -> String {
+    format!(
+        "node-{NODE_VERSION_OUTPUT};rust-{}",
+        binding.toolchain().rustc_version()
+    )
+}
+
 fn expected_execution(
     capture: &Capture,
     job: &str,
@@ -158,11 +165,45 @@ fn expected_execution(
         &capture.source_sha,
         job,
         &capture.host,
-        format!(
-            "node-{NODE_VERSION_OUTPUT};rust-{}",
-            binding.toolchain().rustc_version()
-        ),
+        runtime(binding),
     )
+}
+
+pub(crate) fn formal_execution(
+    root: &Path,
+    binding: &RunBinding,
+) -> Result<(ExecutionBinding, std::path::PathBuf)> {
+    use crate::{ledger_wiring::FORMAL_CATALOGS, suite::completion::resolve_runner};
+    for catalog in FORMAL_CATALOGS {
+        index::require_adapter(root, resolve_runner(catalog, "")?)?;
+    }
+    if let Some(capture) = Capture::assigned(root)? {
+        index::require_primary(root, &capture.host)?;
+        return Ok((
+            expected_execution(&capture, "formal", binding)?,
+            Path::new(&capture.directory()).join("formal"),
+        ));
+    }
+    let source = source_revision(root)?;
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| invalid(format!("cannot identify local formal run: {error}")))?;
+    let run = format!("local-{}-{}", std::process::id(), epoch.as_nanos());
+    let execution = ExecutionBinding::new(
+        "bamts-verification",
+        &run,
+        1,
+        &source,
+        "formal",
+        bamts_platform::host_triple(),
+        runtime(binding),
+    )?;
+    Ok((
+        execution,
+        Path::new("target/evidence-local/formal")
+            .join(source)
+            .join(run),
+    ))
 }
 
 fn raw_file_digest(mut file: File, relative: &str) -> Result<Output<Sha256>> {

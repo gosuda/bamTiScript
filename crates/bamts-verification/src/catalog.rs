@@ -740,7 +740,7 @@ fn generate_manifest(root: &Path) -> Result<VerificationManifest> {
     Ok(manifest)
 }
 
-fn load_local_catalog_inputs(root: &Path) -> Result<Vec<Catalog>> {
+pub(crate) fn load_local_catalog_inputs(root: &Path) -> Result<Vec<Catalog>> {
     let path = root.join(CATALOG_INPUTS_PATH);
     let bytes = fs::read(&path).map_err(|error| io_error(&path, &error))?;
     reject_duplicate_json_keys(&path, &bytes)?;

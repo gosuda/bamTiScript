@@ -1,3 +1,4 @@
+use crate::corpus::{OracleLimits, OracleOutcome};
 use crate::{ErrorCode, Gate, GateReport, Result, VerificationError};
 use quint_connect::{Config as DriverConfig, Driver, State, Step};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -8,8 +9,11 @@ use std::{
     ffi::OsString,
     fs,
     path::{Component, Path, PathBuf},
-    process::Command,
+    time::Duration,
 };
+
+#[cfg(test)]
+use std::process::Command;
 
 const QUINT_VERSION: &str = "0.32.0";
 const QUINT_ARCHIVE_DIGEST: &str =
@@ -17,6 +21,12 @@ const QUINT_ARCHIVE_DIGEST: &str =
 const ITF_FORMAT_DESCRIPTION: &str = "https://apalache-mc.org/docs/adr/015adr-trace.html";
 const MBT_ACTION: &str = "mbt::actionTaken";
 const MBT_PICKS: &str = "mbt::nondetPicks";
+const CANARY_REPLAY_FLAG: &str = "--formal-canary-replay";
+const CANARY_REPLAY_FAULTY_FLAG: &str = "--formal-canary-replay-faulty";
+const CANARY_TIMEOUT: Duration = Duration::from_secs(60);
+const QUINT_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+const CANARY_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const QUINT_VERSION_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,7 +133,7 @@ pub fn audit_formal_artifacts(root: &Path, gates: &[Gate]) -> Result<Vec<GateRep
 
 pub fn qualify_replay_canary(root: &Path) -> Result<()> {
     let launcher_dir = local_quint_bin_dir(root)?;
-    let path = prepend_path(&launcher_dir)?;
+    let environment = canary_environment(prepend_path(&launcher_dir)?)?;
     let executable = env::current_exe().map_err(|error| {
         VerificationError::new(
             ErrorCode::Io,
@@ -131,22 +141,22 @@ pub fn qualify_replay_canary(root: &Path) -> Result<()> {
         )
     })?;
 
-    let correct = run_canary_child(&executable, root, &path, false)?;
-    if !correct.status.success() {
+    let correct = run_canary_child(&executable, root, &environment, CANARY_REPLAY_FLAG)?;
+    if !is_complete(&correct) || correct.exit_code != Some(0) {
         return Err(VerificationError::new(
             ErrorCode::Replay,
-            format!(
-                "correct replay canary failed: {}",
-                child_output(&correct.stdout, &correct.stderr)
-            ),
+            format!("correct replay canary failed: {}", failure_detail(&correct)),
         ));
     }
 
-    let faulty = run_canary_child(&executable, root, &path, true)?;
-    if faulty.status.success() {
+    let faulty = run_canary_child(&executable, root, &environment, CANARY_REPLAY_FAULTY_FLAG)?;
+    if !is_complete(&faulty) || faulty.exit_code != Some(1) {
         return Err(VerificationError::new(
             ErrorCode::Replay,
-            "faulty replay canary unexpectedly succeeded",
+            format!(
+                "faulty replay canary did not exit 1: {}",
+                failure_detail(&faulty)
+            ),
         ));
     }
     let faulty_output = child_output(&faulty.stdout, &faulty.stderr);
@@ -1036,52 +1046,108 @@ fn preflight_local_quint(root: &Path) -> Result<()> {
     }
 
     let launcher = local_quint_launcher(root)?;
-    let output = Command::new(&launcher)
-        .arg("--version")
-        .output()
-        .map_err(|error| {
-            VerificationError::new(
-                ErrorCode::ToolMissing,
-                format!(
-                    "cannot execute local Quint launcher {}: {error}",
-                    launcher.display()
-                ),
-            )
-        })?;
-    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != QUINT_VERSION {
+    let environment = tool_environment()?;
+    let limits = OracleLimits {
+        timeout: QUINT_VERSION_TIMEOUT,
+        max_output_bytes: QUINT_VERSION_MAX_OUTPUT_BYTES,
+    };
+    let output = crate::corpus::run_process(
+        "local Quint launcher",
+        &launcher,
+        root,
+        &environment,
+        &[OsString::from("--version")],
+        &limits,
+    )?;
+    if !is_complete(&output)
+        || output.exit_code != Some(0)
+        || String::from_utf8_lossy(&output.stdout).trim() != QUINT_VERSION
+    {
         return Err(VerificationError::new(
             ErrorCode::ToolFailed,
             format!(
                 "local Quint launcher did not report {QUINT_VERSION}: {}",
-                child_output(&output.stdout, &output.stderr)
+                failure_detail(&output)
             ),
         ));
     }
     Ok(())
 }
 
+pub(crate) fn tool_environment() -> Result<Vec<(String, String)>> {
+    let mut environment = crate::corpus::normalized_env();
+    for key in [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "TMPDIR",
+        "ELAN_HOME",
+        "QUINT_HOME",
+        "PLTUSERHOME",
+    ] {
+        if let Some(value) = env::var_os(key) {
+            let value = value.into_string().map_err(|_| {
+                VerificationError::new(
+                    ErrorCode::Schema,
+                    format!("non-UTF-8 tool environment: {key}"),
+                )
+            })?;
+            environment.push((key.to_owned(), value));
+        }
+    }
+    Ok(environment)
+}
+
+fn canary_environment(path: OsString) -> Result<Vec<(String, String)>> {
+    let mut environment = tool_environment()?;
+    let path = path.into_string().map_err(|_| {
+        VerificationError::new(
+            ErrorCode::Schema,
+            "controlled PATH for Quint is not valid UTF-8",
+        )
+    })?;
+    if let Some(entry) = environment.iter_mut().find(|(key, _)| key == "PATH") {
+        entry.1 = path;
+    } else {
+        environment.push(("PATH".to_owned(), path));
+    }
+    Ok(environment)
+}
+
+fn failure_detail(output: &OracleOutcome) -> String {
+    format!(
+        "exit={:?} signal={:?} timeout={} truncated={}: {}",
+        output.exit_code,
+        output.signal,
+        output.timed_out,
+        output.stdout_truncated || output.stderr_truncated,
+        child_output(&output.stdout, &output.stderr)
+    )
+}
+
+fn is_complete(output: &OracleOutcome) -> bool {
+    output.is_reliable() && output.signal.is_none() && !output.stderr_truncated
+}
+
 fn run_canary_child(
     executable: &Path,
     root: &Path,
-    path: &OsString,
-    faulty: bool,
-) -> Result<std::process::Output> {
-    let flag = if faulty {
-        "--formal-canary-replay-faulty"
-    } else {
-        "--formal-canary-replay"
+    environment: &[(String, String)],
+    flag: &str,
+) -> Result<OracleOutcome> {
+    let limits = OracleLimits {
+        timeout: CANARY_TIMEOUT,
+        max_output_bytes: CANARY_MAX_OUTPUT_BYTES,
     };
-    Command::new(executable)
-        .arg(flag)
-        .current_dir(root)
-        .env("PATH", path)
-        .output()
-        .map_err(|error| {
-            VerificationError::new(
-                ErrorCode::Io,
-                format!("cannot spawn replay canary child: {error}"),
-            )
-        })
+    crate::corpus::run_process(
+        "replay canary child",
+        executable,
+        root,
+        environment,
+        &[OsString::from(flag)],
+        &limits,
+    )
 }
 
 fn local_quint_bin_dir(root: &Path) -> Result<PathBuf> {

@@ -649,7 +649,7 @@ checks = ["native-execution"]
 [[leaf]]
 id = "F1.1"
 cluster = "F1"
-owns = ["formal/ledger_wiring.rs"]
+owns = ["formal/ledger_wiring.rs", "crates/bamts-verification/src/formal_gates.rs", "crates/bamts-verification/src/formal_gates/", "crates/bamts-verification/src/formal_bridge.rs"]
 catalogs = ["formal-lean", "formal-quint", "formal-redex"]
 checks = []
 

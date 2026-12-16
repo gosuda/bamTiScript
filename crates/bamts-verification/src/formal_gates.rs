@@ -3,8 +3,7 @@ use std::{
     env, fmt, fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
-    process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{
@@ -27,42 +26,37 @@ const OUTPUT_PREVIEW_LIMIT: usize = 4096;
 const EXPECTED_LIVENESS_WITNESSES: usize = 2;
 const STANDARD_LEAN_ASSUMPTIONS: [&str; 3] = ["Classical.choice", "Quot.sound", "propext"];
 
-/// Audits the executable formal gates owned by this module.
-///
-/// The caller may present a dependency-closed gate set in display order.  This
-/// function executes the requested gates in [`Gate::FORMAL_ORDER`] and returns
-/// reports in that execution order.  G0 and G6 deliberately belong to their
-/// separate owners.
+use crate::corpus::{self, OracleLimits, OracleOutcome};
+
+mod capture;
+mod controls;
+mod correspondence;
+mod inventory;
+mod lean;
+mod redex;
+mod simulation;
+
+pub use capture::capture_formal_evidence;
+
 pub fn audit_formal_gates(root: &Path, gates: &[Gate]) -> Result<Vec<GateReport>> {
-    audit_formal_gates_with_tools(root, gates, &ToolOverrides::default())
-}
-
-fn audit_formal_gates_with_tools(
-    root: &Path,
-    gates: &[Gate],
-    overrides: &ToolOverrides,
-) -> Result<Vec<GateReport>> {
     let ordered = ordered_requested_gates(gates)?;
-    let mut reports = Vec::with_capacity(ordered.len());
-
-    for gate in ordered {
-        let checks = match gate {
-            Gate::G1 => audit_g1(root, overrides)?,
-            Gate::G2 => audit_g2(root, overrides)?,
-            Gate::G3 => audit_g3(root, overrides)?,
-            Gate::G4 => audit_g4(root)?,
-            Gate::G5 => audit_g5(root, overrides)?,
-            Gate::G0 | Gate::G6 => {
-                return Err(VerificationError::new(
-                    ErrorCode::Usage,
-                    "formal_gates only owns G1 through G5",
-                ));
-            }
-        };
-        reports.push(GateReport { gate, checks });
+    if ordered == [Gate::G1] {
+        return Ok(vec![GateReport {
+            gate: Gate::G1,
+            checks: audit_g1(root)?,
+        }]);
     }
-
-    Ok(reports)
+    let inventory = inventory::Inventory::read(root)?;
+    ordered
+        .into_iter()
+        .map(|gate| {
+            let receipt = inventory.execute(root, gate)?;
+            Ok(GateReport {
+                gate,
+                checks: receipt.checks(),
+            })
+        })
+        .collect()
 }
 
 fn ordered_requested_gates(gates: &[Gate]) -> Result<Vec<Gate>> {
@@ -121,7 +115,7 @@ fn ordered_requested_gates(gates: &[Gate]) -> Result<Vec<Gate>> {
         .collect())
 }
 
-fn audit_g1(root: &Path, overrides: &ToolOverrides) -> Result<usize> {
+fn audit_g1(root: &Path) -> Result<usize> {
     let quint_models = collect_sources(&root.join("formal/quint"), "qnt", true)?;
     if quint_models.is_empty() {
         return Err(schema_error(root, "formal/quint contains no Quint models"));
@@ -134,8 +128,16 @@ fn audit_g1(root: &Path, overrides: &ToolOverrides) -> Result<usize> {
         ));
     }
 
-    let quint = quint_launcher(root, overrides)?;
-    let mut checks = 0usize;
+    let quint = quint_launcher(root)?;
+    let node = find_path_tool("node")?;
+    let version = run_tool(root, &node, &["--version".into()], "formal Node runtime")?;
+    if version.stdout.trim_ascii() != corpus::NODE_VERSION_OUTPUT.as_bytes() {
+        return Err(VerificationError::new(
+            ErrorCode::ToolFailed,
+            format!("formal audit requires Node {}", corpus::NODE_VERSION_OUTPUT),
+        ));
+    }
+    let mut checks = 1usize;
     let version = run_tool(root, &quint, &["--version".into()], "local Quint version")?;
     if String::from_utf8_lossy(&version.stdout).trim() != QUINT_VERSION {
         return Err(VerificationError::new(
@@ -160,7 +162,7 @@ fn audit_g1(root: &Path, overrides: &ToolOverrides) -> Result<usize> {
         increment(&mut checks)?;
     }
 
-    let (raco, racket) = racket_tools(overrides)?;
+    let (raco, racket) = racket_tools()?;
     verify_racket_pin(root, &racket)?;
     increment(&mut checks)?;
     for source in redex_sources {
@@ -175,191 +177,23 @@ fn audit_g1(root: &Path, overrides: &ToolOverrides) -> Result<usize> {
     }
 
     let lean_root = rooted_directory(root, "formal/lean")?;
-    let lake = lake_tool(overrides)?;
-    run_tool(&lean_root, &lake, &["build".into()], "lake build")?;
-    increment(&mut checks)?;
-    Ok(checks)
-}
-
-fn audit_g2(root: &Path, overrides: &ToolOverrides) -> Result<usize> {
-    let manifest = read_quint_runs(root)?;
-    let models = load_quint_models(root)?;
-    validate_quint_runs(root, &manifest, &models)?;
-    let quint = quint_launcher(root, overrides)?;
-    let mut checks = 0usize;
-
-    for run in &manifest.runs {
-        let model = rooted_qnt_path(root, &run.model)?;
-        let mut arguments = vec![
-            "run".into(),
-            root_relative(root, &model)?.into_os_string(),
-            "--main".into(),
-            run.main_module.clone().into(),
-            "--init".into(),
-            run.init.clone().into(),
-            "--step".into(),
-            run.step.clone().into(),
-            "--backend".into(),
-            "rust".into(),
-            "--n-threads".into(),
-            "1".into(),
-            "--max-steps".into(),
-            run.max_steps.to_string().into(),
-            "--max-samples".into(),
-            run.max_samples.to_string().into(),
-            "--seed".into(),
-            run.seed.clone().into(),
-            "--invariants".into(),
-        ];
-        arguments.extend(run.invariants.iter().cloned().map(Into::into));
-        run_tool(
-            root,
-            &quint,
-            &arguments,
-            &format!("Quint safety simulation {}", run.model),
-        )?;
-        increment(&mut checks)?;
-
-        if let Some(witness) = &run.liveness_witness {
-            let arguments = vec![
-                "run".into(),
-                root_relative(root, &model)?.into_os_string(),
-                "--main".into(),
-                run.main_module.clone().into(),
-                "--init".into(),
-                run.init.clone().into(),
-                "--step".into(),
-                run.step.clone().into(),
-                "--backend".into(),
-                "rust".into(),
-                "--n-threads".into(),
-                "1".into(),
-                "--max-steps".into(),
-                witness.max_steps.to_string().into(),
-                "--max-samples".into(),
-                witness.max_samples.to_string().into(),
-                "--seed".into(),
-                witness.seed.clone().into(),
-                "--witnesses".into(),
-                witness.name.clone().into(),
-            ];
-            let output = run_tool(
-                root,
-                &quint,
-                &arguments,
-                &format!("Quint liveness witness {}::{}", run.model, witness.name),
-            )?;
-            validate_quint_liveness_output(&output, witness)?;
-            increment(&mut checks)?;
-        }
-    }
-
-    for (model, source) in &models {
-        if source.runs.is_empty() {
-            continue;
-        }
-        let path = rooted_qnt_path(root, model)?;
-        run_tool(
-            root,
-            &quint,
-            &[
-                "test".into(),
-                root_relative(root, &path)?.into_os_string(),
-                "--backend".into(),
-                "rust".into(),
-            ],
-            &format!("Quint test {model}"),
-        )?;
-        increment(&mut checks)?;
-    }
-
-    Ok(checks)
-}
-
-fn audit_g3(root: &Path, overrides: &ToolOverrides) -> Result<usize> {
-    let catalog = formal_catalog(root, "formal-lean")?;
-    let assumptions = read_lean_assumptions(root)?;
-    let theorems = validate_lean_assumptions(root, &catalog, &assumptions)?;
-
-    let lean_root = rooted_directory(root, "formal/lean")?;
-    let lake = lake_tool(overrides)?;
-    let mut checks = 0usize;
-    run_tool(&lean_root, &lake, &["build".into()], "lake build for G3")?;
-    increment(&mut checks)?;
-
-    let temp = LeanAxiomInput::create(&lean_root, &theorems)?;
+    let lake = find_path_tool("lake")?;
     let output = run_tool(
         &lean_root,
         &lake,
-        &[
-            "env".into(),
-            "lean".into(),
-            temp.path().as_os_str().to_os_string(),
-        ],
-        "lake env lean axiom audit",
+        &["env".into(), "lean".into(), "--version".into()],
+        "formal Lean version",
     )?;
-    increment(&mut checks)?;
-    let observed = parse_lean_axioms(&output, &theorems)?;
-    let allowed = string_set(&STANDARD_LEAN_ASSUMPTIONS);
-    let mut union = BTreeSet::new();
-    for (name, axioms) in observed {
-        if !axioms.is_subset(&allowed) {
-            return Err(VerificationError::new(
-                ErrorCode::Schema,
-                format!("Lean theorem {name} has an unexpected kernel assumption"),
-            ));
-        }
-        union.extend(axioms);
-        increment(&mut checks)?;
-    }
-    if union != allowed {
+    if !output.stdout.starts_with(b"Lean (version 4.32.1,") {
         return Err(VerificationError::new(
-            ErrorCode::Schema,
-            "Lean axiom audit did not observe exactly the approved kernel assumption set",
+            ErrorCode::ToolFailed,
+            "formal audit requires Lean 4.32.1",
         ));
     }
+    increment(&mut checks)?;
+    run_tool(&lean_root, &lake, &["build".into()], "lake build")?;
+    increment(&mut checks)?;
     Ok(checks)
-}
-
-fn audit_g4(root: &Path) -> Result<usize> {
-    let mut checks = audit_forbidden_material(root)?;
-
-    let quint_catalog = formal_catalog(root, "formal-quint")?;
-    let lean_catalog = formal_catalog(root, "formal-lean")?;
-    let redex_catalog = formal_catalog(root, "formal-redex")?;
-    checks = checked_add(
-        checks,
-        validate_quint_catalog_authority(root, &quint_catalog)?,
-    )?;
-    checks = checked_add(
-        checks,
-        validate_lean_catalog_authority(root, &lean_catalog)?,
-    )?;
-    checks = checked_add(
-        checks,
-        validate_redex_catalog_authority(root, &redex_catalog)?,
-    )?;
-    checks = checked_add(checks, validate_quint_controls(root, &quint_catalog)?)?;
-    Ok(checks)
-}
-
-fn audit_g5(root: &Path, overrides: &ToolOverrides) -> Result<usize> {
-    let (raco, racket) = racket_tools(overrides)?;
-    verify_racket_pin(root, &racket)?;
-    run_tool(
-        root,
-        &raco,
-        &[
-            "test".into(),
-            "--process".into(),
-            "--check-stderr".into(),
-            "--timeout".into(),
-            "120".into(),
-            "formal/redex".into(),
-        ],
-        "raco test formal/redex",
-    )?;
-    Ok(2)
 }
 
 fn validate_quint_controls(root: &Path, catalog: &FormalCatalog) -> Result<usize> {
@@ -687,7 +521,7 @@ fn validate_simulated_catalog_coverage(
     runs: &QuintRunsDocument,
     catalog: &FormalCatalog,
     liveness: &BTreeMap<String, LivenessBinding>,
-) -> Result<()> {
+) -> Result<BTreeMap<String, String>> {
     let mut identifiers_by_name = BTreeMap::new();
     for identifier in &catalog.identifiers {
         let (_, name) = split_catalog_identifier(identifier, "qnt")?;
@@ -711,7 +545,12 @@ fn validate_simulated_catalog_coverage(
                     format!("runs.json invariant {invariant} is not in the formal-Quint catalog"),
                 )
             })?;
-            simulated.insert(identifier.clone());
+            if !simulated.insert(identifier.clone()) {
+                return Err(VerificationError::new(
+                    ErrorCode::Duplicate,
+                    format!("duplicate simulation coverage for {identifier}"),
+                ));
+            }
         }
     }
     simulated.extend(liveness.keys().cloned());
@@ -719,7 +558,8 @@ fn validate_simulated_catalog_coverage(
         "simulated Quint properties",
         &catalog.identifiers,
         &simulated,
-    )
+    )?;
+    Ok(identifiers_by_name)
 }
 
 fn validate_quint_catalog_authority(root: &Path, catalog: &FormalCatalog) -> Result<usize> {
@@ -1053,6 +893,9 @@ fn validate_lean_assumptions(
     let mut theorems = Vec::with_capacity(assumptions.public_theorems.len());
     for theorem in &assumptions.public_theorems {
         validate_relative_path(&theorem.file, "lean theorem file", &path)?;
+        for component in theorem.name.split('.') {
+            require_identifier(component, "qualified theorem component", &path)?;
+        }
         let short = theorem
             .name
             .rsplit_once('.')
@@ -1064,7 +907,6 @@ fn validate_lean_assumptions(
                     format!("Lean theorem name {} is not qualified", theorem.name),
                 )
             })?;
-        require_identifier(short, "Lean theorem", &path)?;
         let key = (theorem.file.clone(), short.to_owned());
         if actual.insert(key.clone(), theorem.name.clone()).is_some() {
             return Err(VerificationError::new(
@@ -1083,6 +925,7 @@ fn validate_lean_assumptions(
             ));
         }
         theorems.push(LeanTheorem {
+            id: format!("{}::{short}", theorem.file),
             full_name: theorem.name.clone(),
         });
     }
@@ -1132,7 +975,7 @@ fn lean_source_digest(root: &Path, declared_files: &BTreeSet<String>) -> Result<
 }
 
 fn parse_lean_axioms(
-    output: &Output,
+    output: &OracleOutcome,
     theorems: &[LeanTheorem],
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let expected: BTreeSet<_> = theorems
@@ -1151,9 +994,7 @@ fn parse_lean_axioms(
                 .trim()
                 .trim_matches(|character| character == '\'' || character == '`')
                 .trim();
-            if expected.contains(name)
-                && observed.insert(name.to_owned(), BTreeSet::new()).is_some()
-            {
+            if observed.insert(name.to_owned(), BTreeSet::new()).is_some() {
                 return Err(VerificationError::new(
                     ErrorCode::Duplicate,
                     format!("Lean axiom audit emitted duplicate result for {name}"),
@@ -1168,9 +1009,6 @@ fn parse_lean_axioms(
             .trim()
             .trim_matches(|character| character == '\'' || character == '`')
             .trim();
-        if !expected.contains(name) {
-            continue;
-        }
         let list = right.trim();
         let list = list
             .strip_prefix('[')
@@ -1354,95 +1192,6 @@ fn read_normal_witnesses(root: &Path) -> Result<NormalWitnessDocument> {
 
 fn read_lean_assumptions(root: &Path) -> Result<LeanAssumptions> {
     read_strict_json(&root.join(LEAN_ASSUMPTIONS_PATH))
-}
-
-fn formal_catalog(root: &Path, wanted: &str) -> Result<FormalCatalog> {
-    let path = root.join(MANIFEST_PATH);
-    let value = parse_strict_json(&path)?;
-    let object = json_object(&value, &path, "verification manifest")?;
-    let catalogs = json_array(
-        required_json(object, "catalogs", &path)?,
-        &path,
-        "verification manifest catalogs",
-    )?;
-    let mut found = None;
-    for catalog in catalogs {
-        let catalog_object = json_object(catalog, &path, "catalog")?;
-        let id = json_string(
-            required_json(catalog_object, "id", &path)?,
-            &path,
-            "catalog id",
-        )?;
-        if id != wanted {
-            continue;
-        }
-        if found.is_some() {
-            return Err(VerificationError::new(
-                ErrorCode::Duplicate,
-                format!("duplicate catalog {wanted}"),
-            ));
-        }
-        let identifier_count = json_u64(
-            required_json(catalog_object, "identifier_count", &path)?,
-            &path,
-            "catalog identifier_count",
-        )?;
-        let identifiers = json_array(
-            required_json(catalog_object, "identifiers", &path)?,
-            &path,
-            "catalog identifiers",
-        )?
-        .iter()
-        .map(|value| json_string(value, &path, "catalog identifier"))
-        .collect::<Result<Vec<_>>>()?;
-        let actual: BTreeSet<_> = identifiers.iter().cloned().collect();
-        if actual.len() != identifiers.len() {
-            return Err(VerificationError::new(
-                ErrorCode::Duplicate,
-                format!("catalog {wanted} has duplicate identifiers"),
-            ));
-        }
-        if usize::try_from(identifier_count).ok() != Some(identifiers.len()) {
-            return Err(schema_error(
-                &path,
-                format!("catalog {wanted} identifier_count does not match identifiers"),
-            ));
-        }
-        let extractor = json_object(
-            required_json(catalog_object, "extractor", &path)?,
-            &path,
-            "catalog extractor",
-        )?;
-        let files = json_array(
-            required_json(extractor, "declared_files", &path)?,
-            &path,
-            "catalog declared_files",
-        )?
-        .iter()
-        .map(|value| json_string(value, &path, "catalog declared file"))
-        .collect::<Result<Vec<_>>>()?;
-        let declared_files: BTreeSet<_> = files.iter().cloned().collect();
-        if declared_files.len() != files.len() {
-            return Err(VerificationError::new(
-                ErrorCode::Duplicate,
-                format!("catalog {wanted} has duplicate declared files"),
-            ));
-        }
-        for file in &declared_files {
-            validate_relative_path(file, "catalog declared file", &path)?;
-        }
-        let redex_controls = if wanted == "formal-redex" {
-            Some(parse_redex_controls(extractor, &path)?)
-        } else {
-            None
-        };
-        found = Some(FormalCatalog {
-            identifiers: actual,
-            declared_files,
-            redex_controls,
-        });
-    }
-    found.ok_or_else(|| schema_error(&path, format!("missing catalog {wanted}")))
 }
 
 fn parse_redex_controls(
@@ -1735,10 +1484,7 @@ fn quoted_label_count(source: &str, wanted: &str) -> usize {
     source.matches(&needle).count()
 }
 
-fn quint_launcher(root: &Path, overrides: &ToolOverrides) -> Result<PathBuf> {
-    if let Some(path) = &overrides.quint {
-        return require_tool_file(path, "Quint launcher");
-    }
+fn quint_launcher(root: &Path) -> Result<PathBuf> {
     let launcher = root
         .join("formal/quint/node_modules/.bin")
         .join(if cfg!(windows) { "quint.cmd" } else { "quint" });
@@ -1760,35 +1506,20 @@ fn quint_launcher(root: &Path, overrides: &ToolOverrides) -> Result<PathBuf> {
     Ok(launcher)
 }
 
-fn racket_tools(overrides: &ToolOverrides) -> Result<(PathBuf, PathBuf)> {
-    let raco = match &overrides.raco {
-        Some(path) => require_tool_file(path, "raco")?,
-        None => find_path_tool("raco")?,
-    };
-    let racket = match &overrides.racket {
-        Some(path) => require_tool_file(path, "racket")?,
-        None => {
-            let directory = raco.parent().ok_or_else(|| {
-                VerificationError::new(ErrorCode::ToolMissing, "raco has no executable directory")
-            })?;
-            require_tool_file(
-                &directory.join(if cfg!(windows) {
-                    "racket.exe"
-                } else {
-                    "racket"
-                }),
-                "racket sibling of raco",
-            )?
-        }
-    };
+fn racket_tools() -> Result<(PathBuf, PathBuf)> {
+    let raco = find_path_tool("raco")?;
+    let directory = raco.parent().ok_or_else(|| {
+        VerificationError::new(ErrorCode::ToolMissing, "raco has no executable directory")
+    })?;
+    let racket = require_tool_file(
+        &directory.join(if cfg!(windows) {
+            "racket.exe"
+        } else {
+            "racket"
+        }),
+        "racket sibling of raco",
+    )?;
     Ok((raco, racket))
-}
-
-fn lake_tool(overrides: &ToolOverrides) -> Result<PathBuf> {
-    match &overrides.lake {
-        Some(path) => require_tool_file(path, "lake"),
-        None => find_path_tool("lake"),
-    }
 }
 
 fn verify_racket_pin(root: &Path, racket: &Path) -> Result<()> {
@@ -1847,34 +1578,36 @@ fn run_tool(
     tool: &Path,
     arguments: &[std::ffi::OsString],
     label: &str,
-) -> Result<Output> {
-    let output = Command::new(tool)
-        .args(arguments)
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| {
-            let code = if error.kind() == ErrorKind::NotFound {
-                ErrorCode::ToolMissing
-            } else {
-                ErrorCode::ToolFailed
-            };
-            VerificationError::new(code, format!("cannot run {label}: {error}"))
-        })?;
-    if output.status.success() {
-        Ok(output)
-    } else {
-        Err(VerificationError::new(
-            ErrorCode::ToolFailed,
-            format!(
-                "{label} exited {}: {}",
-                output.status,
-                bounded_child_output(&output)
-            ),
-        ))
+) -> Result<OracleOutcome> {
+    let environment = crate::formal_bridge::tool_environment()?;
+    let timeout = match arguments.first().and_then(|value| value.to_str()) {
+        Some("build") => Duration::from_secs(600),
+        Some("test") if arguments.iter().any(|arg| arg == "--process") => Duration::from_secs(300),
+        Some("--version") => Duration::from_secs(10),
+        _ => Duration::from_secs(60),
+    };
+    let limits = OracleLimits {
+        timeout,
+        max_output_bytes: 8 * 1024 * 1024,
+    };
+    let output = corpus::run_process(label, tool, cwd, &environment, arguments, &limits)?;
+    if output.is_reliable() && !output.stderr_truncated && output.exit_code == Some(0) {
+        return Ok(output);
     }
+    Err(VerificationError::new(
+        ErrorCode::ToolFailed,
+        format!(
+            "{label} exit={:?} signal={:?} timeout={} truncated={}: {}",
+            output.exit_code,
+            output.signal,
+            output.timed_out,
+            output.stdout_truncated || output.stderr_truncated,
+            bounded_child_output(&output)
+        ),
+    ))
 }
 
-fn validate_quint_liveness_output(output: &Output, witness: &LivenessWitness) -> Result<()> {
+fn validate_quint_liveness_output(output: &OracleOutcome, witness: &LivenessWitness) -> Result<()> {
     let stdout = std::str::from_utf8(&output.stdout).map_err(|error| {
         VerificationError::new(
             ErrorCode::ToolFailed,
@@ -1986,7 +1719,7 @@ fn quint_witness_percentage(witnessed: u64, explored: u64) -> Result<String> {
     Ok(format!("{}.{:02}%", hundredths / 100, hundredths % 100))
 }
 
-fn bounded_child_output(output: &Output) -> String {
+fn bounded_child_output(output: &OracleOutcome) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     let combined = match (stdout.is_empty(), stderr.is_empty()) {
@@ -2277,12 +2010,6 @@ fn json_string(value: &Value, path: &Path, context: &str) -> Result<String> {
         .ok_or_else(|| schema_error(path, format!("{context} must be a string")))
 }
 
-fn json_u64(value: &Value, path: &Path, context: &str) -> Result<u64> {
-    value
-        .as_u64()
-        .ok_or_else(|| schema_error(path, format!("{context} must be an unsigned integer")))
-}
-
 fn required_json<'a>(
     object: &'a serde_json::Map<String, Value>,
     key: &str,
@@ -2401,14 +2128,6 @@ impl<'de> Deserialize<'de> for StrictJson {
     }
 }
 
-#[derive(Default)]
-struct ToolOverrides {
-    quint: Option<PathBuf>,
-    raco: Option<PathBuf>,
-    racket: Option<PathBuf>,
-    lake: Option<PathBuf>,
-}
-
 struct FormalCatalog {
     identifiers: BTreeSet<String>,
     declared_files: BTreeSet<String>,
@@ -2445,6 +2164,7 @@ struct LivenessBinding {
 }
 
 struct LeanTheorem {
+    id: String,
     full_name: String,
 }
 

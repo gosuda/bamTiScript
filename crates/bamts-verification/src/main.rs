@@ -18,11 +18,8 @@ use bamts_verification::{
     },
     diagnostic_catalog::{self, DIAGNOSTIC_SOURCE},
     evidence::{ExecutionBinding, PublishMode},
-    formal_bridge::{
-        LaneStatus, audit_formal_artifacts, qualify_replay_canary, ready_lane_records,
-        run_replay_canary_child,
-    },
-    formal_gates::audit_formal_gates,
+    formal_bridge::run_replay_canary_child,
+    formal_gates::{audit_formal_gates, capture_formal_evidence},
     ledger::verify_ledger_g0,
     rebuild::{RebuildMode, discover_receipts, rebuild_ledger},
     shard::ShardSpec,
@@ -817,31 +814,21 @@ fn verify_g0(root: &Path) -> Result<()> {
 }
 
 fn audit_formal(root: &Path, gates: &[Gate]) -> Result<()> {
-    let formal_gates: Vec<_> = gates
-        .iter()
-        .copied()
-        .filter(|gate| *gate != Gate::G6)
-        .collect();
-    let reports = audit_formal_gates(root, &formal_gates)?;
-    let checks = ordered_report_checks(reports, &formal_gates)?;
-
+    let (reports, files) = if gates == Gate::FORMAL_ORDER {
+        capture_formal_evidence(root)?
+    } else {
+        (audit_formal_gates(root, gates)?, Vec::new())
+    };
+    let checks = ordered_report_checks(reports, gates)?;
     let mut output = String::new();
-    for (gate, checks) in formal_gates.iter().zip(checks) {
-        append_pass_line(&mut output, *gate, checks);
+    for (gate, count) in gates.iter().zip(checks) {
+        append_pass_line(&mut output, *gate, count);
     }
-
-    if gates.last() == Some(&Gate::G6) {
-        let reports = audit_formal_artifacts(root, &[Gate::G6])?;
-        let checks = ordered_report_checks(reports, &[Gate::G6])?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                VerificationError::new(ErrorCode::Schema, "G6 audit omitted its report")
-            })?;
-        qualify_replay_canary(root)?;
-        append_g6_ready(&mut output, checks)?;
+    for path in files {
+        output.push_str("FORMAL EVIDENCE ");
+        output.push_str(&path.display().to_string());
+        output.push('\n');
     }
-
     emit(&output)
 }
 fn verify_completion_command(root: &Path, scope: &CompletionScope) -> Result<()> {
@@ -1018,45 +1005,6 @@ fn append_pass_line(output: &mut String, gate: Gate, checks: usize) {
     output.push_str(" PASS checks=");
     output.push_str(&checks.to_string());
     output.push('\n');
-}
-
-fn append_g6_ready(output: &mut String, checks: usize) -> Result<()> {
-    let mut lanes = ready_lane_records();
-    if lanes.len() != 6 {
-        return Err(VerificationError::new(
-            ErrorCode::Schema,
-            format!(
-                "G6 READY registry contains {} lanes instead of 6",
-                lanes.len()
-            ),
-        ));
-    }
-    if lanes.iter().any(|lane| lane.status != LaneStatus::Ready) {
-        return Err(VerificationError::new(
-            ErrorCode::Schema,
-            "G6 READY registry contains a non-READY lane",
-        ));
-    }
-
-    lanes.sort_by(|left, right| left.lane.cmp(right.lane));
-    if lanes.windows(2).any(|pair| pair[0].lane == pair[1].lane) {
-        return Err(VerificationError::new(
-            ErrorCode::Schema,
-            "G6 READY registry contains duplicate lane names",
-        ));
-    }
-
-    output.push_str("G6 READY lanes=6 checks=");
-    output.push_str(&checks.to_string());
-    output.push('\n');
-    for lane in lanes {
-        output.push_str("G6 READY lane=");
-        output.push_str(lane.lane);
-        output.push_str(" model=");
-        output.push_str(lane.formal_model);
-        output.push('\n');
-    }
-    Ok(())
 }
 
 fn emit(output: &str) -> Result<()> {
