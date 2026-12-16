@@ -6,6 +6,7 @@
 
 mod ci;
 pub mod completion;
+mod fourslash;
 mod runner;
 mod snapshot;
 pub use self::ci::{

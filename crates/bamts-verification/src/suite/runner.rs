@@ -955,10 +955,9 @@ pub fn observe_compiler_lane(
             format!("compiler lane does not bind mode `{}`", key.mode().as_str()),
         );
     }
-    if compiler_snapshot_input(key.case()).is_none() {
+    let Some(snapshot_input) = compiler_snapshot_input(key.case()) else {
         return project_trace_lane(snapshot, ctx, request, key);
-    }
-    let snapshot_input = compiler_snapshot_input(key.case()).unwrap_or_default();
+    };
     let Some((variant, observable)) = split_configuration(key.configuration()) else {
         return CompilerLaneObservation::blocking(
             snapshot_input,
@@ -1035,6 +1034,17 @@ pub fn observe_compiler_lane(
             format!("case `{snapshot_input}` has no configuration `{variant}`"),
         );
     };
+    if catalog::is_fourslash_input(snapshot_input) {
+        let check = super::fourslash::observe(snapshot_input, text, kind);
+        return bind_compiler_observation(
+            snapshot_input,
+            variant,
+            observable,
+            configuration.options.clone(),
+            declared,
+            check,
+        );
+    }
     if !configuration.observables.contains(&kind) {
         return CompilerLaneObservation::blocking(
             snapshot_input,

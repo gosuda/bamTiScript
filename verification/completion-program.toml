@@ -61,7 +61,7 @@ checks = ["authority"]
 [[leaf]]
 id = "A2.6"
 cluster = "A2"
-owns = ["crates/bamts-verification/src/rebuild.rs", "crates/bamts-verification/src/completion.rs", "crates/bamts-verification/src/completion/", "crates/bamts-verification/src/suite/completion.rs", "verification/completion-program.toml"]
+owns = ["crates/bamts-verification/src/rebuild.rs", "crates/bamts-verification/src/completion.rs", "crates/bamts-verification/src/completion/", "crates/bamts-verification/src/suite/completion.rs", "crates/bamts-verification/src/suite/fourslash.rs", "crates/bamts-verification/src/suite/fourslash/", "verification/completion-program.toml"]
 catalogs = []
 checks = ["authority"]
 

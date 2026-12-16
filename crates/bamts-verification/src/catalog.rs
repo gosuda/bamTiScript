@@ -1038,7 +1038,7 @@ fn extract_fourslash_tree(
     cells: &mut Vec<CatalogCell>,
 ) -> Result<()> {
     for relative in walk_files(root, relative_dir, is_ts_file, false)? {
-        if path_file_name(&relative) == Some("fourslash.ts") {
+        if !is_fourslash_input(&relative) {
             continue;
         }
         let source = read_text(&root.join(&relative))?;
@@ -1076,13 +1076,18 @@ fn push_configuration_cells(
     Ok(())
 }
 
-fn push_fourslash_cells(
-    cells: &mut Vec<CatalogCell>,
-    authority: &str,
-    case: &str,
-    source: String,
-) -> Result<()> {
-    let configurations = parse_case_configuration(&source)?;
+pub(crate) fn is_fourslash_input(path: &str) -> bool {
+    path.rsplit_once('/').is_some_and(|(dir, name)| {
+        matches!(
+            dir,
+            "tests/cases/fourslash" | "tests/cases/fourslash/server"
+        ) && name != "fourslash.ts"
+            && !name.contains(['\\', ':', '\0'])
+            && is_ts_file(name)
+    })
+}
+
+pub(crate) fn parse_fourslash(source: String) -> Result<SourceFile> {
     let text = SourceText::new(source)
         .map_err(|error| VerificationError::new(ErrorCode::Schema, error.to_string()))?;
     let parsed = parser::parse(scanner::scan(
@@ -1100,11 +1105,22 @@ fn push_fourslash_cells(
             ),
         ));
     }
+    Ok(parsed.into_product())
+}
+
+fn push_fourslash_cells(
+    cells: &mut Vec<CatalogCell>,
+    authority: &str,
+    case: &str,
+    source: String,
+) -> Result<()> {
+    let configurations = parse_case_configuration(&source)?;
+    let parsed = parse_fourslash(source)?;
     let mut calls = FourslashCalls {
-        file: parsed.product(),
+        file: &parsed,
         facets: BTreeMap::new(),
     };
-    if let ControlFlow::Break(range) = visit_source_file(parsed.product(), &mut calls) {
+    if let ControlFlow::Break(range) = visit_source_file(&parsed, &mut calls) {
         return Err(VerificationError::new(
             ErrorCode::Schema,
             format!("unresolved fourslash operation at {range:?}"),
@@ -1135,7 +1151,7 @@ struct FourslashCalls<'a> {
     facets: BTreeMap<ObservableKind, PublicSurface>,
 }
 
-fn runtime_expression(mut expr: &Expr) -> &Expression {
+pub(crate) fn runtime_expression(mut expr: &Expr) -> &Expression {
     loop {
         expr = match expr.data() {
             Expression::Parenthesized(inner) => inner,
@@ -1209,7 +1225,7 @@ impl<'ast> Visitor<'ast> for FourslashCalls<'ast> {
     }
 }
 
-fn public_operation(name: &str) -> Option<(ObservableKind, PublicSurface)> {
+pub(crate) fn public_operation(name: &str) -> Option<(ObservableKind, PublicSurface)> {
     use ObservableKind::{Diagnostics, JavaScript, Symbols, Types};
     use PublicSurface::{CompilerApi, LanguageServiceApi};
 
@@ -1267,10 +1283,12 @@ fn public_operation(name: &str) -> Option<(ObservableKind, PublicSurface)> {
     })
 }
 
+pub(crate) const LINE_TERMINATORS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
+
 fn parse_directives(source: &str) -> Result<(BTreeMap<String, String>, Vec<String>)> {
     let mut options = BTreeMap::new();
     let mut virtual_files = Vec::new();
-    for raw_line in source.split(['\r', '\n']) {
+    for raw_line in source.split(LINE_TERMINATORS) {
         let line = raw_line.trim();
         let Some(directive) = parse_directive_line(line) else {
             continue;

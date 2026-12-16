@@ -169,6 +169,7 @@ pub fn classify_logical_path(logical_path: &str) -> Result<PathClassification> {
         let partition = match rest.split('/').next().unwrap_or("") {
             "compiler" => Partition::Compiler,
             "conformance" => Partition::Conformance,
+            "fourslash" if crate::catalog::is_fourslash_input(logical_path) => Partition::Fourslash,
             "project" => Partition::Project,
             "projects" => Partition::Projects,
             "transpile" => Partition::Transpile,
@@ -1071,18 +1072,14 @@ pub fn materialize_from_extracted(
 }
 
 pub(crate) fn compiler_snapshot_input(case: &str) -> Option<&str> {
-    let (input, partition) = if let Some(input) = case.strip_prefix("compiler/") {
-        (input, "tests/cases/compiler/")
-    } else {
-        (
-            case.strip_prefix("conformance/")?,
-            "tests/cases/conformance/",
-        )
+    let (runner, input) = case.split_once('/')?;
+    let matches = match runner {
+        "compiler" => input.starts_with("tests/cases/compiler/"),
+        "conformance" => input.starts_with("tests/cases/conformance/"),
+        "fourslash" => crate::catalog::is_fourslash_input(input),
+        _ => false,
     };
-    if !input.starts_with(partition) || !is_safe_logical_path(input) {
-        return None;
-    }
-    Some(input)
+    (matches && is_safe_logical_path(input)).then_some(input)
 }
 
 pub(crate) fn is_safe_logical_path(path: &str) -> bool {

@@ -65,6 +65,15 @@ pub(super) fn select(
         reusable: runner != "transpile",
     };
     let bytes = read_file(&inputs.authority, input)?;
+    if runner == "fourslash" {
+        inputs.compare(input, AssetKind::CaseInput, &bytes)?;
+        if inputs.reusable {
+            return Ok(Selection::Reuse);
+        }
+        return Err(mismatch(format!(
+            "historical fourslash input `{input}` has no identical 7.0.2 assertion"
+        )));
+    }
     let source = decode_case_source(&bytes);
     if runner == "project" {
         let fixture = parse_json(Path::new(input), source.as_bytes())?;
@@ -100,6 +109,7 @@ fn case_path<'a>(case: &'a str, variant: &str, kind: ObservableKind) -> Result<(
         "compiler" | "conformance" => {
             compiler_snapshot_input(case).is_some() && is_ts_source(input)
         }
+        "fourslash" => crate::catalog::is_fourslash_input(input),
         "transpile" => input.starts_with("tests/cases/transpile/") && is_transpile_file(input),
         "project" => {
             input
