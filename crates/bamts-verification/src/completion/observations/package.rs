@@ -111,7 +111,13 @@ pub(super) fn verify(commands: &mut Commands<'_>, name: &str) -> Result<()> {
         let bytes = commands.output(
             host,
             &format!("./unstable/{subpath}"),
-            &["node", "--test", "--test-reporter=tap", &file],
+            &[
+                "node",
+                "--test",
+                "--test-isolation=none",
+                "--test-reporter=tap",
+                &file,
+            ],
         )?;
         let mut pending: BTreeSet<_> = required.iter().copied().collect();
         tap(&bytes, |_, lines| {
