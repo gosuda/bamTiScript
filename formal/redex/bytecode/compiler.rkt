@@ -2,13 +2,8 @@
 
 ;;; bytecode/compiler.rkt -- compile-core: source calculus -> BC program.
 ;;;
-;;; The source calculus `e` (defined in language.rkt as part of bc-lang)
-;;; is a small expression language:
-;;;
-;;;   e ::= v | (op e e) | (let e e) | (if e e e) | (seq e e) | (handler h e)
-;;;
 ;;; compile-core compiles a closed expression `e` into a BC `prog`
-;;; `(program handler ...)`. The compilation is register-directed: the
+;;; `(program block ...)`. The compilation is register-directed: the
 ;;; result of an expression is left in r0. `let` binds into r1 (matching
 ;;; the bounded 4-register file). `if` compiles to jif/goto plus two
 ;;; hoisted handlers (h2 then, h3 else). `handler` introduces a named

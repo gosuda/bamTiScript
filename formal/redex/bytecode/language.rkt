@@ -57,13 +57,15 @@
   (v ::= n b null)
   (n ::= Z O1 O17)            ;; canonical numbers: 0, 1, 17
   (b ::= true false)
-  (op ::= add sub not is-null)
+  (op ::= binary-op not)
+  (binary-op ::= add sub is-null)
   (x ::= r0 r1 r2 r3)         ;; bounded register file
   (h ::= h0 h1 h2 h3 h4 h5)   ;; explicit, finite handler-name alphabet
 
   ;; Core expressions -- the source calculus compiled by compiler.rkt.
   (e ::= v
-         (op e e)
+         (binary-op e e)
+         (not e)
          (let e e)
          (if e e e)
          (seq e e)
@@ -83,9 +85,9 @@
              (jif x h)               ;; jump if register is truthy
              (jnz x h))             ;; jump if register is non-zero
 
-  (prog ::= (program handler ...))
+  (prog ::= (program block ...))
 
-  (handler ::= (h instr ...))
+  (block ::= (h instr ...))
 
   ;; Predicate non-terminals so redex-check can bind them.
   (reg ::= r0 r1 r2 r3)
@@ -95,7 +97,7 @@
 ;;; file, handler table, feedback cell, control stack, and scheduler.
 (define-extended-language bc-extended-lang bc-lang
   (R ::= ((x v) ...))                 ;; register file, bounded by reg-count
-  (H ::= (handler ...))               ;; installed handler table
+  (H ::= (block ...))               ;; installed handler table
   (F ::= v null)                      ;; feedback cell (single-slot)
   (k ::= (frame h pc))                ;; one control frame: name + pc
   (pc ::= natural)
@@ -166,22 +168,22 @@
 ;;; -------------------------------------------------------------------------
 
 (define-metafunction bc-extended-lang
-  handler-entry : H h -> handler
-  [(handler-entry (handler_0 ... (h instr ...) handler_1 ...) h)
+  handler-entry : H h -> block
+  [(handler-entry (block_0 ... (h instr ...) block_1 ...) h)
    (h instr ...)]
-  [(handler-entry (handler ...) h) (h (halt))])
+  [(handler-entry (block ...) h) (h (halt))])
 
 (define-metafunction bc-extended-lang
   handler-body : H h -> (instr ...)
-  [(handler-body (handler_0 ... (h instr ...) handler_1 ...) h)
+  [(handler-body (block_0 ... (h instr ...) block_1 ...) h)
    (instr ...)]
-  [(handler-body (handler ...) h) ((halt))])
+  [(handler-body (block ...) h) ((halt))])
 
 ;;; Produce a handler name not equal to h_base (suffixed). Finite alphabet,
 ;;; so the result is one of h0..h5.
 (define-metafunction bc-extended-lang
   fresh-handler : H h -> h
-  [(fresh-handler (handler ...) h_base) h0])
+  [(fresh-handler (block ...) h_base) h0])
 
 ;;; -------------------------------------------------------------------------
 ;;; Instruction stream + value helpers
@@ -229,6 +231,10 @@
   [(bc-arith is-null v_0 v_1) false])
 (module+ test
   (require rackunit)
+  (check-true (redex-match? bc-lang e (term (handler h0 Z))))
+  (check-false (redex-match? bc-lang e (term ((h0) h0 Z))))
+  (check-true (redex-match? bc-lang e (term (not Z))))
+  (check-false (redex-match? bc-lang e (term (not Z O1))))
   ;; Deterministic, non-vacuous controls: each helper returns a specific,
   ;; observable result rather than merely matching a pattern.
   ;; Handlers are (h (instr) ...) -- instructions are parenthesized.
