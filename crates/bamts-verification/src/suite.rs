@@ -2838,4 +2838,71 @@ File 'tests/cases/projects/trace/util.ts' exists - use it as a name resolution r
             observation.detail
         );
     }
+
+    #[test]
+    fn fourslash_separates_invalid_requests_from_failed_assertions() {
+        let cases: [(&str, &str, FailureClass); 3] = [
+            (
+                "missingMarker",
+                "goTo.marker('absent'); verify.noErrors();",
+                FailureClass::HarnessError,
+            ),
+            (
+                "wrongCount",
+                "verify.numberOfErrorsInCurrentFile(1);",
+                FailureClass::FailBehavior,
+            ),
+            ("matching", "verify.noErrors();", FailureClass::Pass),
+        ];
+        let extracted = TestDir::new("fourslash-verdict-src");
+        let case_dir = extracted.path().join("tests/cases/fourslash");
+        fs::create_dir_all(&case_dir).unwrap();
+        for &(name, operation, _) in &cases {
+            fs::write(
+                case_dir.join(format!("{name}.ts")),
+                format!("//// const n: number = 42;\n{operation}\n"),
+            )
+            .unwrap();
+        }
+        fs::write(extracted.path().join("LICENSE"), b"Apache-2.0\n").unwrap();
+        let snap = TestDir::new("fourslash-verdict-snap");
+        materialize_from_extracted(snap.path(), extracted.path()).unwrap();
+        let verified = verify_snapshot(snap.path()).unwrap();
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ctx = CheckContext {
+            code_map: crate::facets::load_diagnostic_code_map(&repo).expect("code map"),
+            baseline_groups: crate::check_cells::baseline_groups(&verified.snapshot.index),
+        };
+        for &(name, _, expected_class) in &cases {
+            let request = compiler_lane_request(
+                &verified.snapshot,
+                TYPESCRIPT_RELEASE,
+                &format!("fourslash/tests/cases/fourslash/{name}.ts"),
+                "default#diagnostics",
+                &["diagnostics"],
+            );
+            let observation = observe_compiler_lane(&verified.snapshot, &ctx, &request);
+            assert_eq!(
+                observation.class, expected_class,
+                "{name}: {}",
+                observation.detail
+            );
+            if expected_class == FailureClass::Pass {
+                assert!(
+                    matches!(observation.lane_outcome(), LaneOutcome::Completed { .. }),
+                    "{name}: {}",
+                    observation.detail
+                );
+                assert_eq!(observation.artifacts.len(), 1, "{name}");
+                assert!(observation.artifacts.contains_key("diagnostics"), "{name}");
+            } else {
+                assert!(observation.artifacts.is_empty(), "{name}");
+                assert!(
+                    matches!(observation.lane_outcome(), LaneOutcome::BlockingFail { .. }),
+                    "{name}: {}",
+                    observation.detail
+                );
+            }
+        }
+    }
 }

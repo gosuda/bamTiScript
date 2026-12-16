@@ -29,20 +29,16 @@ pub(super) fn observe(
     facet: ObservableKind,
 ) -> CompilerCheckObservation {
     match compare(input, source, facet) {
-        Ok(bytes) => CompilerCheckObservation {
-            class: FailureClass::Pass,
-            artifact: Some(bytes),
-            detail: String::new(),
-        },
+        Ok(observation) => observation,
         Err(error) => CompilerCheckObservation {
-            class: FailureClass::FailBehavior,
+            class: FailureClass::HarnessError,
             artifact: None,
             detail: error.to_string(),
         },
     }
 }
 
-fn compare(input: &str, source: String, facet: ObservableKind) -> Result<Vec<u8>> {
+fn compare(input: &str, source: String, facet: ObservableKind) -> Result<CompilerCheckObservation> {
     let file = parse_fourslash(source)?;
     let fixture = Fixture::parse(&file, input.rsplit('/').next().unwrap_or(input))?;
     let mut script = Script {
@@ -73,12 +69,22 @@ fn compare(input: &str, source: String, facet: ObservableKind) -> Result<Vec<u8>
     let results = transport::query(&fixture.files, &script.queries)?;
     let mut replies = results.iter();
     for expected in &script.expectations {
-        expected.check(&fixture, &mut replies)?;
+        if let Some(detail) = expected.check(&fixture, &mut replies)? {
+            return Ok(CompilerCheckObservation {
+                class: FailureClass::FailBehavior,
+                artifact: None,
+                detail,
+            });
+        }
     }
     if replies.next().is_some() {
         return Err(invalid("unexpected API result"));
     }
-    serde_json::to_vec(&(&script.queries, results)).map_err(invalid)
+    Ok(CompilerCheckObservation {
+        class: FailureClass::Pass,
+        artifact: Some(serde_json::to_vec(&(&script.queries, results)).map_err(invalid)?),
+        detail: String::new(),
+    })
 }
 
 struct Script<'a> {
@@ -111,7 +117,11 @@ enum Check {
 }
 
 impl Expectation {
-    fn check(&self, fixture: &Fixture, replies: &mut std::slice::Iter<'_, Value>) -> Result<()> {
+    fn check(
+        &self,
+        fixture: &Fixture,
+        replies: &mut std::slice::Iter<'_, Value>,
+    ) -> Result<Option<String>> {
         let actual = replies
             .next()
             .ok_or_else(|| invalid("missing API result"))?;
@@ -124,21 +134,24 @@ impl Expectation {
             Check::QuickInfo => quick_info(actual)?.is_some(),
             Check::Display(display) => quick_info(actual)? == Some(display.as_str()),
             Check::Rename(name) => {
+                let symbol = actual["symbol"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid rename symbol"))?;
                 let references = replies
                     .next()
                     .ok_or_else(|| invalid("missing references"))?;
-                actual["symbol"] == *name && fixture.verify_rename(self.at, actual, references)?
+                symbol == name.as_str() && fixture.verify_rename(self.at, actual, references)?
             }
         };
         let negated = self.polarity == Polarity::Negative;
         if matched == negated {
             let polarity = if negated { "not " } else { "" };
-            return Err(invalid(format!(
+            return Ok(Some(format!(
                 "expected {polarity}{:?}, observed {actual}",
                 self.check
             )));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -208,24 +221,30 @@ impl Fixture {
             .ok_or_else(|| invalid("invalid references"))?;
         let mut changed = HashSet::new();
         for edit in edits {
-            if edit["replacement"] != "renamed" || !changed.insert(self.location(edit, name)?) {
-                return Err(invalid("wrong replacement or duplicate rename edit"));
+            let Some(replacement) = edit["replacement"].as_str() else {
+                return Err(invalid("invalid rename replacement"));
+            };
+            if replacement != "renamed" {
+                return Ok(false);
+            }
+            if !changed.insert(self.location(edit, name)?) {
+                return Ok(false);
             }
         }
         if !changed.iter().any(|&(file, span)| {
             file == at.file && span.start() <= at.offset && at.offset <= span.end()
         }) {
-            return Err(invalid("queried occurrence missing from rename"));
+            return Ok(false);
         }
         if !self.ranges.is_empty()
             && (self.ranges.len() != changed.len()
                 || self.ranges.iter().copied().collect::<HashSet<_>>() != changed)
         {
-            return Err(invalid("rename differs from the marked ranges"));
+            return Ok(false);
         }
         for item in references {
             if !changed.remove(&self.location(item, name)?) {
-                return Err(invalid("unmatched rename reference"));
+                return Ok(false);
             }
         }
         Ok(changed.is_empty())
