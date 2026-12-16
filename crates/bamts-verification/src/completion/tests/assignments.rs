@@ -224,18 +224,13 @@ fn swapping_compiler_and_package_clusters_is_invalid_even_when_product_covers_bo
 fn authority_cannot_pass_on_regular_owners_without_pinned_sources() {
     let (f, _) = valid_program();
     let scope = CompletionScope::Root("authority".into());
-    match verify_completion(&f.0, &scope) {
-        Ok(report) => {
-            assert_eq!(report.scope, scope);
-            assert!(!report.is_pass(), "{report:?}");
-        }
-        Err(CompletionError::Invalid(failures)) => assert!(!failures.is_empty()),
-        Err(CompletionError::Io { path, source }) => {
-            assert_eq!(source.kind(), io::ErrorKind::NotFound);
-            assert!(path.starts_with(&f.0), "{path:?}");
-        }
-        Err(error) => panic!("unexpected authority error: {error:?}"),
-    }
+    let report = verify_completion(&f.0, &scope).expect("valid completion program");
+    assert_eq!(report.scope, scope);
+    assert!(!report.is_pass());
+    assert!(
+        matches!(report.failures.as_slice(), [CompletionFailure::CheckFailed { id, .. }] if id == "authority"),
+        "{report:?}"
+    );
 }
 
 const NAMED_MISSING_CHECKS: [&str; 9] = [
