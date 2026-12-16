@@ -12,17 +12,17 @@ description = "Code generation (JIT/AOT) backend for BamTS"
 bamts-bytecode.workspace = true
 bamts-cancel.workspace = true
 bamts-native = { workspace = true, optional = true }
-cranelift-codegen = { version = "=0.134.2", default-features = false, features = ["std", "unwind", "all-native-arch"] }
-cranelift-frontend = "=0.134.2"
-cranelift-module = "=0.134.2"
-cranelift-object = { version = "=0.134.2", optional = true }
-cranelift-jit = { version = "=0.134.2", optional = true }
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-module.workspace = true
+cranelift-object = { workspace = true, optional = true }
+cranelift-jit = { workspace = true, optional = true }
 region = { version = "=3.0.2", optional = true }
-sha2 = { version = "=0.10.9", optional = true }
-wasmtime-internal-jit-icache-coherence = { version = "=47.0.2", optional = true }
+sha2 = { workspace = true, optional = true }
+wasmtime-internal-jit-icache-coherence = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "linux"))'.dependencies]
-libc = { version = "=0.2.189", optional = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 bamts-platform.workspace = true

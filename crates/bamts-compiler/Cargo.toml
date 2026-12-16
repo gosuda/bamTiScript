@@ -11,8 +11,9 @@ description = "TypeScript/JavaScript compiler frontend for BamTS"
 [dependencies]
 bamts-bytecode.workspace = true
 bamts-cancel.workspace = true
-sha2 = "=0.10.9"
-smallvec = "=1.15.2"
+sha2.workspace = true
+smallvec.workspace = true
+# TypeScript 7.0.2 rejects U+1C89 (TS1127); unicode-id-start 1.5.0 accepts it.
 unicode-id-start = "=1.1.2"
 
 [lints]

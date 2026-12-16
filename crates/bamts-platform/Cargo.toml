@@ -9,7 +9,7 @@ repository.workspace = true
 description = "Host facts and process observation for BamTS"
 
 [dependencies]
-libc = "=0.2.189"
+libc.workspace = true
 
 [lints.rust]
 # `unsafe_code` is downgraded from the workspace `forbid` to `deny` so that the
