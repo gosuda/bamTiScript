@@ -29,8 +29,8 @@ use std::{
 use crate::{
     ErrorCode, Result, VerificationError,
     corpus::{
-        OracleLimits, forward_host_runtime_env, normalized_env, process_exited, process_pipe_error,
-        run_process, spawn_error, termination_signal, wait_error, wait_for_process_output,
+        OracleLimits, ProcessGroup, forward_host_runtime_env, normalized_env, process_exited,
+        run_process, spawn_error, termination_signal, wait_error,
     },
     evidence::{EvidenceRow, TerminalState, WorkingDirectoryPolicy},
     shard::{ObligationKey, require_token},
@@ -749,18 +749,15 @@ impl ServingExecutor {
             .spawn()
             .map_err(|error| spawn_error(SERVING_LABEL, &self.program, &error))?;
         self.workers_started += 1;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| process_pipe_error(&mut child, SERVING_LABEL, "stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| process_pipe_error(&mut child, SERVING_LABEL, "stdout"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| process_pipe_error(&mut child, SERVING_LABEL, "stderr"))?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            ProcessGroup::Isolated.process_pipe_error(&mut child, SERVING_LABEL, "stdin")
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            ProcessGroup::Isolated.process_pipe_error(&mut child, SERVING_LABEL, "stdout")
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            ProcessGroup::Isolated.process_pipe_error(&mut child, SERVING_LABEL, "stderr")
+        })?;
         let (sender, lines) = mpsc::channel();
         let line_reader = thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -809,15 +806,7 @@ impl ServingExecutor {
             return Ok(());
         };
         let probe = match process_exited(&mut worker.child) {
-            Ok(true) => {
-                wait_for_process_output(
-                    &mut worker.child,
-                    SERVING_LABEL,
-                    worker.readers,
-                    Instant::now(),
-                )?;
-                return Ok(());
-            }
+            Ok(true) => return worker.retire(),
             Ok(false) => Ok(()),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => {
@@ -865,7 +854,19 @@ impl LaneExecutor for ServingExecutor {
             // The row of an answered request comes from its response alone.
             detail: String::new(),
         };
-        self.worker = Some(worker);
+        if matches!(
+            parse_response(result.response_body.as_deref()),
+            Ok(LaneResponse {
+                outcome: LaneOutcome::Timeout { .. },
+                ..
+            })
+        ) {
+            if let Err(error) = worker.retire() {
+                eprintln!("{error}");
+            }
+        } else {
+            self.worker = Some(worker);
+        }
         Ok(result)
     }
 }
@@ -903,6 +904,16 @@ struct ServingWorker {
 }
 
 impl ServingWorker {
+    fn retire(mut self) -> Result<()> {
+        ProcessGroup::Isolated.wait_for_process_output(
+            &mut self.child,
+            SERVING_LABEL,
+            self.readers,
+            Instant::now(),
+        )?;
+        Ok(())
+    }
+
     /// Waits for a line that `expected` accepts. Other lines are output of the
     /// work itself, which a one-request worker also prints and nobody reads.
     fn await_line(&self, expected: impl Fn(&str) -> bool, deadline: Instant) -> Heard {
@@ -948,8 +959,12 @@ impl ServingWorker {
         } else {
             deadline
         };
-        let (status, timed_out, _) =
-            wait_for_process_output(&mut self.child, SERVING_LABEL, self.readers, deadline)?;
+        let (status, timed_out, _) = ProcessGroup::Isolated.wait_for_process_output(
+            &mut self.child,
+            SERVING_LABEL,
+            self.readers,
+            deadline,
+        )?;
         let observation = if timed_out {
             ProcessObservation::TimedOut
         } else if let Some(number) = termination_signal(&status) {
@@ -975,9 +990,12 @@ impl ServingWorker {
     fn stop(mut self) {
         drop(self.stdin);
         let deadline = Instant::now() + SERVING_STOP_GRACE;
-        if let Err(error) =
-            wait_for_process_output(&mut self.child, SERVING_LABEL, self.readers, deadline)
-        {
+        if let Err(error) = ProcessGroup::Isolated.wait_for_process_output(
+            &mut self.child,
+            SERVING_LABEL,
+            self.readers,
+            deadline,
+        ) {
             eprintln!("{error}");
         }
     }
@@ -2009,6 +2027,74 @@ mod tests {
             "serving-inherited-stdout",
             "exec 3<&0; wait_for_eof <&3 & exit 0",
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_reported_timeout_retires_the_group_before_the_next_request() {
+        let dir = crate::suite::TempDir::new("answered-timeout").expect("scratch");
+        let root = dir.path();
+        let item = key(ExecutionMode::Aot, "x86_64-unknown-linux-gnu", "case");
+        let timeout = LaneResponse::new(
+            test_binding(),
+            1,
+            item.clone(),
+            LaneOutcome::Timeout {
+                detail: String::new(),
+            },
+        )
+        .expect("timeout");
+        fs::write(
+            root.join("first"),
+            serde_json::to_vec(&timeout).expect("encode"),
+        )
+        .expect("first");
+        fs::write(
+            root.join("next"),
+            completed_body(test_binding(), 2, &item, stdout_ok()),
+        )
+        .expect("next");
+        let (program, args) = ready_worker(&format!(
+            r#"exec /bin/bash -c '
+                IFS= read -r -t 4 request || exit 2
+                if [[ "$request" == *-2.json ]]; then
+                    cp next "${{request%.json}}.response.json" || exit 2
+                    echo "{LANE_WORKER_DONE} 2"
+                    exit
+                fi
+                exec 3<&0
+                ( IFS= read -r -t 4 line <&3 ) &
+                echo "$$ $!" > pids
+                cp first "${{request%.json}}.response.json" || exit 2
+                echo "{LANE_WORKER_DONE} 1"
+                wait
+            '"#
+        ));
+        let mut worker = ServingExecutor::new(program, args, root, root);
+        let first = request(1, item.clone());
+        let result = worker.run(&first).expect("inner timeout");
+        assert_eq!(result.observation, ProcessObservation::Answered);
+        assert_eq!(
+            derive_row(&first, result).expect("row").state(),
+            TerminalState::Timeout
+        );
+        let pids = fs::read_to_string(root.join("pids")).expect("PIDs");
+        let (leader, holder) = pids.trim().split_once(' ').expect("two PIDs");
+        let deadline = Instant::now() + Duration::from_millis(first.timeout_ms());
+        while Instant::now() < deadline && holder_is_live(leader, holder, deadline) {
+            thread::yield_now();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "descendant survived the reported timeout"
+        );
+        let next = request(2, item);
+        let result = worker.run(&next).expect("next worker");
+        assert_eq!(
+            derive_row(&next, result).expect("row").state(),
+            TerminalState::Pass
+        );
+        assert_eq!(worker.workers_started(), 2);
     }
 
     #[test]

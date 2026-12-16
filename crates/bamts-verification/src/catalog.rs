@@ -1294,7 +1294,7 @@ fn parse_directives(source: &str) -> Result<(BTreeMap<String, String>, Vec<Strin
     Ok((options, virtual_files))
 }
 
-fn parse_directive_line(line: &str) -> Option<Result<(String, String)>> {
+pub(crate) fn parse_directive_line(line: &str) -> Option<Result<(String, String)>> {
     let rest = line.strip_prefix("//")?;
     let rest = rest.trim_start();
     let rest = rest.strip_prefix('@')?;
@@ -1532,7 +1532,9 @@ fn compiler_observables(options: &BTreeMap<String, String>) -> BTreeSet<Observab
     observables
 }
 
-fn transpile_observables(options: &BTreeMap<String, String>) -> BTreeSet<ObservableKind> {
+pub(crate) fn transpile_observables(
+    options: &BTreeMap<String, String>,
+) -> BTreeSet<ObservableKind> {
     let mut observables = BTreeSet::new();
     if !option_is_true(options, "emitdeclarationonly") {
         observables.insert(ObservableKind::JavaScript);
@@ -1664,7 +1666,7 @@ fn read_text(path: &Path) -> Result<String> {
     Ok(crate::suite::decode_case_source(&bytes))
 }
 
-fn is_ts_source(path: &str) -> bool {
+pub(crate) fn is_ts_source(path: &str) -> bool {
     path.ends_with(".ts") || path.ends_with(".tsx")
 }
 
@@ -1680,7 +1682,7 @@ fn is_js_file(path: &str) -> bool {
     path.ends_with(".js")
 }
 
-fn is_transpile_file(path: &str) -> bool {
+pub(crate) fn is_transpile_file(path: &str) -> bool {
     extension(path).is_some_and(|ext| {
         matches!(
             ext,

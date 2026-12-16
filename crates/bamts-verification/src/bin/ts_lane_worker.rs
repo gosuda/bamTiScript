@@ -19,7 +19,7 @@ use bamts_verification::{
     ErrorCode, Result, VerificationError,
     check_cells::{CheckContext, baseline_groups},
     facets::load_diagnostic_code_map,
-    historical::{is_historical, observe_historical_lane},
+    historical::{HistoricalLane, is_historical, observe_historical_lane},
     lane::{
         LANE_WORKER_DONE, LANE_WORKER_READY, LANE_WORKER_REQUEST, LANE_WORKER_SERVE, LaneBinding,
         LaneOutcome, LaneRequest, LaneResponse,
@@ -52,6 +52,7 @@ fn run() -> Result<()> {
 /// The authenticated snapshot of one binding and the check context built from it.
 struct Prepared {
     binding: LaneBinding,
+    historical: HistoricalLane,
     snapshot: CompilerSnapshot,
     ctx: CheckContext,
 }
@@ -139,6 +140,7 @@ fn observe_from_workspace(
         };
         *prepared = Some(Prepared {
             binding: request.binding().clone(),
+            historical: HistoricalLane::for_worker(workspace),
             snapshot,
             ctx,
         });
@@ -147,7 +149,12 @@ fn observe_from_workspace(
         .as_ref()
         .expect("the snapshot of this binding was prepared above");
     if is_historical(request.key().catalog()) {
-        observe_historical_lane(workspace, &current.snapshot, &current.ctx, request)
+        observe_historical_lane(
+            &current.historical,
+            &current.snapshot,
+            &current.ctx,
+            request,
+        )
     } else {
         Ok(observe_compiler_lane(&current.snapshot, &current.ctx, request).lane_outcome())
     }

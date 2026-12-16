@@ -4,36 +4,78 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { isDeclarationName, isExpression, isIdentifier, isLiteralExpression, isPrivateIdentifier, isPropertyName } from "typescript/unstable/ast/is";
+import { visitEachChild } from "typescript/unstable/ast/visitor";
 import { API } from "typescript/unstable/sync";
 
 const PROTOCOL = "bamti.oracle.tsc/v1";
 const CLI_ERROR = /^(?:(.+)\(\d+,\d+\): )?error TS(\d+): (.*)$/;
 const FILE_FAMILIES = ["javascript", "declaration", "source_map", "build_info"];
-const BOOLEAN_OPTIONS = new Set([
-  "strict", "no_implicit_any", "strict_null_checks", "always_strict", "declaration",
-  "source_map", "declaration_map", "no_emit", "no_lib", "skip_lib_check", "isolated_modules",
-  "es_module_interop", "allow_js", "check_js", "incremental", "composite", "pretty",
-]);
-const ENUM_OPTIONS = {
-  target: ["es3", "es5", "es2015", "es2016", "es2017", "es2018", "es2019", "es2020", "es2021", "es2022", "es2023", "es2024", "es2025", "esnext"],
-  module: ["none", "commonjs", "amd", "umd", "system", "es2015", "es2020", "es2022", "esnext", "node16", "node18", "node20", "nodenext", "preserve"],
-  jsx: ["preserve", "react", "reactnative", "reactjsx", "reactjsxdev"],
-  module_resolution: ["classic", "node10", "node16", "nodenext", "bundler"],
-};
+const MAX_OUTPUT = 1 << 20;
+const OPTIONS = new Map();
+
+function accept(names, valid) {
+  for (const name of names.trim().split(/\s+/)) {
+    const key = name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+    const rule = { key, valid };
+    OPTIONS.set(name, rule).set(key, rule);
+  }
+}
+
+function choice(values) {
+  const allowed = new Set(values.split(" "));
+  return (value) => typeof value === "string" && allowed.has(value.toLowerCase());
+}
+
+function localPath(value) {
+  return typeof value === "string" && value.length > 0 && !value.startsWith("/")
+    && !/[\0\r\n\\:]|\$\{/.test(value)
+    && !value.split("/").some((part) => part !== "." && /[. ]$/.test(part));
+}
+
+accept(`strict no_implicit_any strict_null_checks always_strict declaration source_map declaration_map
+  no_emit no_lib skip_lib_check isolated_modules es_module_interop allow_js check_js incremental composite pretty
+  allowArbitraryExtensions allowImportingTsExtensions allowSyntheticDefaultImports allowUnreachableCode
+  allowUnusedLabels allowUmdGlobalAccess downlevelIteration emitBOM emitDeclarationOnly emitDecoratorMetadata erasableSyntaxOnly exactOptionalPropertyTypes
+  experimentalDecorators forceConsistentCasingInFileNames importHelpers inlineSourceMap inlineSources
+  isolatedDeclarations libReplacement noCheck noEmitHelpers noEmitOnError noErrorTruncation noFallthroughCasesInSwitch
+  noImplicitOverride noImplicitReturns noImplicitThis noPropertyAccessFromIndexSignature noResolve
+  noUncheckedIndexedAccess noUncheckedSideEffectImports noUnusedLocals noUnusedParameters preserveConstEnums
+  preserveSymlinks removeComments resolveJsonModule resolvePackageJsonExports resolvePackageJsonImports
+  rewriteRelativeImportExtensions skipDefaultLibCheck strictBindCallApply strictBuiltinIteratorReturn
+  strictFunctionTypes strictPropertyInitialization stripInternal traceResolution useDefineForClassFields
+  useUnknownInCatchVariables verbatimModuleSyntax`, (value) => typeof value === "boolean");
+accept("target", choice("es3 es5 es6 es2015 es2016 es2017 es2018 es2019 es2020 es2021 es2022 es2023 es2024 es2025 esnext"));
+accept("module", choice("none commonjs amd umd system es6 es2015 es2020 es2022 esnext node16 node18 node20 nodenext preserve"));
+accept("jsx", choice("preserve react react-native react-jsx react-jsxdev"));
+accept("module_resolution", choice("classic node node10 node16 nodenext bundler"));
+accept("moduleDetection", choice("auto legacy force"));
+accept("newLine", choice("lf crlf"));
+accept("outDir declarationDir rootDir sourceRoot mapRoot jsxImportSource baseUrl outFile", localPath);
+accept("paths", (value) => value !== null && typeof value === "object" && !Array.isArray(value)
+  && Object.entries(value).every(([key, targets]) => key.length > 0 && Array.isArray(targets) && targets.length > 0 && targets.every(localPath)));
+accept("tsBuildInfoFile", (value) => localPath(value) && value.endsWith(".tsbuildinfo"));
+accept("jsxFactory jsxFragmentFactory", (value) => typeof value === "string" && value.length > 0);
+accept("lib", (value) => Array.isArray(value) && value.every((name) => typeof name === "string" && /^[\w.]+$/.test(name)));
+accept("types typeRoots rootDirs", (value) => Array.isArray(value) && value.every(localPath));
+accept("customConditions moduleSuffixes", (value) => Array.isArray(value)
+  && value.every((item) => typeof item === "string" && !/[\0\r\n\\/:]/.test(item)));
+accept("maxNodeModuleJsDepth", (value) => Number.isSafeInteger(value) && value >= 0);
 
 function compilerOptions(options) {
   if (!options || typeof options !== "object" || Array.isArray(options)) {
     throw new Error("options must be an object");
   }
-  const result = {};
-  for (const [name, value] of Object.entries(options)) {
-    const valid = BOOLEAN_OPTIONS.has(name) ? typeof value === "boolean"
-      : Object.hasOwn(ENUM_OPTIONS, name) && ENUM_OPTIONS[name].includes(value);
-    if (!valid) throw new Error(`unsupported compiler option or value: ${name}`);
-    const key = name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
-    result[key] = name === "jsx" ? value.replace(/^react(.+)$/, "react-$1") : value;
+  const result = new Map();
+  for (const [name, raw] of Object.entries(options)) {
+    const rule = OPTIONS.get(name);
+    const value = name === "jsx" && typeof raw === "string" ? raw.replace(/^react(native|jsx(?:dev)?)$/, "react-$1") : raw;
+    if (!rule || !rule.valid(value) || result.has(rule.key)) {
+      throw new Error(`unsupported compiler option or value: ${name}`);
+    }
+    result.set(rule.key, value);
   }
-  return result;
+  return Object.fromEntries([...result].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
 }
 
 function requestedArtifacts(observables) {
@@ -43,7 +85,7 @@ function requestedArtifacts(observables) {
   declared.delete("diagnostics");
   if (declared.delete("java_script")) declared.add("javascript");
   for (const kind of declared) {
-    if (!FILE_FAMILIES.includes(kind) && kind !== "trace" && kind !== "write_set") {
+    if (!FILE_FAMILIES.includes(kind) && !["trace", "write_set", "types", "symbols"].includes(kind)) {
       throw new Error(`unsupported observable: ${kind}`);
     }
   }
@@ -124,49 +166,175 @@ async function prepareProject(requestPath) {
   const config = join(cwd, "tsconfig.json");
   await writeFile(config, JSON.stringify({ compilerOptions: options, files: roots }), { flag: "wx" });
   inputs.add(requestName).add("tsconfig.json");
-  return { cwd, config, inputs, sources, folded, roots, options, phase, declared };
+  const emit = declared.has("trace") || declared.has("write_set") || FILE_FAMILIES.some((kind) => declared.has(kind));
+  return { cwd, config, inputs, sources, folded, roots, options, phase, declared, emit };
 }
 
-function checkOutputs(path, { options, folded }) {
-  if (/\.d\.[cm]?ts$/i.test(path)) return;
-  const source = /^(.*)\.([cm]?)[jt]s(x?)$/i.exec(path);
-  if (!source) throw new Error(`unsupported program input: ${path}`);
-  const [, stem, module, jsx] = source;
-  const js = `${stem}.${module}js${jsx && options.jsx === "preserve" ? "x" : ""}`;
-  const declaration = `${stem}.d.${module}ts`;
-  const outputs = [js];
-  if (options.sourceMap) outputs.push(`${js}.map`);
-  if (options.declaration || options.composite) outputs.push(declaration);
-  if (options.declarationMap) outputs.push(`${declaration}.map`);
-  for (const output of outputs) {
-    if (folded.has(output.toLowerCase())) throw new Error(`output would overwrite input: ${output}`);
+function checkOutput(path, { cwd, folded }) {
+  const output = virtualPath(cwd, path);
+  if (!output || output === ".." || output.startsWith("../") || isAbsolute(output)) {
+    throw new Error("output escaped project");
   }
+  if (folded.has(output.toLowerCase())) throw new Error(`output would overwrite input: ${output}`);
+}
+
+function checkOutputs(path, project) {
+  if (/\.d\.[cm]?ts$/i.test(path)) return;
+  const { cwd, options } = project;
+  const source = /\.([cm]?)[jt]s(x?)$/i.exec(path);
+  if (!source) throw new Error(`unsupported program input: ${path}`);
+  const [, module, jsx] = source;
+  const local = relative(resolve(cwd, options.rootDir ?? "."), join(cwd, path));
+  if (!local || local.startsWith(`..${sep}`)) throw new Error("program input outside rootDir");
+  function output(directory, extension) {
+    const file = (directory ? join(directory, local) : path).slice(0, -source[0].length) + extension;
+    checkOutput(file, project);
+    return file;
+  }
+  if (!options.emitDeclarationOnly) {
+    const suffix = jsx && options.jsx?.toLowerCase() === "preserve" ? "x" : "";
+    const js = output(options.outDir, `.${module}js${suffix}`);
+    if (options.sourceMap) checkOutput(`${js}.map`, project);
+  }
+  if (options.declaration || options.composite || options.declarationMap || options.emitDeclarationOnly) {
+    const declaration = output(options.declarationDir ?? options.outDir, `.d.${module}ts`);
+    if (options.declarationMap) checkOutput(`${declaration}.map`, project);
+  }
+}
+
+function libraryPath(program, name, folded) {
+  const source = program.getSourceFile(name);
+  if (!source || !program.isSourceFileDefaultLibrary(source)) {
+    throw new Error("program resolved a source outside the selected inputs");
+  }
+  const library = `lib/${basename(name)}`;
+  if (folded.has(library.toLowerCase())) {
+    throw new Error(`default library conflicts with project input: ${library}`);
+  }
+  return library;
 }
 
 function programLocations(program, project) {
-  const { cwd, sources, roots, options, declared } = project;
+  const { cwd, sources, roots, options, declared, emit } = project;
   const remaining = new Set(roots);
   const names = new Map([["tsconfig.json", "tsconfig.json"]]);
+  const files = new Map();
+  const semantic = declared.has("types") || declared.has("symbols");
   for (const name of program.getSourceFileNames()) {
     const path = virtualPath(cwd, name);
-    if (sources.has(path)) {
-      if (declared.size && !options.noEmit) checkOutputs(path, project);
-      remaining.delete(path);
-      names.set(path, path);
+    if (!sources.has(path)) {
+      names.set(path, libraryPath(program, name, project.folded));
       continue;
     }
+    if (emit && !options.noEmit) checkOutputs(path, project);
+    remaining.delete(path);
+    names.set(path, path);
+    if (!semantic) continue;
     const source = program.getSourceFile(name);
-    if (!source || !program.isSourceFileDefaultLibrary(source)) {
-      throw new Error("program resolved a source outside the selected inputs");
-    }
-    const library = `lib/${basename(name)}`;
-    if (project.folded.has(library.toLowerCase())) {
-      throw new Error(`default library conflicts with project input: ${library}`);
-    }
-    names.set(path, library);
+    if (!source) throw new Error(`missing program source: ${path}`);
+    if (!program.isSourceFileDefaultLibrary(source)) files.set(path, source);
   }
   if (remaining.size) throw new Error("compiler omitted a root file");
-  return names;
+  return { cwd, names, files };
+}
+
+function span(node, source) {
+  const start = node.getStart(source);
+  const end = node.end;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > source.text.length) {
+    throw new Error("invalid checker span");
+  }
+  return [start, end];
+}
+
+function utf8Order(a, b) {
+  return Buffer.compare(Buffer.from(a), Buffer.from(b));
+}
+
+function symbolRecord(symbol, { cwd, names }) {
+  if (symbol === undefined) return undefined;
+  const declarations = Array.from(symbol.declarations, (handle) => {
+    const declaration = handle.resolve();
+    if (!declaration) throw new Error("unresolved declaration handle");
+    const source = declaration.getSourceFile();
+    const file = names.get(virtualPath(cwd, source.fileName));
+    if (!file) throw new Error("unknown declaration location");
+    const anchor = declaration.name?.getStart ? declaration.name : declaration;
+    return [file, ...span(anchor, source)];
+  });
+  declarations.sort((a, b) => utf8Order(a[0], b[0]) || a[1] - b[1] || a[2] - b[2]);
+  return [symbol.name, declarations];
+}
+
+function digestRows(rows) {
+  rows.sort((a, b) => a[0] - b[0] || b[1] - a[1] || utf8Order(a[2], b[2]));
+  const hash = createHash("sha256").update("[");
+  let previous;
+  for (const [, , row] of rows) {
+    if (row === previous) continue;
+    if (previous !== undefined) hash.update(",");
+    hash.update(row);
+    previous = row;
+  }
+  return hash.update("]").digest("hex");
+}
+
+function semanticDigest(source, nodes, query, describe) {
+  if (!nodes.length) return sha256Hex("[]");
+  const values = query(nodes);
+  if (!Array.isArray(values) || values.length !== nodes.length) throw new Error("incomplete checker batch");
+  const cache = new Map();
+  const rows = [];
+  for (const [index, node] of nodes.entries()) {
+    if (!Object.hasOwn(values, index)) throw new Error("missing checker batch entry");
+    const value = values[index];
+    let record = cache.get(value);
+    if (!record) {
+      record = describe(value);
+      if (record === undefined) continue;
+      if (typeof record[0] !== "string") throw new Error("invalid checker display");
+      cache.set(value, record);
+    }
+    const [start, end] = span(node, source);
+    rows.push([start, end, JSON.stringify([start, end, ...record])]);
+  }
+  return digestRows(rows);
+}
+
+function semanticNodes(source, declared) {
+  const types = declared.has("types") ? [] : undefined;
+  const symbols = declared.has("symbols") ? [] : undefined;
+  function visit(node) {
+    const name = isDeclarationName(node) && node.parent?.name === node;
+    if (types && (isExpression(node) || isIdentifier(node) || name)) types.push(node);
+    if (symbols && (isIdentifier(node) || isPrivateIdentifier(node)
+      || name && isPropertyName(node) && isLiteralExpression(node))) symbols.push(node);
+    visitEachChild(node, visit);
+    return node;
+  }
+  visit(source);
+  return { types, symbols };
+}
+
+function semanticArtifacts(checker, locations, declared) {
+  const artifacts = {};
+  function typeRecord(type) {
+    if (!type) throw new Error("missing checker type");
+    return [checker.typeToString(type)];
+  }
+  for (const [path, source] of locations.files) {
+    const { types, symbols } = semanticNodes(source, declared);
+    if (types) {
+      artifacts.types ??= Object.create(null);
+      artifacts.types[path] = semanticDigest(source, types, (nodes) => checker.getTypeAtLocation(nodes), typeRecord);
+    }
+    if (symbols) {
+      artifacts.symbols ??= Object.create(null);
+      artifacts.symbols[path] = semanticDigest(source, symbols,
+        (nodes) => checker.getSymbolAtLocation(nodes), (symbol) => symbolRecord(symbol, locations));
+    }
+  }
+  return artifacts;
 }
 
 function virtualMessage(cwd, text) {
@@ -201,7 +369,7 @@ function diagnostic(entry, phase, locations) {
   return result;
 }
 
-function programDiagnostics(project, tsserverPath) {
+function observeProgram(project, tsserverPath) {
   const { cwd, config, options, phase } = project;
   const api = new API({ cwd, tsserverPath });
   try {
@@ -209,7 +377,7 @@ function programDiagnostics(project, tsserverPath) {
     const selected = snapshot.getProject(config);
     if (!selected) throw new Error("compiler did not open the requested project");
     const { program } = selected;
-    const locations = { cwd, names: programLocations(program, project) };
+    const locations = programLocations(program, project);
     const diagnostics = new Map();
     function collect(entries, phase) {
       for (const entry of entries) {
@@ -227,7 +395,7 @@ function programDiagnostics(project, tsserverPath) {
       collect(program.getSemanticDiagnostics(), phase);
       if (options.declaration ?? options.composite) collect(program.getDeclarationDiagnostics(), phase);
     }
-    return [...diagnostics.values()];
+    return { diagnostics: [...diagnostics.values()], artifacts: semanticArtifacts(selected.checker, locations, project.declared) };
   } finally {
     api.close();
   }
@@ -295,15 +463,19 @@ function traceLine(line, prefix) {
   return normalized.replaceAll(`${prefix}/`, "/").replaceAll(prefix, "/");
 }
 
-async function runCompiler({ cwd, config, declared, options, folded }, tsserverPath) {
-  if ((options.incremental || options.composite) && folded.has("tsconfig.tsbuildinfo")) {
-    throw new Error("build info would overwrite input");
+async function runCompiler(project, tsserverPath) {
+  const { cwd, config, declared, options } = project;
+  if (options.incremental || options.composite || options.tsBuildInfoFile) {
+    const info = join(cwd, "tsconfig.tsbuildinfo");
+    const root = resolve(cwd, options.rootDir ?? ".");
+    checkOutput(options.tsBuildInfoFile ?? (options.outDir ? join(options.outDir, relative(root, info)) : info), project);
   }
   const args = ["--project", config, "--pretty", "false", "--listEmittedFiles"];
   if (declared.has("trace")) args.push("--traceResolution");
+  else if (options.traceResolution) args.push("--traceResolution", "false");
   let output;
   try {
-    output = await promisify(execFile)(tsserverPath, args, { cwd });
+    output = await promisify(execFile)(tsserverPath, args, { cwd, maxBuffer: MAX_OUTPUT });
   } catch (error) {
     if (error.signal || error.killed || ![1, 2].includes(error.code)) throw error;
     output = error;
@@ -333,17 +505,16 @@ function emittedFiles(stdout, { cwd, folded }) {
   return { emitted, lines };
 }
 
-async function emitArtifacts(project, tsserverPath, diagnostics) {
+async function emitArtifacts(project, tsserverPath, diagnostics, artifacts) {
   const { cwd, declared, inputs } = project;
   const { stdout, code } = await runCompiler(project, tsserverPath);
   const { emitted, lines } = emittedFiles(stdout, project);
-  const artifacts = {};
   if (code) {
     const first = lines.findIndex((line) => CLI_ERROR.test(line));
     if (first < 0) throw new Error("compiler failed without a diagnostic");
     requireCompilerErrors(lines.splice(first), diagnostics, cwd);
   }
-  if (declared.has("trace") && lines.length) {
+  if (declared.has("trace")) {
     const prefix = cwd.replaceAll(sep, "/");
     artifacts.trace = { "trace.json": sha256Hex(JSON.stringify(lines.map((line) => traceLine(line, prefix)))) };
   } else if (lines.length) {
@@ -359,10 +530,9 @@ async function emitArtifacts(project, tsserverPath, diagnostics) {
     artifacts[kind][path] = sha256Hex(await readFile(join(cwd, path)));
   }
   if (declared.has("write_set")) artifacts.write_set = writeSetDigest(artifacts);
-  for (const kind of declared) {
-    if (!Object.hasOwn(artifacts, kind)) throw new Error(`missing ${kind}`);
+  for (const kind of FILE_FAMILIES) {
+    if (!declared.has(kind)) delete artifacts[kind];
   }
-  return artifacts;
 }
 
 async function main(argv) {
@@ -372,13 +542,18 @@ async function main(argv) {
   const tsserverPath = process.env.BAMTS_STABLE_TSC;
   if (!tsserverPath || !isAbsolute(tsserverPath)) throw new Error("BAMTS_STABLE_TSC must be absolute");
   const project = await prepareProject(argv[3]);
-  const diagnostics = programDiagnostics(project, tsserverPath);
-  const artifacts = project.declared.size ? await emitArtifacts(project, tsserverPath, diagnostics) : {};
+  const { diagnostics, artifacts } = observeProgram(project, tsserverPath);
+  if (project.emit) await emitArtifacts(project, tsserverPath, diagnostics, artifacts);
+  for (const kind of project.declared) {
+    if (!Object.hasOwn(artifacts, kind)) throw new Error(`missing ${kind}`);
+  }
   return { protocol: PROTOCOL, phase: project.phase, diagnostics, artifacts };
 }
 
 try {
-  process.stdout.write(JSON.stringify(await main(process.argv.slice(2))));
+  const response = JSON.stringify(await main(process.argv.slice(2)));
+  if (Buffer.byteLength(response) > MAX_OUTPUT) throw new Error("oracle response exceeds output limit");
+  process.stdout.write(response);
 } catch (error) {
   process.stderr.write(`${JSON.stringify({ protocol: PROTOCOL, error: error.message })}\n`);
   process.exitCode = 2;

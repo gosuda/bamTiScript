@@ -12,14 +12,15 @@ pub use self::ci::{
     audit_ledger, build_classified_ledger, build_provisional_ledger, classify_cell, run_ci,
     write_suite_ledger,
 };
-pub(crate) use self::runner::PlannedCell;
 pub use self::runner::{
     CompilerLaneObservation, backend_name, budget_for, classify_truncation, compute_shard_key,
     enforce_aot_scratch_cap, enforce_aot_scratch_size, observe_compiler_lane, parse_shards,
     run_suite, run_suite_with_telemetry, shard_index,
 };
+pub(crate) use self::runner::{PlannedCell, merged_fixture_config};
 pub(crate) use self::snapshot::{
-    TempDir, extract_archive, fetch_archive, read_verified_snapshot_asset, single_archive_root,
+    TempDir, compiler_snapshot_input, extract_archive, fetch_archive, is_safe_logical_path,
+    observable_kind, read_verified_snapshot_asset, single_archive_root, split_configuration,
 };
 pub use self::snapshot::{
     classify_logical_path, decode_case_source, load_bound_compiler_snapshot,

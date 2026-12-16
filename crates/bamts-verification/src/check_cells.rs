@@ -78,7 +78,7 @@ use baselines::{
 };
 pub(crate) use build_info_facet::observe_build_info;
 pub use build_info_facet::{emit_build_info_baseline, extract_tsbuildinfo_sections};
-pub(crate) use case_units::shared_lib_support_files;
+pub(crate) use case_units::{directive_attributes, shared_lib_support_files};
 pub use case_units::{entry_virtual_path, parse_case_pragmas, split_case_units};
 use case_units::{
     is_check_cell_declaration_path, is_config_unit_name, is_declaration_input_name,

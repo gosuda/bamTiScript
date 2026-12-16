@@ -1070,7 +1070,7 @@ pub fn materialize_from_extracted(
     })
 }
 
-pub(super) fn compiler_snapshot_input(case: &str) -> Option<&str> {
+pub(crate) fn compiler_snapshot_input(case: &str) -> Option<&str> {
     let (input, partition) = if let Some(input) = case.strip_prefix("compiler/") {
         (input, "tests/cases/compiler/")
     } else {
@@ -1085,7 +1085,7 @@ pub(super) fn compiler_snapshot_input(case: &str) -> Option<&str> {
     Some(input)
 }
 
-pub(super) fn is_safe_logical_path(path: &str) -> bool {
+pub(crate) fn is_safe_logical_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && path
@@ -1093,7 +1093,7 @@ pub(super) fn is_safe_logical_path(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-pub(super) fn split_configuration(configuration: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_configuration(configuration: &str) -> Option<(&str, &str)> {
     let (variant, observable) = configuration.split_once('#')?;
     if variant.is_empty() || observable.is_empty() || observable.contains('#') {
         None
@@ -1102,7 +1102,7 @@ pub(super) fn split_configuration(configuration: &str) -> Option<(&str, &str)> {
     }
 }
 
-pub(super) fn observable_kind(name: &str) -> Option<ObservableKind> {
+pub(crate) fn observable_kind(name: &str) -> Option<ObservableKind> {
     match name {
         "parse" => Some(ObservableKind::Parse),
         "diagnostics" => Some(ObservableKind::Diagnostics),
