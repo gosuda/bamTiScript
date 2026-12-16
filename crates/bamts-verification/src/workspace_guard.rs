@@ -100,11 +100,10 @@ pub fn audit_workspace(root: &Path) -> Result<GateReport> {
     })?;
     let root_manifest = read_toml(&root.join("Cargo.toml"))?;
 
-    validate_root_manifest(&root_manifest)?;
-    validate_workspace_dependencies(&root_manifest)?;
+    let dependencies = validate_root_manifest(&root_manifest)?;
 
     let members = load_members(&root)?;
-    let graph = collect_internal_graph(&members)?;
+    let graph = collect_internal_graph(&members, dependencies)?;
     validate_internal_graph(&graph)?;
     validate_feature_closures(&root)?;
 
@@ -136,7 +135,7 @@ fn read_toml(path: &Path) -> Result<Value> {
     })
 }
 
-fn validate_root_manifest(manifest: &Value) -> Result<()> {
+fn validate_root_manifest(manifest: &Value) -> Result<Option<&Table>> {
     let root = root_table(manifest, "root Cargo.toml")?;
     let workspace = required_table(root, "workspace", "root Cargo.toml")?;
 
@@ -154,7 +153,11 @@ fn validate_root_manifest(manifest: &Value) -> Result<()> {
 
     let lints = required_table(workspace, "lints", "root [workspace]")?;
     let rust = required_table(lints, "rust", "root [workspace.lints]")?;
-    require_exact_string(rust, "unsafe_code", "forbid", "root [workspace.lints.rust]")
+    require_exact_string(rust, "unsafe_code", "forbid", "root [workspace.lints.rust]")?;
+    workspace
+        .get("dependencies")
+        .map(validate_workspace_dependencies)
+        .transpose()
 }
 
 fn validate_members(workspace: &Table) -> Result<()> {
@@ -202,25 +205,21 @@ fn expected_member_paths() -> BTreeSet<String> {
     MEMBERS.iter().map(|(_, path)| (*path).to_owned()).collect()
 }
 
-fn validate_workspace_dependencies(manifest: &Value) -> Result<()> {
-    let root = root_table(manifest, "root Cargo.toml")?;
-    let workspace = required_table(root, "workspace", "root Cargo.toml")?;
-    let Some(value) = workspace.get("dependencies") else {
-        return Ok(());
-    };
-    let dependencies = value.as_table().ok_or_else(|| {
-        workspace_error("root [workspace.dependencies] must be a dependency table")
-    })?;
-
+fn validate_workspace_dependencies(value: &Value) -> Result<&Table> {
+    let dependencies = root_table(value, "root [workspace.dependencies]")?;
     for (name, dependency) in sorted_table_entries(dependencies) {
         if is_member_name(name) {
             validate_workspace_internal_dependency(name, dependency)?;
         } else {
+            if dependency.get("optional").is_some() {
+                return Err(workspace_error(format!(
+                    "root [workspace.dependencies].{name}: only members may set `optional`"
+                )));
+            }
             validate_registry_dependency(name, dependency, "root [workspace.dependencies]")?;
         }
     }
-
-    Ok(())
+    Ok(dependencies)
 }
 
 fn validate_workspace_internal_dependency(name: &str, dependency: &Value) -> Result<()> {
@@ -643,11 +642,23 @@ fn parse_feature_set(features: &Table, feature: &str, context: &str) -> Result<B
     parse_string_set(values, &format!("{context}: feature `{feature}`"))
 }
 
-fn collect_internal_graph(members: &BTreeMap<String, MemberManifest>) -> Result<InternalGraph> {
-    let mut member_directories = BTreeMap::new();
+struct DependencySources<'a> {
+    workspace: Option<&'a Table>,
+    directories: BTreeMap<&'a Path, &'a str>,
+}
+
+fn collect_internal_graph(
+    members: &BTreeMap<String, MemberManifest>,
+    workspace: Option<&Table>,
+) -> Result<InternalGraph> {
+    let mut sources = DependencySources {
+        workspace,
+        directories: BTreeMap::new(),
+    };
     for (name, member) in members {
-        if member_directories
-            .insert(member.directory.clone(), name.clone())
+        if sources
+            .directories
+            .insert(&member.directory, name)
             .is_some()
         {
             return Err(workspace_error(format!(
@@ -659,176 +670,125 @@ fn collect_internal_graph(members: &BTreeMap<String, MemberManifest>) -> Result<
 
     let mut graph = BTreeMap::new();
     for (name, member) in members {
-        let mut dependencies = BTreeMap::new();
-        inspect_member_dependencies(member, &member_directories, &mut dependencies)?;
-        graph.insert(name.clone(), dependencies);
+        graph.insert(name.clone(), sources.member_edges(member)?);
     }
-
     Ok(graph)
 }
 
-fn inspect_member_dependencies(
-    member: &MemberManifest,
-    member_directories: &BTreeMap<PathBuf, String>,
-    edges: &mut BTreeMap<String, InternalDependency>,
-) -> Result<()> {
-    let root = root_table(&member.value, &member.manifest_path.display().to_string())?;
-
-    for table_name in DEPENDENCY_TABLES {
-        if let Some(value) = root.get(table_name) {
-            let table = value.as_table().ok_or_else(|| {
-                workspace_error(format!(
-                    "{}: [{table_name}] must be a dependency table",
-                    member.manifest_path.display()
-                ))
-            })?;
-            inspect_dependency_table(member, table, member_directories, edges)?;
-        }
-    }
-
-    let Some(targets) = root.get("target") else {
-        return Ok(());
-    };
-    let targets = targets.as_table().ok_or_else(|| {
-        workspace_error(format!(
-            "{}: [target] must be a table",
-            member.manifest_path.display()
-        ))
-    })?;
-
-    for (target_name, target) in sorted_table_entries(targets) {
-        let target = target.as_table().ok_or_else(|| {
-            workspace_error(format!(
-                "{}: [target.{target_name:?}] must be a table",
-                member.manifest_path.display()
-            ))
-        })?;
-        for table_name in DEPENDENCY_TABLES {
-            if let Some(value) = target.get(table_name) {
-                let table = value.as_table().ok_or_else(|| {
-                    workspace_error(format!(
-                        "{}: [target.{target_name:?}.{table_name}] must be a dependency table",
-                        member.manifest_path.display()
-                    ))
-                })?;
-                inspect_dependency_table(member, table, member_directories, edges)?;
+impl DependencySources<'_> {
+    fn member_edges(
+        &self,
+        member: &MemberManifest,
+    ) -> Result<BTreeMap<String, InternalDependency>> {
+        let path = member.manifest_path.display().to_string();
+        let root = root_table(&member.value, &path)?;
+        let mut edges = BTreeMap::new();
+        let mut inspect = |container: &Table| -> Result<()> {
+            for key in DEPENDENCY_TABLES {
+                if let Some(value) = container.get(key) {
+                    let table = root_table(value, &format!("{path} [{key}]"))?;
+                    self.inspect_dependency_table(member, table, &mut edges)?;
+                }
+            }
+            Ok(())
+        };
+        inspect(root)?;
+        if let Some(targets) = root.get("target") {
+            for (target, value) in sorted_table_entries(root_table(targets, &path)?) {
+                inspect(root_table(value, &format!("{path} [target.{target:?}]"))?)?;
             }
         }
+        Ok(edges)
     }
 
-    Ok(())
-}
-
-fn inspect_dependency_table(
-    member: &MemberManifest,
-    dependencies: &Table,
-    member_directories: &BTreeMap<PathBuf, String>,
-    edges: &mut BTreeMap<String, InternalDependency>,
-) -> Result<()> {
-    for (name, dependency) in sorted_table_entries(dependencies) {
-        let Some(table) = dependency.as_table() else {
-            validate_registry_dependency(
-                name,
-                dependency,
-                &member.manifest_path.display().to_string(),
-            )?;
-            continue;
-        };
-
-        if table.contains_key("path") {
-            inspect_internal_dependency(member, name, table, member_directories, edges)?;
-        } else if is_member_name(name) && table.contains_key("workspace") {
-            inspect_workspace_internal_dependency(member, name, table, edges)?;
-        } else {
-            validate_registry_dependency(
-                name,
-                dependency,
-                &member.manifest_path.display().to_string(),
-            )?;
+    fn inspect_dependency_table(
+        &self,
+        member: &MemberManifest,
+        dependencies: &Table,
+        edges: &mut BTreeMap<String, InternalDependency>,
+    ) -> Result<()> {
+        for (name, value) in sorted_table_entries(dependencies) {
+            let context = format!("{} dependency `{name}`", member.manifest_path.display());
+            let attributes = match value {
+                Value::Table(table) if table.contains_key("workspace") => {
+                    self.require_inheritance(name, table, &context)?;
+                    table
+                }
+                Value::Table(table) if table.contains_key("path") => {
+                    self.require_member_path(member, name, table, &context)?;
+                    table
+                }
+                _ => {
+                    validate_registry_dependency(name, value, &context)?;
+                    continue;
+                }
+            };
+            let optional = optional_bool(attributes, "optional", &context)?;
+            let features = optional_feature_set(attributes, "features", &context)?;
+            if !is_member_name(name) {
+                continue;
+            }
+            if let Some(existing) = edges.get_mut(name) {
+                existing.optional &= optional;
+                existing.features.extend(features);
+            } else {
+                edges.insert(name.to_owned(), InternalDependency { optional, features });
+            }
         }
+        Ok(())
     }
 
-    Ok(())
-}
-
-fn inspect_internal_dependency(
-    member: &MemberManifest,
-    dependency_name: &str,
-    attributes: &Table,
-    member_directories: &BTreeMap<PathBuf, String>,
-    edges: &mut BTreeMap<String, InternalDependency>,
-) -> Result<()> {
-    let context = format!(
-        "{} dependency `{dependency_name}`",
-        member.manifest_path.display()
-    );
-    for key in attributes.keys() {
-        if !matches!(key.as_str(), "path" | "version" | "optional" | "features") {
+    fn require_inheritance(&self, name: &str, attributes: &Table, context: &str) -> Result<()> {
+        require_exact_bool(attributes, "workspace", true, context)?;
+        if self.workspace.is_none_or(|pins| !pins.contains_key(name)) {
             return Err(workspace_error(format!(
-                "{context}: internal dependencies may only declare `path`, `version`, `optional`, and `features`"
+                "{context}: missing from [workspace.dependencies]"
             )));
         }
+        require_dependency_keys(attributes, &["workspace", "features", "optional"], context)
     }
 
-    let path = required_string(attributes, "path", &context)?;
-    let directory = fs::canonicalize(member.directory.join(path)).map_err(|error| {
-        VerificationError::new(
-            ErrorCode::Io,
-            format!("{context}: cannot resolve path dependency `{path}`: {error}"),
-        )
-    })?;
-    let target = member_directories.get(&directory).ok_or_else(|| {
-        workspace_error(format!(
-            "{context}: path dependency `{path}` does not resolve to an approved member"
-        ))
-    })?;
-    if target.as_str() != dependency_name {
+    fn require_member_path(
+        &self,
+        member: &MemberManifest,
+        name: &str,
+        attributes: &Table,
+        context: &str,
+    ) -> Result<()> {
+        require_dependency_keys(
+            attributes,
+            &["path", "version", "optional", "features"],
+            context,
+        )?;
+        let path = required_string(attributes, "path", context)?;
+        let directory = fs::canonicalize(member.directory.join(path)).map_err(|error| {
+            VerificationError::new(
+                ErrorCode::Io,
+                format!("{context}: cannot resolve path dependency `{path}`: {error}"),
+            )
+        })?;
+        let target = self.directories.get(directory.as_path()).ok_or_else(|| {
+            workspace_error(format!(
+                "{context}: path dependency `{path}` does not resolve to an approved member"
+            ))
+        })?;
+        if *target != name {
+            return Err(workspace_error(format!(
+                "{context}: dependency key must be `{target}`"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn require_dependency_keys(attributes: &Table, allowed: &[&str], context: &str) -> Result<()> {
+    if let Some(key) = attributes
+        .keys()
+        .find(|key| !allowed.contains(&key.as_str()))
+    {
         return Err(workspace_error(format!(
-            "{context}: dependency key must be `{target}`"
+            "{context}: dependency attribute `{key}` is not permitted"
         )));
-    }
-
-    let dependency = InternalDependency {
-        optional: optional_bool(attributes, "optional", &context)?,
-        features: optional_feature_set(attributes, "features", &context)?,
-    };
-    if let Some(existing) = edges.get_mut(target) {
-        existing.optional &= dependency.optional;
-        existing.features.extend(dependency.features);
-    } else {
-        edges.insert(target.clone(), dependency);
-    }
-
-    Ok(())
-}
-
-fn inspect_workspace_internal_dependency(
-    member: &MemberManifest,
-    dependency_name: &str,
-    attributes: &Table,
-    edges: &mut BTreeMap<String, InternalDependency>,
-) -> Result<()> {
-    let context = format!(
-        "{} dependency `{dependency_name}`",
-        member.manifest_path.display()
-    );
-    for key in attributes.keys() {
-        if !matches!(key.as_str(), "workspace" | "optional" | "features") {
-            return Err(workspace_error(format!(
-                "{context}: inherited internal dependencies may only declare `workspace`, `optional`, and `features`"
-            )));
-        }
-    }
-    require_exact_bool(attributes, "workspace", true, &context)?;
-    let dependency = InternalDependency {
-        optional: optional_bool(attributes, "optional", &context)?,
-        features: optional_feature_set(attributes, "features", &context)?,
-    };
-    if let Some(existing) = edges.get_mut(dependency_name) {
-        existing.optional &= dependency.optional;
-        existing.features.extend(dependency.features);
-    } else {
-        edges.insert(dependency_name.to_owned(), dependency);
     }
     Ok(())
 }
@@ -840,44 +800,29 @@ fn validate_registry_dependency(name: &str, dependency: &Value, context: &str) -
         )));
     }
 
-    match dependency {
-        Value::String(version) => validate_registry_version(name, version, context),
+    let version = match dependency {
+        Value::String(version) => version.as_str(),
         Value::Table(attributes) => {
-            if attributes.contains_key("path") {
-                return Err(workspace_error(format!(
-                    "{context}: path dependency `{name}` does not resolve to an approved member"
-                )));
-            }
-            if attributes.contains_key("workspace") {
-                return Err(workspace_error(format!(
-                    "{context}: dependency `{name}` must declare a registry version requirement directly"
-                )));
-            }
-            if attributes.contains_key("git") {
-                return Err(workspace_error(format!(
-                    "{context}: dependency `{name}` must use a registry version requirement, not `git`"
-                )));
-            }
-
-            let version = required_string(attributes, "version", context)?;
-            validate_registry_version(name, version, context)?;
+            require_dependency_keys(
+                attributes,
+                &["version", "optional", "features", "default-features"],
+                context,
+            )?;
             optional_bool(attributes, "optional", context)?;
+            optional_bool(attributes, "default-features", context)?;
             optional_feature_set(attributes, "features", context)?;
-            Ok(())
+            required_string(attributes, "version", context)?
         }
-        _ => Err(workspace_error(format!(
-            "{context}: dependency `{name}` must be a version string or table"
-        ))),
-    }
+        _ => {
+            return Err(workspace_error(format!(
+                "{context}: dependency `{name}` must be a version string or table"
+            )));
+        }
+    };
+    validate_registry_version(name, version, context)
 }
 
 fn validate_registry_version(name: &str, version: &str, context: &str) -> Result<()> {
-    // Registry dependencies declare either a compatible caret requirement —
-    // the Cargo default, a bare `X.Y[.Z]` that accepts compatible upgrades —
-    // or an exact `=X.Y[.Z]` pin for private/tooling crates that must not
-    // float. Wildcards (`*`, `1.*`), tilde (`~`), comparator ranges (`>`,
-    // `<`, `>=`, `<=`), and multi-spec ranges (`,`) are unreviewed
-    // constraints and remain rejected.
     let requirement = version.strip_prefix('=').unwrap_or(version);
 
     if requirement.is_empty() || requirement.chars().any(char::is_whitespace) {
@@ -1769,6 +1714,157 @@ unsafe_code = "forbid"
     fn assert_workspace_error<T: std::fmt::Debug>(result: Result<T>) {
         let error = result.expect_err("fixture must fail");
         assert_eq!(error.code(), ErrorCode::Workspace);
+    }
+
+    fn dependency_workspace() -> crate::suite::TempDir {
+        let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workspace = crate::suite::TempDir::new("dependency-audit").unwrap();
+        for name in ["Cargo.toml", "Cargo.lock"] {
+            fs::copy(original.join(name), workspace.path().join(name)).unwrap();
+        }
+        let manifest = parse_manifest(&fs::read_to_string(original.join("Cargo.toml")).unwrap());
+        for member in manifest["workspace"]["members"].as_array().unwrap() {
+            let member = member.as_str().unwrap();
+            let dest = workspace.path().join(member);
+            fs::create_dir_all(dest.join("src")).unwrap();
+            for file in ["Cargo.toml", "build.rs", "src/lib.rs", "src/main.rs"] {
+                let source = original.join(member).join(file);
+                if source.is_file() {
+                    fs::copy(source, dest.join(file)).unwrap();
+                }
+            }
+        }
+        workspace
+    }
+
+    #[test]
+    fn workspace_audit_accepts_direct_dependencies_without_a_shared_table() {
+        fn inline_sources(table: &mut Table, pins: &Table) {
+            for (key, declaration) in table.iter_mut() {
+                let Some(attributes) = declaration.as_table_mut() else {
+                    continue;
+                };
+                let Some(pin) = pins
+                    .get(key)
+                    .filter(|_| attributes.contains_key("workspace"))
+                else {
+                    inline_sources(attributes, pins);
+                    continue;
+                };
+                attributes.remove("workspace");
+                if pin.get("path").is_some() {
+                    attributes.insert("path".into(), Value::String(format!("../{key}")));
+                } else if let Some(source) = pin.as_table() {
+                    attributes.extend(source.clone());
+                } else {
+                    attributes.insert("version".into(), pin.clone());
+                }
+            }
+        }
+
+        let workspace = dependency_workspace();
+        let root = workspace.path().join("Cargo.toml");
+        let mut manifest = parse_manifest(&fs::read_to_string(&root).unwrap());
+        let pins = manifest["workspace"]
+            .as_table_mut()
+            .unwrap()
+            .remove("dependencies")
+            .unwrap();
+        fs::write(root, toml::to_string(&manifest).unwrap()).unwrap();
+        for member in manifest["workspace"]["members"].as_array().unwrap() {
+            let path = workspace
+                .path()
+                .join(member.as_str().unwrap())
+                .join("Cargo.toml");
+            let mut manifest = parse_manifest(&fs::read_to_string(&path).unwrap());
+            inline_sources(manifest.as_table_mut().unwrap(), pins.as_table().unwrap());
+            fs::write(path, toml::to_string(&manifest).unwrap()).unwrap();
+        }
+        assert_eq!(audit_workspace(workspace.path()).unwrap().gate, Gate::G0);
+    }
+
+    #[test]
+    fn workspace_audit_accepts_additive_features_across_all_cargo_tables() {
+        let workspace = dependency_workspace();
+        let root = workspace.path().join("Cargo.toml");
+        let mut manifest = parse_manifest(&fs::read_to_string(&root).unwrap());
+        manifest["workspace"]["dependencies"]["libc"] =
+            parse_manifest("version = '0.2'\ndefault-features = false\nfeatures = ['std']");
+        fs::write(root, toml::to_string(&manifest).unwrap()).unwrap();
+        let path = workspace.path().join("crates/bamts-platform/Cargo.toml");
+        let mut platform = parse_manifest(&fs::read_to_string(&path).unwrap());
+        platform["dependencies"]["libc"] =
+            parse_manifest("workspace = true\noptional = true\nfeatures = ['extra_traits']");
+        let mut manifest = toml::to_string(&platform).unwrap();
+        for table in [
+            "dev-dependencies",
+            "build-dependencies",
+            "target.'cfg(unix)'.dependencies",
+            "target.'cfg(unix)'.dev-dependencies",
+            "target.'cfg(unix)'.build-dependencies",
+        ] {
+            manifest.push_str(&format!(
+                "\n[{table}]\nlibc = {{ workspace = true, features = ['extra_traits'] }}\n"
+            ));
+        }
+        fs::write(path, manifest).unwrap();
+        assert_eq!(audit_workspace(workspace.path()).unwrap().gate, Gate::G0);
+    }
+
+    #[test]
+    fn workspace_audit_rejects_member_aliases_and_overrides_before_cargo_resolution() {
+        let workspace = dependency_workspace();
+        let path = workspace.path().join("crates/bamts-cancel/Cargo.toml");
+        let original = fs::read_to_string(&path).unwrap();
+        for prefix in ["", "target.'cfg(unix)'."] {
+            for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                for declaration in [
+                    "alias = { package = 'libc', version = '0.2' }",
+                    "libc = { workspace = true, package = 'libc' }",
+                    "libc = { workspace = true, version = '0.2' }",
+                    "libc = { workspace = true, default-features = false }",
+                    "libc = { workspace = true, features = [false] }",
+                    "libc = { workspace = true, optional = 'false' }",
+                    "libc = { workspace = false }",
+                    "unknown.workspace = true",
+                ] {
+                    fs::write(
+                        &path,
+                        format!("{original}\n[{prefix}{kind}]\n{declaration}\n"),
+                    )
+                    .unwrap();
+                    assert_workspace_error(audit_workspace(workspace.path()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_audit_rejects_invalid_inheritance_sources_before_running_cargo() {
+        let workspace = dependency_workspace();
+        let root = workspace.path().join("Cargo.toml");
+        let original = parse_manifest(&fs::read_to_string(&root).unwrap());
+        let mut manifest = original.clone();
+        manifest["workspace"]["dependencies"]
+            .as_table_mut()
+            .unwrap()
+            .remove("bamts-bytecode");
+        fs::write(&root, toml::to_string(&manifest).unwrap()).unwrap();
+        assert_workspace_error(audit_workspace(workspace.path()));
+        for attribute in [
+            "package = 'libc'",
+            "optional = true",
+            "optional = false",
+            "registry = 'other'",
+            "default-features = 'false'",
+            "unknown = 1",
+        ] {
+            let mut manifest = original.clone();
+            manifest["workspace"]["dependencies"]["libc"] =
+                parse_manifest(&format!("version = '0.2'\n{attribute}"));
+            fs::write(&root, toml::to_string(&manifest).unwrap()).unwrap();
+            assert_workspace_error(audit_workspace(workspace.path()));
+        }
     }
 
     #[test]
