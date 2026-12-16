@@ -142,8 +142,16 @@ pub fn validate_classifications(
     toml: &str,
     universe: &[CatalogCell],
 ) -> Result<BTreeMap<String, ClassificationState>> {
-    let parsed = parse_classification_toml(toml)?;
-    apply_classifications(&parsed, universe)
+    let raw: RawDocument = toml::from_str(toml).map_err(|error| {
+        VerificationError::new(ErrorCode::Toml, format!("classification policy: {error}"))
+    })?;
+    if raw.schema != SCHEMA_VERSION {
+        return Err(VerificationError::new(
+            ErrorCode::Schema,
+            format!("expected schema `{SCHEMA_VERSION}`, found `{}`", raw.schema),
+        ));
+    }
+    apply_classifications(&raw.policies, universe)
 }
 
 /// Loads one optional `<catalog>.toml` record per catalog and returns one exact
@@ -203,10 +211,7 @@ pub fn load_classifications(
             })?;
             validate_classifications(&source, universe)?
         } else {
-            universe
-                .iter()
-                .map(|cell| (cell.rendered_identity(), ClassificationState::Pass))
-                .collect()
+            apply_classifications(&[], universe)?
         };
         for (id, state) in catalog_classifications {
             if classifications.insert(id.clone(), state).is_some() {
@@ -220,34 +225,15 @@ pub fn load_classifications(
     Ok(classifications)
 }
 
-fn parse_classification_toml(toml: &str) -> Result<RawParsedDocument> {
-    let raw: RawDocument = toml::from_str(toml).map_err(|error| {
-        VerificationError::new(ErrorCode::Toml, format!("classification policy: {error}"))
-    })?;
-    if raw.schema != SCHEMA_VERSION {
-        return Err(VerificationError::new(
-            ErrorCode::Schema,
-            format!("expected schema `{SCHEMA_VERSION}`, found `{}`", raw.schema),
-        ));
-    }
-    Ok(RawParsedDocument {
-        policies: raw.policies,
-    })
-}
-
-struct RawParsedDocument {
-    policies: Vec<RawPolicy>,
-}
-
 fn apply_classifications(
-    parsed: &RawParsedDocument,
+    policies: &[RawPolicy],
     universe: &[CatalogCell],
 ) -> Result<BTreeMap<String, ClassificationState>> {
     let index = universe_index(universe)?;
     let mut assigned: BTreeMap<String, (String, NonPassState)> = BTreeMap::new();
     let mut seen_policy_ids = BTreeSet::new();
 
-    for raw in &parsed.policies {
+    for raw in policies {
         let policy = validate_policy(raw, universe, &index)?;
         if !seen_policy_ids.insert(policy.id.clone()) {
             return Err(VerificationError::new(
@@ -270,43 +256,41 @@ fn apply_classifications(
         }
     }
 
-    let mut mapping = BTreeMap::new();
-    for cell in universe {
-        let identity = cell.rendered_identity();
-        let state = match assigned.get(&identity) {
-            Some((_, state)) => ClassificationState::NonPass(*state),
-            None => ClassificationState::Pass,
-        };
-        mapping.insert(identity, state);
-    }
-    Ok(mapping)
+    Ok(index
+        .into_keys()
+        .map(|identity| {
+            let state = match assigned.get(&identity) {
+                Some((_, state)) => ClassificationState::NonPass(*state),
+                None => ClassificationState::Pass,
+            };
+            (identity, state)
+        })
+        .collect())
 }
 
 fn universe_index(universe: &[CatalogCell]) -> Result<BTreeMap<String, usize>> {
-    let mut index = BTreeMap::new();
-    let mut previous: Option<String> = None;
+    let mut index = BTreeMap::<String, usize>::new();
     for (offset, cell) in universe.iter().enumerate() {
         require_nonempty("catalog cell authority", &cell.authority)?;
         require_nonempty("catalog cell case", &cell.case)?;
         require_nonempty("catalog cell configuration", &cell.configuration)?;
         let identity = cell.rendered_identity();
         require_nonempty("catalog cell id", &identity)?;
-        if let Some(previous_id) = previous.as_deref() {
-            if identity == previous_id {
+        if let Some((previous_id, _)) = index.last_key_value() {
+            if &identity == previous_id {
                 return Err(VerificationError::new(
                     ErrorCode::Duplicate,
                     format!("duplicate catalog cell `{identity}`"),
                 ));
             }
-            if identity.as_str() < previous_id {
+            if &identity < previous_id {
                 return Err(VerificationError::new(
                     ErrorCode::Schema,
                     "catalog cell universe is not strictly sorted by id",
                 ));
             }
         }
-        index.insert(identity.clone(), offset);
-        previous = Some(identity);
+        index.insert(identity, offset);
     }
     Ok(index)
 }
@@ -1312,6 +1296,35 @@ mod tests {
         assert_eq!(
             first.get(&cell_id(PUBLIC_API)),
             Some(&ClassificationState::Pass)
+        );
+    }
+
+    #[test]
+    fn absent_policy_file_still_requires_unique_ordered_cells() {
+        let root = std::env::temp_dir().join(format!("bamti-no-policy-{}", std::process::id()));
+        let classify = |cells| {
+            load_classifications(
+                &root,
+                &BTreeMap::from([("typescript-7.0.2".to_owned(), cells)]),
+            )
+        };
+        let first = cell(LS_COMPLETION, true, false);
+        let last = cell(LS_RENAME, true, false);
+        assert_eq!(
+            classify(vec![first.clone(), last.clone()]).expect("ordered cells"),
+            BTreeMap::from([
+                (cell_id(LS_COMPLETION), ClassificationState::Pass),
+                (cell_id(LS_RENAME), ClassificationState::Pass),
+            ])
+        );
+        let duplicate = classify(vec![first.clone(), first.clone()]);
+        let reversed = classify(vec![last, first]);
+        assert_eq!(
+            (
+                duplicate.as_ref().err().map(VerificationError::code),
+                reversed.as_ref().err().map(VerificationError::code)
+            ),
+            (Some(ErrorCode::Duplicate), Some(ErrorCode::Schema))
         );
     }
 
