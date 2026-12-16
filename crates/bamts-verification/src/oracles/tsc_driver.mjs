@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { isDeclarationName, isExpression, isIdentifier, isLiteralExpression, isPrivateIdentifier, isPropertyName } from "typescript/unstable/ast/is";
 import { visitEachChild } from "typescript/unstable/ast/visitor";
 import { API } from "typescript/unstable/sync";
+import manifest from "typescript/package.json" with { type: "json" };
 
 const PROTOCOL = "bamti.oracle.tsc/v1";
 const CLI_ERROR = /^(?:(.+)\(\d+,\d+\): )?error TS(\d+): (.*)$/;
@@ -529,6 +530,10 @@ async function main(argv) {
   }
   const tsserverPath = process.env.BAMTS_STABLE_TSC;
   if (!tsserverPath || !isAbsolute(tsserverPath)) throw new Error("BAMTS_STABLE_TSC must be absolute");
+  const stableApi = `${manifest.name}@${manifest.version}#${manifest.gitHead}`;
+  if (stableApi !== process.env.BAMTS_STABLE_API) {
+    throw new Error(`BAMTS_STABLE_API mismatch: expected ${process.env.BAMTS_STABLE_API}, got ${stableApi}`);
+  }
   const project = await prepareProject(argv[3]);
   const { diagnostics, artifacts } = observeProgram(project, tsserverPath);
   if (project.emit) await emitArtifacts(project, tsserverPath, diagnostics, artifacts);

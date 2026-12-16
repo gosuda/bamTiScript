@@ -9,7 +9,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fmt, fs,
+    env,
+    ffi::OsString,
+    fmt, fs,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -546,6 +548,7 @@ impl Comparison {
 struct CompilerImage {
     source: PathBuf,
     directory: VirtualProject,
+    declarations: BTreeMap<OsString, String>,
 }
 
 impl CompilerImage {
@@ -556,9 +559,10 @@ impl CompilerImage {
                 "TypeScript compiler is not canonical",
             ));
         }
-        let image = Self {
+        let mut image = Self {
             source,
             directory: VirtualProject::create()?,
+            declarations: BTreeMap::new(),
         };
         image.copy_files().map_err(|error| {
             VerificationError::new(
@@ -576,7 +580,7 @@ impl CompilerImage {
             .join(format!("tsc{}", env::consts::EXE_SUFFIX))
     }
 
-    fn copy_files(&self) -> std::io::Result<()> {
+    fn copy_files(&mut self) -> std::io::Result<()> {
         let lib = self
             .source
             .parent()
@@ -593,7 +597,62 @@ impl CompilerImage {
                     "compiler declaration is not a regular file",
                 ));
             }
-            fs::copy(entry.path(), self.directory.root().join(name))?;
+            let source_path = entry.path();
+            let digest = super::file_sha256(&source_path)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            fs::copy(&source_path, self.directory.root().join(&name))?;
+            self.declarations.insert(name, digest);
+        }
+        Ok(())
+    }
+
+    fn verify_declarations(&self) -> Result<()> {
+        let root = self.directory.root();
+        let io_error = |error: std::io::Error| {
+            VerificationError::new(
+                ErrorCode::Io,
+                format!(
+                    "cannot read staged compiler directory `{}`: {error}",
+                    root.display()
+                ),
+            )
+        };
+        let entries = fs::read_dir(root).map_err(io_error)?;
+        let mut count = 0usize;
+        for entry in entries {
+            let entry = entry.map_err(io_error)?;
+            let name = entry.file_name();
+            if !name.as_encoded_bytes().ends_with(b".d.ts") {
+                continue;
+            }
+            count += 1;
+            let Some(captured_digest) = self.declarations.get(&name) else {
+                return Err(VerificationError::new(
+                    ErrorCode::Digest,
+                    "staged TypeScript declaration inventory differs from captured compiler image",
+                ));
+            };
+            if !entry.file_type().map_err(io_error)?.is_file() {
+                return Err(VerificationError::new(
+                    ErrorCode::Digest,
+                    "staged TypeScript declaration inventory differs from captured compiler image",
+                ));
+            }
+            if super::file_sha256(&entry.path())? != *captured_digest {
+                return Err(VerificationError::new(
+                    ErrorCode::Digest,
+                    format!(
+                        "staged TypeScript declaration `{}` differs from captured compiler image",
+                        name.to_string_lossy()
+                    ),
+                ));
+            }
+        }
+        if count != self.declarations.len() {
+            return Err(VerificationError::new(
+                ErrorCode::Digest,
+                "staged TypeScript declaration inventory differs from captured compiler image",
+            ));
         }
         Ok(())
     }
@@ -728,6 +787,8 @@ impl TypeScriptOracle {
         if let Some(compiler) = &self.compiler {
             verify_driver(&self.driver)?;
             require_compiler_digest(&super::file_sha256(&compiler.source)?)?;
+            require_compiler_digest(&super::file_sha256(&compiler.executable())?)?;
+            compiler.verify_declarations()?;
         }
         Ok(())
     }
@@ -824,6 +885,14 @@ impl TypeScriptOracle {
                 VerificationError::new(ErrorCode::Schema, "TypeScript executable path is not UTF-8")
             })?;
             environment.push(("BAMTS_STABLE_TSC".to_owned(), path.to_owned()));
+            environment.push((
+                "BAMTS_STABLE_API".to_owned(),
+                format!(
+                    "{}#{}",
+                    oracle_pins::NPM_SPECIFIER,
+                    oracle_pins::COMPILER_COMMIT
+                ),
+            ));
             argv.splice(
                 ..0,
                 ["--input-type=module", "--eval", DRIVER_SOURCE, "--"]
@@ -1692,6 +1761,111 @@ export const twice = value + value;
             artifacts.source_map["index.js.map"]
         );
         assert_eq!(artifacts.write_set, Some(sha256_hex(write_set.as_bytes())));
+    }
+
+    #[test]
+    fn observe_refuses_changed_captured_compiler_image_despite_successful_process() {
+        enum StagedFile {
+            Executable,
+            ExistingDeclaration,
+            NewDeclaration,
+        }
+
+        struct AppendAfterCapture {
+            file: StagedFile,
+            installed: PathBuf,
+        }
+
+        impl ProcessBoundary for AppendAfterCapture {
+            fn invoke(&self, invocation: &ProcessInvocation) -> Result<OracleOutcome> {
+                use std::io::Write as _;
+
+                let outcome = crate::oracles::CorpusProcessBoundary.invoke(invocation)?;
+                assert_eq!(
+                    outcome.exit_code,
+                    Some(0),
+                    "real process must succeed before mutation"
+                );
+                assert!(!outcome.timed_out, "real process must not time out");
+                let staged = PathBuf::from(
+                    invocation
+                        .environment
+                        .iter()
+                        .find(|(name, _)| name == "BAMTS_STABLE_TSC")
+                        .expect("staged compiler path")
+                        .1
+                        .clone(),
+                );
+                let directory = staged.parent().expect("staged compiler directory");
+                assert_ne!(
+                    staged, self.installed,
+                    "staged executable must differ from installed compiler"
+                );
+                assert_ne!(
+                    directory,
+                    self.installed
+                        .parent()
+                        .expect("installed compiler directory"),
+                    "staged directory must differ from installed compiler directory"
+                );
+                let target = match self.file {
+                    StagedFile::Executable => staged,
+                    StagedFile::ExistingDeclaration => directory.join("lib.es5.d.ts"),
+                    StagedFile::NewDeclaration => directory.join("added-after-capture.d.ts"),
+                };
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&target)
+                    .expect("open staged file")
+                    .write_all(b"\n")
+                    .expect("append to staged file");
+                Ok(outcome)
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("checkout");
+        let compiler = compiler_pin()
+            .expect("supported host")
+            .program(&root, oracle_pins::COMPILER_COMMIT)
+            .expect("installed compiler");
+        let probe = crate::oracles::HashedFileProbe::hash_file(&compiler, STABLE_VERSION)
+            .expect("installed compiler");
+        let node = crate::corpus::NodeOracle::discover(&root)
+            .expect("pinned node")
+            .node()
+            .to_owned();
+        let driver = root.join("crates/bamts-verification/src/oracles/tsc_driver.mjs");
+        for file in [
+            StagedFile::Executable,
+            StagedFile::ExistingDeclaration,
+            StagedFile::NewDeclaration,
+        ] {
+            let oracle = TypeScriptOracle::new(
+                &probe,
+                shared_process(AppendAfterCapture {
+                    file,
+                    installed: compiler.clone(),
+                }),
+                node.clone(),
+                driver.clone(),
+            )
+            .expect("locked TypeScript");
+            let check = oracle
+                .plan(
+                    "// @noEmit: true\nconst a: number = \"bad\";\n",
+                    "index.ts",
+                    cell(&[ObservableKind::Diagnostics], CompilationPhase::Check),
+                )
+                .expect("diagnostics plan");
+            let error = oracle
+                .observe(&check)
+                .expect_err("changed captured compiler image must be refused");
+            assert_eq!(error.code(), ErrorCode::Digest);
+        }
     }
 
     #[test]
