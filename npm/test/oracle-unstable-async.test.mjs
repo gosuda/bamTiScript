@@ -80,11 +80,14 @@ test("package shape: the async subpath declares exactly Session, createAsyncServ
 
 test("Session and createSession are the same bindings the root export carries (re-export identity, not an oracle comparison)", (t) => {
   const compare = comparison(t, "bindings");
-  assert.strictEqual(asyncModule.Session, bamtiRoot.Session);
-  assert.strictEqual(asyncModule.createSession, bamtiRoot.createSession);
+  const { Session, createSession } = asyncModule;
   compare(
-    { Session: asyncModule.Session === bamtiRoot.Session, createSession: asyncModule.createSession === bamtiRoot.createSession },
-    { Session: true, createSession: true },
+    {
+      Session: typeof Session === "function" && Session === bamtiRoot.Session,
+      createSession: typeof createSession === "function" && createSession === bamtiRoot.createSession,
+      distinct: Session !== createSession,
+    },
+    { Session: true, createSession: true, distinct: true },
   );
 });
 
