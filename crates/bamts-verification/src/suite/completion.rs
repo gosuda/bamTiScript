@@ -11,16 +11,14 @@
 //!
 //! A merge discovers JSONL shard documents below a receipts root, rejects
 //! wrong catalog/runner/platform, absent/duplicate/stale rows, mixed run
-//! bindings, and foreign shard matrices, then delegates the bounded k-way
-//! merge to [`crate::evidence::merge_shards`].
+//! bindings, and foreign shard matrices, then stages the bounded k-way
+//! merge through `stage_shards`, validates the closed staged image, and
+//! only then publishes it.
 //!
 //! Runner bindings between the parsed key mode and the workflow-declared
 //! runner follow the matrix the four workflows declare:
 //! TypeScript→compiler, test262→interpreter|jit|aot, formal-quint→quint,
 //! formal-lean→lean, formal-redex→redex.
-//! Runners that do not name a runtime mode bind
-//! [`ExecutionMode::Aot`]: their obligations execute the AOT candidate
-//! substrate, so every (catalog, mode) pair recovers exactly one runner.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,16 +38,17 @@ use crate::{
     classification::{self, ClassificationState, NonPassState},
     evidence::{
         EvidenceHeader, EvidenceReader, EvidenceRow, EvidenceWriter, ExecutionBinding, PublishMode,
-        RunBinding, ToolchainPin, WorkingDirectoryPolicy, merge_shards,
+        RunBinding, ToolchainPin, WorkingDirectoryPolicy, admit_merge_row, stage_shards,
     },
     fsync,
     lane::{
         LaneBinding, LaneExecutor, LaneOutcome, LaneProcessResult, LaneRequest, LaneResponse,
         ProcessExecutor, ProcessObservation, ServingExecutor, derive_row,
     },
+    ledger_wiring::{FORMAL_CATALOGS, PROOF_OBSERVABLE, formal_obligation},
     rebuild::RELEASE_INDEX_PATH,
     schema,
-    shard::{ObligationKey, ShardIdentity, ShardSpec, validate_catalog},
+    shard::{ObligationKey, ShardIdentity, ShardSpec, require_token, validate_catalog},
     suite::{DEFAULT_SNAPSHOT_REL, verify_snapshot},
     sweep_report::{ReportRow, read_receipt},
 };
@@ -123,16 +122,15 @@ impl SuiteRunner {
         }
     }
 
-    /// Key mode this runner binds.  Non-runtime runners execute the AOT
-    /// candidate substrate and therefore bind `ExecutionMode::Aot`.
+    /// Key mode this runner binds.
     #[must_use]
     pub const fn execution_mode(self) -> crate::shard::ExecutionMode {
         match self {
-            Self::Interpreter => crate::shard::ExecutionMode::Interpreter,
-            Self::Jit => crate::shard::ExecutionMode::Jit,
-            Self::Compiler | Self::Aot | Self::Quint | Self::Lean | Self::Redex => {
-                crate::shard::ExecutionMode::Aot
+            Self::Interpreter | Self::Quint | Self::Lean | Self::Redex => {
+                crate::shard::ExecutionMode::Interpreter
             }
+            Self::Jit => crate::shard::ExecutionMode::Jit,
+            Self::Compiler | Self::Aot => crate::shard::ExecutionMode::Aot,
         }
     }
 }
@@ -206,26 +204,11 @@ pub fn resolve_runner(catalog: &str, runner: &str) -> Result<SuiteRunner> {
 ///
 /// Returns `None` when the pair is not workflow-declared; merges reject it.
 fn runner_for_mode(catalog: &str, mode: crate::shard::ExecutionMode) -> Option<SuiteRunner> {
-    let allowed = allowed_runners(catalog).ok()?;
-    use crate::shard::ExecutionMode as Mode;
-    let runner = match mode {
-        Mode::Interpreter => SuiteRunner::Interpreter,
-        Mode::Jit => SuiteRunner::Jit,
-        Mode::Aot => {
-            if catalog.starts_with("typescript-") {
-                SuiteRunner::Compiler
-            } else {
-                match catalog {
-                    "test262" => SuiteRunner::Aot,
-                    "formal-quint" => SuiteRunner::Quint,
-                    "formal-lean" => SuiteRunner::Lean,
-                    "formal-redex" => SuiteRunner::Redex,
-                    _ => return None,
-                }
-            }
-        }
-    };
-    allowed.contains(&runner).then_some(runner)
+    allowed_runners(catalog)
+        .ok()?
+        .iter()
+        .copied()
+        .find(|runner| runner.execution_mode() == mode)
 }
 
 /// Selected catalog plus the digests that name the current manifest image.
@@ -324,22 +307,20 @@ pub struct LogicalObligation {
 
 /// Converts every logical identifier of the catalog into an exact
 /// obligation key and declared observable set, in canonical sorted order.
-///
-/// TypeScript/test262 identifiers are `authority/runner/case#config#observable`;
-/// formal and target identifiers are `locator::name`, with a plain name
-/// falling back to the `default` configuration.  Keys are built injectively:
-/// the observable is folded into the configuration token so one case can
-/// carry several observables without colliding.
 pub fn materialize_obligations(
     catalog: &str,
     identifiers: &[String],
     runner: SuiteRunner,
     platform: &str,
 ) -> Result<Vec<LogicalObligation>> {
-    if platform.is_empty() {
+    require_token("obligation platform", platform)?;
+    if !allowed_runners(catalog)?.contains(&runner) {
         return Err(VerificationError::new(
             ErrorCode::Schema,
-            "obligation platform must be nonempty",
+            format!(
+                "runner `{}` is not workflow-declared for catalog `{catalog}`",
+                runner.as_str()
+            ),
         ));
     }
     let mode = runner.execution_mode();
@@ -357,7 +338,7 @@ pub fn materialize_obligations(
     Ok(obligations)
 }
 
-/// The lane key that proves one manifest identifier in `mode` on `platform`,
+/// The lane key that proves one manifest identifier in `mode`,
 /// with its declared observables. This is the one mapping between the two
 /// names of an obligation: receipts carry the key, the manifest the identifier.
 pub(crate) fn logical_obligation(
@@ -366,14 +347,45 @@ pub(crate) fn logical_obligation(
     mode: crate::shard::ExecutionMode,
     platform: &str,
 ) -> Result<LogicalObligation> {
-    let (case, configuration, observables) = parse_logical_identifier(catalog, identifier)?;
-    // TS/test262 cases are `runner/path` tokens after the authority
-    // prefix; every other family keeps its own identity segments.
-    let case = case
-        .strip_prefix(&format!("{catalog}/"))
-        .map_or_else(|| case.clone(), str::to_owned);
-    let key = ObligationKey::new(catalog, case, configuration, mode, platform)?;
-    Ok(LogicalObligation { key, observables })
+    if FORMAL_CATALOGS.contains(&catalog) {
+        let proof = formal_obligation(catalog, identifier)?;
+        if proof.key().mode() != mode {
+            return Err(VerificationError::new(
+                ErrorCode::Schema,
+                format!("mode `{mode:?}` does not match the proof key for `{catalog}`"),
+            ));
+        }
+        return Ok(LogicalObligation {
+            key: proof.key().clone(),
+            observables: BTreeSet::from([PROOF_OBSERVABLE.to_owned()]),
+        });
+    }
+
+    let reject = || {
+        VerificationError::new(
+            ErrorCode::Schema,
+            format!("catalog `{catalog}` has a malformed logical identifier `{identifier}`"),
+        )
+    };
+    if !catalog.starts_with("typescript-") && catalog != "test262" {
+        return Err(reject());
+    }
+    let (path, configuration) = identifier.split_once('#').ok_or_else(reject)?;
+    let (authority, case) = path.split_once('/').ok_or_else(reject)?;
+    let (config, observable) = configuration.split_once('#').ok_or_else(reject)?;
+    if case.is_empty() || config.is_empty() || observable.is_empty() || observable.contains('#') {
+        return Err(reject());
+    }
+    if authority != catalog {
+        return Err(VerificationError::new(
+            ErrorCode::Schema,
+            format!("logical identifier `{identifier}` does not name the `{catalog}` authority"),
+        ));
+    }
+    Ok(LogicalObligation {
+        key: ObligationKey::new(catalog, case, configuration, mode, platform)?,
+        observables: BTreeSet::from([observable.to_owned()]),
+    })
 }
 
 /// The modes every identifier of `catalog` must be proven in: one per runner
@@ -383,63 +395,6 @@ pub(crate) fn required_modes(catalog: &str) -> Result<Vec<crate::shard::Executio
         .iter()
         .map(|runner| runner.execution_mode())
         .collect())
-}
-
-/// Splits one logical identifier into〈case, configuration, observables〉.
-///
-/// The returned `case` still carries the authority prefix for TS/test262
-/// identifiers so callers can make the strip decision themselves.
-fn parse_logical_identifier(
-    catalog: &str,
-    identifier: &str,
-) -> Result<(String, String, BTreeSet<String>)> {
-    let reject = || {
-        VerificationError::new(
-            ErrorCode::Schema,
-            format!("catalog `{catalog}` has a malformed logical identifier `{identifier}`"),
-        )
-    };
-    if catalog.starts_with("typescript-") || catalog == "test262" {
-        let parts: Vec<&str> = identifier.split('#').collect();
-        let [case, configuration, observable] = parts.as_slice() else {
-            return Err(reject());
-        };
-        if case.is_empty() || configuration.is_empty() || observable.is_empty() {
-            return Err(reject());
-        }
-        let authority_prefix = format!("{catalog}/");
-        if !case.starts_with(&authority_prefix) {
-            return Err(VerificationError::new(
-                ErrorCode::Schema,
-                format!(
-                    "logical identifier `{identifier}` does not name the `{catalog}` authority"
-                ),
-            ));
-        }
-        return Ok((
-            (*case).to_owned(),
-            format!("{configuration}#{observable}"),
-            BTreeSet::from([(*observable).to_owned()]),
-        ));
-    }
-    if let Some((locator, name)) = identifier.split_once("::") {
-        if locator.is_empty() || name.is_empty() {
-            return Err(reject());
-        }
-        return Ok((
-            locator.to_owned(),
-            name.to_owned(),
-            BTreeSet::from([name.to_owned()]),
-        ));
-    }
-    if identifier.is_empty() {
-        return Err(reject());
-    }
-    Ok((
-        identifier.to_owned(),
-        "default".to_owned(),
-        BTreeSet::from([identifier.to_owned()]),
-    ))
 }
 
 fn load_obligation_classifications(
@@ -786,7 +741,7 @@ pub fn run_suite(root: &Path, request: &SuiteRunRequest) -> Result<SuiteReport> 
             Ok(SuiteReport {
                 catalog: request.catalog.clone(),
                 runner: runner.as_str().to_owned(),
-                platform: platform.clone(),
+                platform: keys[0].platform().to_owned(),
                 obligations: keys.len(),
                 rows: members.len(),
                 states,
@@ -984,6 +939,22 @@ pub fn recount_suite(root: &Path, request: &SuiteRecountRequest) -> Result<Suite
             ));
         };
         let obligation = &obligations[index];
+        if obligation.observables.len() != 1
+            || !obligation
+                .observables
+                .iter()
+                .any(|observable| *observable == row.facet())
+        {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!(
+                    "baseline row `{}` facet `{}` does not match the current obligation observables {:?}",
+                    row.key(),
+                    row.facet(),
+                    obligation.observables
+                ),
+            ));
+        }
         let lane_request = LaneRequest::new(
             lane_binding.clone(),
             (ordinal + 1) as u64,
@@ -1017,7 +988,7 @@ pub fn recount_suite(root: &Path, request: &SuiteRecountRequest) -> Result<Suite
 ///
 /// Discovery is bounded and rejects wrong catalog, mixed runner/platform,
 /// stale or wrong shard identities, mixed run bindings, and empty receipts.
-/// The ordered interleave is delegated to [`merge_shards`], which keeps one
+/// The ordered interleave is staged by `stage_shards`, which keeps one
 /// live row per shard and rejects missing/extra/duplicate rows.
 pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteReport> {
     let catalog = request.catalog.as_str();
@@ -1053,16 +1024,17 @@ pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteRepo
                 format!("{}: receipt carries no obligation rows", path.display()),
             ));
         };
-        let header = reader.header().clone();
-        let _footer = reader.finish()?;
         if first_row.key().catalog() != catalog {
-            // A workflow may pass the shared receipts root; only complete,
-            // internally valid documents for other catalogs are ignored.
+            admit_merge_row(&first_row, first_row.key())?;
+            while let Some(row) = reader.next_row()? {
+                admit_merge_row(&row, first_row.key())?;
+            }
+            reader.finish()?;
             continue;
         }
         probes.push(ShardProbe {
             path: path.clone(),
-            header,
+            header: reader.header().clone(),
             first_row,
         });
     }
@@ -1168,13 +1140,53 @@ pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteRepo
     }
 
     let shard_paths: Vec<PathBuf> = probes.iter().map(|probe| probe.path.clone()).collect();
-    merge_shards(&shard_paths, &keys, out, mode)?;
+    let staged = stage_shards(&shard_paths, &keys, out)?;
 
-    // Bounded closure proof: the published image streams again and its
-    // footer must account for exactly the canonical catalog.
-    let mut reader = EvidenceReader::open(out)?;
+    let mut reader = staged.open()?;
+    if *reader.header().binding() != current_binding {
+        return Err(VerificationError::new(
+            ErrorCode::Digest,
+            "staged merge run binding differs from the current binding",
+        ));
+    }
+    if reader.header().execution() != probes[0].header.execution() {
+        return Err(VerificationError::new(
+            ErrorCode::Digest,
+            "staged merge execution binding differs from the probed shard execution",
+        ));
+    }
     let mut states: BTreeMap<String, usize> = BTreeMap::new();
-    while let Some(row) = reader.next_row()? {
+    for (index, obligation) in obligations.iter().enumerate() {
+        let Some(row) = reader.next_row()? else {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!(
+                    "staged merge is missing row {index} for `{}`",
+                    obligation.key
+                ),
+            ));
+        };
+        if row.key() != &obligation.key {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!(
+                    "staged merge row {index} is `{}`, expected `{}`",
+                    row.key(),
+                    obligation.key
+                ),
+            ));
+        }
+        if row.observables() != &obligation.observables {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!(
+                    "staged merge row `{}` observables {:?} do not equal the declared observables {:?}",
+                    row.key(),
+                    row.observables(),
+                    obligation.observables
+                ),
+            ));
+        }
         *states.entry(row.state().as_str().to_owned()).or_default() += 1;
     }
     let footer = reader.finish()?;
@@ -1188,14 +1200,17 @@ pub fn merge_suite(root: &Path, request: &SuiteMergeRequest) -> Result<SuiteRepo
             ),
         ));
     }
+    let obligation_set_digest = footer.obligation_set_digest().to_owned();
+    let platform = keys[0].platform().to_owned();
+    staged.publish(mode)?;
     Ok(SuiteReport {
         catalog: catalog.to_owned(),
         runner: runner.as_str().to_owned(),
-        platform: platform.clone(),
+        platform,
         obligations: keys.len(),
         rows: footer.row_count(),
         states,
-        obligation_set_digest: crate::shard::digest_obligation_set(keys.iter()),
+        obligation_set_digest,
         out: out.to_path_buf(),
         shard: ShardSpec::unsharded(),
         documents: shard_paths.len(),
@@ -1982,6 +1997,9 @@ mod tests {
     use super::*;
     use crate::{evidence::TerminalState, shard::ExecutionMode};
 
+    const FORMAL_POLICY_PLATFORM: &str = "x86_64-unknown-linux-gnu";
+    const DARWIN_PRODUCER: &str = "aarch64-apple-darwin";
+
     struct Scratch {
         root: PathBuf,
     }
@@ -2365,7 +2383,7 @@ mod tests {
                 .map(|entry| (*entry).to_owned())
                 .collect::<Vec<_>>(),
             SuiteRunner::Redex,
-            "ubuntu-latest",
+            DARWIN_PRODUCER,
         )
         .expect("obligations");
         assert_eq!(obligations.len(), 7);
@@ -2392,45 +2410,98 @@ mod tests {
     }
 
     #[test]
-    fn a_formal_name_may_itself_contain_the_separator() {
-        let (case, configuration, observables) = parse_logical_identifier(
-            "formal-redex",
-            "ecmascript/semantics.rkt::rule::property_get",
-        )
-        .expect("the manifest declares identifiers of this shape");
-        assert_eq!(case, "ecmascript/semantics.rkt");
-        assert_eq!(configuration, "rule::property_get");
-        assert_eq!(
-            observables,
-            BTreeSet::from(["rule::property_get".to_owned()])
-        );
+    fn formal_materialization_preserves_proof_identity_across_producer_hosts() {
+        for (catalog, runner, identifier) in [
+            (
+                "formal-lean",
+                SuiteRunner::Lean,
+                "Bamti/Abi.lean::generation_never_wraps",
+            ),
+            (
+                "formal-quint",
+                SuiteRunner::Quint,
+                "bytecode_cache_keys.qnt::CacheFieldIsolation",
+            ),
+            (
+                "formal-redex",
+                SuiteRunner::Redex,
+                "ecmascript/modules.rkt::rule::dynamic_import",
+            ),
+        ] {
+            let identifiers = [identifier.to_owned()];
+            for host in [DARWIN_PRODUCER, FORMAL_POLICY_PLATFORM] {
+                let obligations = materialize_obligations(catalog, &identifiers, runner, host)
+                    .expect("formal proof obligation");
+                assert_eq!(obligations.len(), 1, "{catalog}/{identifier} on {host}");
+                let obligation = &obligations[0];
+                assert_eq!(obligation.key.catalog(), catalog);
+                assert_eq!(obligation.key.case(), identifier);
+                assert_eq!(obligation.key.configuration(), "default");
+                assert_eq!(obligation.key.mode(), ExecutionMode::Interpreter);
+                assert_eq!(obligation.key.platform(), FORMAL_POLICY_PLATFORM);
+                assert_eq!(obligation.observables, BTreeSet::from(["proof".to_owned()]));
+            }
+            assert_eq!(runner.execution_mode(), ExecutionMode::Interpreter);
+            assert_eq!(
+                required_modes(catalog).expect("formal mode"),
+                [ExecutionMode::Interpreter]
+            );
+            assert_eq!(
+                runner_for_mode(catalog, ExecutionMode::Interpreter),
+                Some(runner)
+            );
+            for mode in [ExecutionMode::Aot, ExecutionMode::Jit] {
+                assert_eq!(runner_for_mode(catalog, mode), None, "{catalog}/{mode:?}");
+            }
+        }
     }
 
     #[test]
-    fn test262_is_proven_in_all_three_modes_and_other_catalogs_in_one() {
-        use crate::shard::ExecutionMode as Mode;
+    fn runtime_modes_and_compiler_mode_recover_only_declared_runners() {
         assert_eq!(
-            required_modes("test262").expect("modes"),
-            [Mode::Interpreter, Mode::Jit, Mode::Aot]
+            required_modes("test262").expect("runtime modes"),
+            [
+                ExecutionMode::Interpreter,
+                ExecutionMode::Jit,
+                ExecutionMode::Aot
+            ]
         );
-        for catalog in ["typescript-7.0.2", "formal-redex"] {
-            assert_eq!(required_modes(catalog).expect("modes"), [Mode::Aot]);
+        for (mode, runner) in [
+            (ExecutionMode::Interpreter, SuiteRunner::Interpreter),
+            (ExecutionMode::Jit, SuiteRunner::Jit),
+            (ExecutionMode::Aot, SuiteRunner::Aot),
+        ] {
+            assert_eq!(runner_for_mode("test262", mode), Some(runner));
         }
+        for catalog in ["typescript-7.0.2", "typescript-6.0.2", "typescript-5.9.3"] {
+            assert_eq!(
+                required_modes(catalog).expect("compiler mode"),
+                [ExecutionMode::Aot]
+            );
+            assert_eq!(
+                runner_for_mode(catalog, ExecutionMode::Aot),
+                Some(SuiteRunner::Compiler)
+            );
+            for mode in [ExecutionMode::Interpreter, ExecutionMode::Jit] {
+                assert_eq!(runner_for_mode(catalog, mode), None, "{catalog}/{mode:?}");
+            }
+        }
+    }
+
+    fn redex_key(case: &str) -> ObligationKey {
+        ObligationKey::new(
+            "formal-redex",
+            case,
+            "default",
+            ExecutionMode::Interpreter,
+            FORMAL_POLICY_PLATFORM,
+        )
+        .expect("formal Redex key")
     }
 
     #[test]
     fn suite_never_mints_pass_without_exact_observables() {
-        fn key(case: &str) -> ObligationKey {
-            ObligationKey::new(
-                "formal-redex",
-                case,
-                "default",
-                ExecutionMode::Aot,
-                "ubuntu-latest",
-            )
-            .expect("key")
-        }
-        let declared = BTreeSet::from(["jit.a".to_owned()]);
+        let declared = BTreeSet::from(["proof".to_owned()]);
         let binding = LaneBinding::unbound(
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         )
@@ -2438,7 +2509,7 @@ mod tests {
         let request = LaneRequest::new(
             binding.clone(),
             7,
-            key("jit.a"),
+            redex_key("ecmascript/modules.rkt::rule::dynamic_import"),
             declared,
             vec!["bamts-verification::suite::worker".to_owned()],
             WorkingDirectoryPolicy::RepositoryRoot,
@@ -2450,7 +2521,7 @@ mod tests {
                 &LaneResponse::new(
                     binding.clone(),
                     request_id,
-                    key("jit.a"),
+                    request.key().clone(),
                     LaneOutcome::Completed { artifacts },
                 )
                 .expect("response"),
@@ -2459,7 +2530,7 @@ mod tests {
         };
         // Claimed completion with the exact declared artifact set, correct
         // binding, request_id, and key: only the parent derivation may turn this into PASS.
-        let exact = BTreeMap::from([("jit.a".to_owned(), hex(9))]);
+        let exact = BTreeMap::from([("proof".to_owned(), hex(9))]);
         let row = derive_row(
             &request,
             LaneProcessResult {
@@ -2477,7 +2548,10 @@ mod tests {
         extra.insert("stderr".to_owned(), hex(4));
         for body in [
             response_completed(exact.clone(), 8),
-            response_completed(BTreeMap::from([("other".to_owned(), hex(9))]), 7),
+            response_completed(
+                BTreeMap::from([("rule::dynamic_import".to_owned(), hex(9))]),
+                7,
+            ),
             response_completed(extra, 7),
         ] {
             let row = derive_row(
@@ -2512,7 +2586,7 @@ mod tests {
                     key.clone(),
                     vec!["bamts-verification::suite::worker".to_owned()],
                     WorkingDirectoryPolicy::RepositoryRoot,
-                    BTreeSet::from([key.configuration().to_owned()]),
+                    BTreeSet::from(["proof".to_owned()]),
                     BTreeMap::new(),
                     TerminalState::BlockingFail,
                     1,
@@ -2562,13 +2636,17 @@ mod tests {
     fn merge_closure_rejects_missing_extra_and_stale_rows() {
         let (scratch, sorted) = manifest_root(
             "merge",
-            &["jit.a", "jit.b", "jit.c", "jit.d", "jit.e", "jit.f"],
+            &[
+                "control::bytecode/simulation.rkt::src~bc::deterministic-examples",
+                "ecmascript/modules.rkt::rule::dynamic_import",
+                "jit.c",
+                "jit.d",
+                "jit.e",
+                "jit.f",
+            ],
         );
         let root = scratch.root.clone();
-        let obligations =
-            materialize_obligations("formal-redex", &sorted, SuiteRunner::Redex, "ubuntu-latest")
-                .expect("obligations");
-        let keys: Vec<ObligationKey> = obligations.into_iter().map(|entry| entry.key).collect();
+        let keys: Vec<ObligationKey> = sorted.iter().map(|case| redex_key(case)).collect();
         let receipts = root.join("receipts");
         for index in 0..3u32 {
             write_shard(
@@ -2583,7 +2661,7 @@ mod tests {
             .expect("complete merge");
         assert_eq!(report.rows, keys.len());
         assert_eq!(report.documents, 3);
-        assert_eq!(report.platform, "ubuntu-latest");
+        assert_eq!(report.platform, FORMAL_POLICY_PLATFORM);
         assert_eq!(report.runner, "redex");
         assert_eq!(report.states.get("BLOCKING_FAIL"), Some(&keys.len()));
         assert_eq!(
@@ -2602,7 +2680,7 @@ mod tests {
                 ShardSpec::new(index, 3).expect("spec"),
             );
         }
-        assert!(
+        assert_eq!(
             merge_for_tests(
                 &root,
                 "formal-redex",
@@ -2610,8 +2688,9 @@ mod tests {
                 &root.join("out.jsonl"),
                 PublishMode::Replace
             )
-            .is_err(),
-            "missing shard must be rejected"
+            .expect_err("missing shard must be rejected")
+            .code(),
+            ErrorCode::SetMismatch
         );
 
         // A stale run binding (other authority digest) aborts the merge.
@@ -2628,7 +2707,7 @@ mod tests {
                             keys[case].clone(),
                             vec![],
                             WorkingDirectoryPolicy::RepositoryRoot,
-                            BTreeSet::from([keys[case].configuration().to_owned()]),
+                            BTreeSet::from(["proof".to_owned()]),
                             BTreeMap::new(),
                             TerminalState::BlockingFail,
                             1,
@@ -2686,14 +2765,7 @@ mod tests {
                 ShardSpec::new(index, 3).expect("spec"),
             );
         }
-        let foreign = ObligationKey::new(
-            "formal-redex",
-            "aaa.foreign",
-            "default",
-            ExecutionMode::Aot,
-            "ubuntu-latest",
-        )
-        .expect("foreign key");
+        let foreign = redex_key("aaa.foreign");
         let mut foreign_keys = keys.clone();
         foreign_keys[0] = foreign;
         write_shard(
@@ -2702,7 +2774,7 @@ mod tests {
             &foreign_keys,
             ShardSpec::new(0, 3).expect("spec"),
         );
-        assert!(
+        assert_eq!(
             merge_for_tests(
                 &root,
                 "formal-redex",
@@ -2710,64 +2782,150 @@ mod tests {
                 &root.join("out3.jsonl"),
                 PublishMode::Replace
             )
-            .is_err(),
-            "extra row must be rejected"
+            .expect_err("extra row must be rejected")
+            .code(),
+            ErrorCode::SetMismatch
         );
 
-        // A runner mode no workflow declares is rejected before merging.
-        let wrong_mode = root.join("wrong-mode");
-        fs::create_dir_all(&wrong_mode).expect("dir");
-        let wrong_keys: Vec<ObligationKey> = sorted
-            .iter()
-            .map(|identifier| {
-                ObligationKey::new(
+        let invalid = root.join("wrong-mode");
+        for (mode, platform, error) in [
+            (
+                ExecutionMode::Jit,
+                FORMAL_POLICY_PLATFORM,
+                ErrorCode::Schema,
+            ),
+            (
+                ExecutionMode::Aot,
+                FORMAL_POLICY_PLATFORM,
+                ErrorCode::Schema,
+            ),
+            (
+                ExecutionMode::Interpreter,
+                DARWIN_PRODUCER,
+                ErrorCode::SetMismatch,
+            ),
+        ] {
+            let mut wrong_keys = Vec::with_capacity(sorted.len());
+            for identifier in &sorted {
+                wrong_keys.push(
+                    ObligationKey::new("formal-redex", identifier, "default", mode, platform)
+                        .expect("well-formed but foreign formal key"),
+                );
+            }
+            write_shard(&invalid, "only.jsonl", &wrong_keys, ShardSpec::unsharded());
+            assert_eq!(
+                merge_for_tests(
+                    &root,
                     "formal-redex",
-                    identifier,
-                    "default",
-                    ExecutionMode::Jit,
-                    "ubuntu-latest",
+                    &invalid,
+                    &root.join("out4.jsonl"),
+                    PublishMode::Replace
                 )
-                .expect("key")
-            })
-            .collect();
+                .expect_err("foreign formal mode or policy platform must fail")
+                .code(),
+                error,
+                "{mode:?}/{platform}"
+            );
+        }
+    }
+
+    fn replace_second_proof_with_diagnostics(path: &Path) -> String {
+        let text = fs::read_to_string(path).expect("receipt");
+        let line = text.lines().nth(2).expect("second row after header");
+        let forged = text.replacen(line, &line.replace("\"proof\"", "\"diagnostics\""), 1);
+        fs::write(path, &forged).expect("edited receipt");
+        forged
+    }
+
+    #[test]
+    fn merge_rejects_a_later_diagnostics_pass_in_place_of_formal_proof() {
+        let (scratch, _) = manifest_root("merge-facet", &["jit.a", "jit.b"]);
+        let request = SuiteMergeRequest {
+            catalog: "formal-redex".to_owned(),
+            receipts: scratch.root.join("receipts"),
+            out: scratch.root.join("merged.jsonl"),
+            publish: PublishMode::Replace,
+        };
+        let keys = [redex_key("jit.a"), redex_key("jit.b")];
         let header = EvidenceHeader::new(
-            ShardIdentity::plan(ShardSpec::new(0, 1).expect("spec"), &wrong_keys).expect("plan"),
-            binding_for_tests(&root),
+            ShardIdentity::plan(ShardSpec::unsharded(), &keys).expect("plan"),
+            binding_for_tests(&scratch.root),
             ExecutionBinding::local_for_tests(),
         )
         .expect("header");
-        let file = File::create(wrong_mode.join("only.jsonl")).expect("file");
-        let mut writer = EvidenceWriter::new(file, header).expect("writer");
-        for key in &wrong_keys {
-            writer
-                .write_row(
-                    &EvidenceRow::new(
-                        key.clone(),
-                        vec![],
-                        WorkingDirectoryPolicy::RepositoryRoot,
-                        BTreeSet::from(["default".to_owned()]),
-                        BTreeMap::new(),
-                        TerminalState::BlockingFail,
-                        1,
-                        "wrong runner mode",
-                    )
-                    .expect("row"),
-                )
-                .expect("write");
-        }
-        writer.finish().expect("finish");
-        assert_eq!(
-            merge_for_tests(
-                &root,
-                "formal-redex",
-                &wrong_mode,
-                &root.join("out4.jsonl"),
-                PublishMode::Replace
+        let mut bytes = Vec::new();
+        let mut writer = EvidenceWriter::new(&mut bytes, header).expect("writer");
+        for key in keys {
+            let row = EvidenceRow::new(
+                key,
+                vec!["bamts-verification::suite::worker".to_owned()],
+                WorkingDirectoryPolicy::RepositoryRoot,
+                BTreeSet::from(["proof".to_owned()]),
+                BTreeMap::from([("proof".to_owned(), hex(9))]),
+                TerminalState::Pass,
+                1,
+                "matched",
             )
-            .expect_err("undeclared runner mode must fail")
-            .code(),
-            ErrorCode::Schema
+            .expect("proof row");
+            writer.write_row(&row).expect("write proof");
+        }
+        writer.finish().expect("complete shard");
+        let shard = scratch.write("receipts/only.jsonl", &bytes);
+        let report = merge_suite(&scratch.root, &request).expect("valid proof merge");
+        assert_eq!(report.states.get("PASS"), Some(&2));
+        let published = fs::read(&request.out).expect("published receipt");
+
+        replace_second_proof_with_diagnostics(&shard);
+        let rows = read_receipt(&shard).expect("internally valid diagnostics pass");
+        assert_eq!(rows[1].key(), &redex_key("jit.b"));
+        assert_eq!(rows[1].facet(), "diagnostics");
+        assert!(rows[1].state().is_pass());
+        let error =
+            merge_suite(&scratch.root, &request).expect_err("diagnostics cannot prove jit.b");
+        assert_eq!(error.code(), ErrorCode::SetMismatch);
+        assert_eq!(fs::read(&request.out).expect("retained receipt"), published);
+    }
+
+    #[test]
+    fn merge_cannot_ignore_a_selected_row_after_a_foreign_one() {
+        let (scratch, _) = manifest_root("foreign-first", &["jit.a", "jit.b"]);
+        let keys = [redex_key("jit.a"), redex_key("jit.b")];
+        let foreign = ObligationKey::new(
+            "formal-lean",
+            "Bamti/Abi.lean::generation_never_wraps",
+            "default",
+            ExecutionMode::Interpreter,
+            FORMAL_POLICY_PLATFORM,
+        )
+        .expect("Lean key");
+        let receipts = scratch.root.join("receipts");
+        let out = scratch.root.join("merged.jsonl");
+        let merge = || {
+            merge_for_tests(
+                &scratch.root,
+                "formal-redex",
+                &receipts,
+                &out,
+                PublishMode::Replace,
+            )
+        };
+        let spec = ShardSpec::unsharded();
+        write_shard(&receipts, "redex.jsonl", &keys, spec);
+        write_shard(
+            &receipts,
+            "other.jsonl",
+            std::slice::from_ref(&foreign),
+            spec,
         );
+        let report = merge().expect("independent catalog");
+        assert_eq!((report.rows, report.documents), (2, 1));
+        let published = fs::read(&out).expect("published evidence");
+        write_shard(&receipts, "other.jsonl", &[foreign, keys[0].clone()], spec);
+        assert_eq!(
+            merge().expect_err("hidden row").code(),
+            ErrorCode::SetMismatch
+        );
+        assert_eq!(fs::read(&out).expect("retained evidence"), published);
     }
 
     #[test]
@@ -2775,7 +2933,7 @@ mod tests {
         let (scratch, sorted) = manifest_root("two-half", &["jit.a", "jit.b", "jit.c", "jit.d"]);
         let root = scratch.root.clone();
         let obligations =
-            materialize_obligations("formal-redex", &sorted, SuiteRunner::Redex, "ubuntu-latest")
+            materialize_obligations("formal-redex", &sorted, SuiteRunner::Redex, DARWIN_PRODUCER)
                 .expect("obligations");
         let keys: Vec<ObligationKey> = obligations.into_iter().map(|entry| entry.key).collect();
         let receipts = root.join("two");
@@ -2791,6 +2949,7 @@ mod tests {
         let report = merge_for_tests(&root, "formal-redex", &receipts, &out, PublishMode::Replace)
             .expect("two-half closure");
         assert_eq!(report.documents, 2);
+        assert_eq!(report.platform, FORMAL_POLICY_PLATFORM);
         assert_eq!(report.rows, keys.len());
         let canonical = fs::read(&out).expect("canonical output");
         merge_for_tests(&root, "formal-redex", &receipts, &out, PublishMode::Replace)
@@ -2812,7 +2971,7 @@ mod tests {
             duplicate.join("shard-1.jsonl"),
         )
         .expect("shard 1");
-        assert!(
+        assert_eq!(
             merge_for_tests(
                 &root,
                 "formal-redex",
@@ -2820,8 +2979,9 @@ mod tests {
                 &out,
                 PublishMode::Replace
             )
-            .is_err(),
-            "duplicate row must be rejected"
+            .expect_err("duplicate row must be rejected")
+            .code(),
+            ErrorCode::Duplicate
         );
         assert_eq!(
             fs::read(&out).expect("preserved output"),
@@ -2845,7 +3005,7 @@ mod tests {
                 shard: ShardSpec::unsharded(),
                 receipt: receipt.clone(),
                 runner: "redex".to_owned(),
-                platform: "ubuntu-latest".to_owned(),
+                platform: bamts_platform::host_triple(),
                 execution: ExecutionBinding::local_for_tests(),
             },
         )
@@ -2857,6 +3017,9 @@ mod tests {
         let mut rows = 0;
         while let Some(row) = reader.next_row().expect("row") {
             assert_eq!(row.state(), TerminalState::BlockingFail);
+            assert_eq!(row.key().mode(), ExecutionMode::Interpreter);
+            assert_eq!(row.key().platform(), FORMAL_POLICY_PLATFORM);
+            assert_eq!(row.observables(), &BTreeSet::from(["proof".to_owned()]));
             rows += 1;
         }
         assert_eq!(reader.finish().expect("footer").row_count(), rows);
@@ -2875,20 +3038,12 @@ mod tests {
                 shard: ShardSpec::unsharded(),
                 receipt: baseline.clone(),
                 runner: "redex".to_owned(),
-                platform: "ubuntu-latest".to_owned(),
+                platform: bamts_platform::host_triple(),
                 execution: ExecutionBinding::local_for_tests(),
             },
         )
         .expect("baseline run");
-        // Every case names its own observable, which would give each row a
-        // facet, and so a family, of its own. Share one so rows can group.
-        let mut text = fs::read_to_string(&baseline).expect("baseline text");
-        for identifier in identifiers {
-            text = text.replace(
-                &format!("\"observables\":[\"{identifier}\"]"),
-                "\"observables\":[\"redex\"]",
-            );
-        }
+        let text = fs::read_to_string(&baseline).expect("baseline text");
         let detail = text
             .lines()
             .find_map(|line| {
@@ -2909,6 +3064,7 @@ mod tests {
         );
         fs::write(&baseline, edited).expect("edited baseline");
         let rows = crate::sweep_report::read_receipt(&baseline).expect("readable baseline");
+        assert!(rows.iter().all(|row| row.facet() == "proof"));
         let family_of = |index: usize| rows[index].family().expect("failing row");
         let (alpha, beta) = (family_of(0), family_of(1));
         assert_ne!(alpha, beta);
@@ -2937,21 +3093,13 @@ mod tests {
         assert_eq!(one.before.len(), 1);
         assert_eq!(one.after.len(), 1);
         assert_eq!(one.before[0].key(), one.after[0].key());
-        assert!(
-            one.before[0].key().case().ends_with("jit.b"),
-            "{:?}",
-            one.before[0].key()
-        );
-        assert_eq!(one.after[0].key().platform(), "ubuntu-latest");
+        assert_eq!(one.after[0].key(), &redex_key("jit.b"));
+        assert_eq!(one.after[0].facet(), "proof");
 
         let two = recount_suite(&scratch.root, &recount_request(&baseline, &alpha))
             .expect("recount of the two-row family");
         let cases: Vec<&str> = two.after.iter().map(|row| row.key().case()).collect();
-        assert_eq!(cases.len(), 2, "{cases:?}");
-        assert!(
-            cases[0].ends_with("jit.a") && cases[1].ends_with("jit.c"),
-            "{cases:?}"
-        );
+        assert_eq!(cases, ["jit.a", "jit.c"]);
         assert!(two.after.iter().all(|row| !row.state().is_pass()));
     }
 
@@ -2967,7 +3115,7 @@ mod tests {
                 let is_row = value["body"]["key"].to_string().contains("jit.c");
                 if is_row {
                     value["body"]["state"] = serde_json::Value::from("PASS");
-                    value["body"]["artifacts"] = serde_json::json!({"redex": "0".repeat(64)});
+                    value["body"]["artifacts"] = serde_json::json!({"proof": "0".repeat(64)});
                 }
                 value.to_string()
             })
@@ -3004,15 +3152,12 @@ mod tests {
     fn an_even_sample_has_the_exact_size_and_reaches_both_halves() {
         let rows: Vec<ReportRow> = (0..10)
             .map(|index| {
-                let key = ObligationKey::new(
-                    "formal-redex",
-                    format!("case-{index}"),
-                    "default",
-                    ExecutionMode::Interpreter,
-                    "ubuntu-latest",
+                ReportRow::new(
+                    redex_key(&format!("case-{index}")),
+                    "proof",
+                    TerminalState::Pass,
+                    "",
                 )
-                .expect("key");
-                ReportRow::new(key, "redex", TerminalState::Pass, "")
             })
             .collect();
         for count in 0..=12 {
@@ -3038,6 +3183,24 @@ mod tests {
     }
 
     #[test]
+    fn recount_rejects_a_selected_formal_failure_with_a_diagnostics_facet() {
+        let (scratch, baseline, ..) = two_family_baseline(&["jit.a", "jit.b", "jit.c"]);
+        let original = replace_second_proof_with_diagnostics(&baseline);
+        let rows = read_receipt(&baseline).expect("well-formed baseline");
+        assert_eq!(rows[1].key(), &redex_key("jit.b"));
+        assert_eq!(rows[1].facet(), "diagnostics");
+        let family = rows[1].family().expect("selected failure family");
+
+        let error = recount_suite(&scratch.root, &recount_request(&baseline, &family))
+            .expect_err("diagnostics cannot replace a proof failure");
+        assert_eq!(error.code(), ErrorCode::SetMismatch);
+        assert_eq!(
+            fs::read(&baseline).expect("retained baseline"),
+            original.as_bytes()
+        );
+    }
+
+    #[test]
     fn recount_refuses_a_baseline_the_catalog_no_longer_contains() {
         let (_scratch, baseline, _, beta) = two_family_baseline(&["jit.a", "jit.b", "jit.c"]);
         let (smaller, _) = manifest_root("recount-smaller", &["jit.a", "jit.c"]);
@@ -3049,19 +3212,7 @@ mod tests {
     #[test]
     fn directory_selection_has_no_sample_cap() {
         fn row(case: &str, state: TerminalState) -> ReportRow {
-            ReportRow::new(
-                ObligationKey::new(
-                    "formal-redex",
-                    case,
-                    "default",
-                    ExecutionMode::Interpreter,
-                    "ubuntu-latest",
-                )
-                .expect("key"),
-                "redex",
-                state,
-                "",
-            )
+            ReportRow::new(redex_key(case), "proof", state, "")
         }
         let mut rows = Vec::new();
         for index in 0..251 {

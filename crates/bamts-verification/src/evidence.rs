@@ -10,8 +10,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     ErrorCode, Result, VerificationError,
     corpus::NORMALIZED_ENV,
+    ledger_wiring::{FORMAL_CATALOGS, PROOF_OBSERVABLE, formal_obligation},
     shard::{ObligationKey, ShardIdentity, ShardSpec, hex_digest, require_sha256, require_token},
 };
 
@@ -805,50 +807,20 @@ fn publish_streaming<I>(
 where
     I: IntoIterator<Item = EvidenceRow>,
 {
-    let parent = dest
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| io_path(parent, error))?;
-    let temp = sibling_temp(dest);
-    let outcome = (|| {
-        let file = File::create(&temp).map_err(|error| io_path(&temp, error))?;
-        let mut write = FaultyWrite {
+    let (staged, file) = StagedEvidence::create(dest)?;
+    let mut writer = EvidenceWriter::new(
+        FaultyWrite {
             inner: file,
             written: 0,
             fail_after_bytes,
-        };
-        let mut writer = EvidenceWriter::new(&mut write, header)?;
-        for row in rows {
-            writer.write_row(&row)?;
-        }
-        writer.finish()?;
-        Ok(())
-    })();
-    if let Err(error) = outcome {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
+        },
+        header,
+    )?;
+    for row in rows {
+        writer.write_row(&row)?;
     }
-    match mode {
-        PublishMode::Replace => {
-            fs::rename(&temp, dest).map_err(|error| io_path(dest, error))?;
-        }
-        PublishMode::Check => {
-            let published = fs::read(&temp).map_err(|error| io_path(&temp, error))?;
-            let _ = fs::remove_file(&temp);
-            let existing = fs::read(dest).map_err(|error| io_path(dest, error))?;
-            if published != existing {
-                return Err(VerificationError::new(
-                    ErrorCode::Digest,
-                    format!(
-                        "{} differs from the published evidence image",
-                        dest.display()
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
+    writer.finish()?;
+    staged.publish(mode)
 }
 
 /// K-way merge of shard documents against the canonical catalog order.
@@ -860,6 +832,136 @@ pub fn merge_shards(
     dest: &Path,
     mode: PublishMode,
 ) -> Result<()> {
+    stage_shards(paths, catalog, dest)?.publish(mode)
+}
+
+pub(crate) struct StagedEvidence<'a> {
+    dest: &'a Path,
+    temp: PathBuf,
+    armed: bool,
+}
+
+static STAGED_EVIDENCE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+impl<'a> StagedEvidence<'a> {
+    pub(crate) fn create(dest: &'a Path) -> Result<(Self, File)> {
+        let parent = dest
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| io_path(parent, error))?;
+        let nonce = STAGED_EVIDENCE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let name = dest
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("evidence.jsonl");
+        let temp = dest.with_file_name(format!(".{name}.{}.{nonce}.tmp", std::process::id()));
+        let file = File::create_new(&temp).map_err(|error| io_path(&temp, error))?;
+        Ok((
+            Self {
+                dest,
+                temp,
+                armed: true,
+            },
+            file,
+        ))
+    }
+
+    pub(crate) fn open(&self) -> Result<EvidenceReader<BufReader<File>>> {
+        EvidenceReader::open(&self.temp)
+    }
+
+    pub(crate) fn publish(mut self, mode: PublishMode) -> Result<()> {
+        match mode {
+            PublishMode::Replace => {
+                fs::rename(&self.temp, self.dest).map_err(|error| io_path(self.dest, error))?;
+            }
+            PublishMode::Check => {
+                if !files_equal(&self.temp, self.dest)? {
+                    return Err(VerificationError::new(
+                        ErrorCode::Digest,
+                        format!(
+                            "{} differs from the published evidence image",
+                            self.dest.display()
+                        ),
+                    ));
+                }
+                fs::remove_file(&self.temp).map_err(|error| io_path(&self.temp, error))?;
+            }
+        }
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for StagedEvidence<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
+}
+
+fn files_equal(left: &Path, right: &Path) -> Result<bool> {
+    let mut left_reader = BufReader::new(File::open(left).map_err(|error| io_path(left, error))?);
+    let mut right_reader =
+        BufReader::new(File::open(right).map_err(|error| io_path(right, error))?);
+    let mut left_buf = [0_u8; 8192];
+    let mut right_buf = [0_u8; 8192];
+    loop {
+        let left_read = read_chunk(&mut left_reader, &mut left_buf, left)?;
+        let right_read = read_chunk(&mut right_reader, &mut right_buf, right)?;
+        if left_read != right_read || left_buf[..left_read] != right_buf[..right_read] {
+            return Ok(false);
+        }
+        if left_read == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_chunk(reader: &mut impl Read, buf: &mut [u8], path: &Path) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_path(path, error)),
+        }
+    }
+    Ok(filled)
+}
+
+pub(crate) fn admit_merge_row(row: &EvidenceRow, first: &ObligationKey) -> Result<()> {
+    let key = row.key();
+    if key.catalog() != first.catalog()
+        || key.mode() != first.mode()
+        || key.platform() != first.platform()
+    {
+        return Err(VerificationError::new(
+            ErrorCode::SetMismatch,
+            format!("receipt row `{key}` does not belong to the same lane as `{first}`"),
+        ));
+    }
+    if FORMAL_CATALOGS.contains(&key.catalog())
+        && (key != formal_obligation(key.catalog(), key.case())?.key()
+            || row.observables().len() != 1
+            || !row.observables().contains(PROOF_OBSERVABLE))
+    {
+        return Err(VerificationError::new(
+            ErrorCode::SetMismatch,
+            format!("formal receipt row `{key}` must match its canonical proof obligation"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_shards<'a>(
+    paths: &[PathBuf],
+    catalog: &[ObligationKey],
+    dest: &'a Path,
+) -> Result<StagedEvidence<'a>> {
     crate::shard::validate_catalog(catalog)?;
     if paths.is_empty() {
         return Err(schema("merge requires at least one shard"));
@@ -953,67 +1055,41 @@ pub fn merge_shards(
         binding.ok_or_else(|| schema("merge produced no run binding"))?,
         execution.ok_or_else(|| schema("merge produced no execution binding"))?,
     )?;
-    let parent = dest
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| io_path(parent, error))?;
-    let temp = sibling_temp(dest);
-    let outcome = (|| {
-        let file = File::create(&temp).map_err(|error| io_path(&temp, error))?;
-        let mut writer = EvidenceWriter::new(file, header)?;
-        for (index, key) in catalog.iter().enumerate() {
-            let owner = (index as u32) % count;
-            let slot = *by_index
-                .get(&owner)
-                .ok_or_else(|| schema(format!("no shard owns catalog index {index}")))?;
-            let Some(row) = heads[slot].take() else {
-                return Err(VerificationError::new(
-                    ErrorCode::SetMismatch,
-                    format!("missing shard row for `{key}`"),
-                ));
-            };
-            if row.key() != key {
-                return Err(VerificationError::new(
-                    ErrorCode::SetMismatch,
-                    format!("expected `{key}` from shard {owner}, found `{}`", row.key()),
-                ));
-            }
-            writer.write_row(&row)?;
-            heads[slot] = readers[slot].next_row()?;
+    let (staged, file) = StagedEvidence::create(dest)?;
+    let mut writer = EvidenceWriter::new(file, header)?;
+    for (index, key) in catalog.iter().enumerate() {
+        let owner = (index as u32) % count;
+        let slot = *by_index
+            .get(&owner)
+            .ok_or_else(|| schema(format!("no shard owns catalog index {index}")))?;
+        let Some(row) = heads[slot].take() else {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!("missing shard row for `{key}`"),
+            ));
+        };
+        if row.key() != key {
+            return Err(VerificationError::new(
+                ErrorCode::SetMismatch,
+                format!("expected `{key}` from shard {owner}, found `{}`", row.key()),
+            ));
         }
-        for (index, head) in heads.iter().enumerate() {
-            if head.is_some() {
-                return Err(schema(format!(
-                    "shard {index} has leftover rows after merge"
-                )));
-            }
-        }
-        for reader in readers {
-            reader.finish()?;
-        }
-        writer.finish()?;
-        Ok(())
-    })();
-    if let Err(error) = outcome {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
+        admit_merge_row(&row, &catalog[0])?;
+        writer.write_row(&row)?;
+        heads[slot] = readers[slot].next_row()?;
     }
-    match mode {
-        PublishMode::Replace => fs::rename(&temp, dest).map_err(|error| io_path(dest, error))?,
-        PublishMode::Check => {
-            let published = fs::read(&temp).map_err(|error| io_path(&temp, error))?;
-            let _ = fs::remove_file(&temp);
-            let existing = fs::read(dest).map_err(|error| io_path(dest, error))?;
-            if published != existing {
-                return Err(VerificationError::new(
-                    ErrorCode::Digest,
-                    "merged evidence does not match the destination",
-                ));
-            }
+    for (index, head) in heads.iter().enumerate() {
+        if head.is_some() {
+            return Err(schema(format!(
+                "shard {index} has leftover rows after merge"
+            )));
         }
     }
-    Ok(())
+    for reader in readers {
+        reader.finish()?;
+    }
+    writer.finish()?;
+    Ok(staged)
 }
 
 struct FaultyWrite<W> {
@@ -1121,14 +1197,6 @@ fn read_jsonl_line<R: BufRead>(reader: &mut R) -> Result<Option<String>> {
         return Err(schema("evidence stream contains a blank line"));
     }
     Ok(Some(line))
-}
-
-fn sibling_temp(dest: &Path) -> PathBuf {
-    let name = dest
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("evidence.jsonl");
-    dest.with_file_name(format!(".{name}.tmp"))
 }
 
 fn schema(detail: impl Into<String>) -> VerificationError {
@@ -1605,5 +1673,71 @@ mod tests {
             ErrorCode::Json,
             "missing toolchain pin must be rejected as a JSON error: {error}"
         );
+    }
+
+    #[test]
+    fn merge_shards_requires_one_catalog_and_the_formal_proof_identity() {
+        let scratch = Scratch::new("formal-admission");
+        let dest = scratch.file("merged.jsonl");
+        let input = scratch.file("input.jsonl");
+        let merge = |catalog: &[ObligationKey], facet: &str| {
+            let rows = catalog
+                .iter()
+                .map(|key| {
+                    EvidenceRow::new(
+                        key.clone(),
+                        vec!["formal".into()],
+                        WorkingDirectoryPolicy::RepositoryRoot,
+                        BTreeSet::from([facet.into()]),
+                        BTreeMap::from([(facet.into(), DIGEST.into())]),
+                        TerminalState::Pass,
+                        1,
+                        "",
+                    )
+                    .expect("internally consistent row")
+                })
+                .collect::<Vec<_>>();
+            write_unsharded(&input, catalog, &rows);
+            merge_shards(
+                std::slice::from_ref(&input),
+                catalog,
+                &dest,
+                PublishMode::Replace,
+            )
+        };
+        let lean = |config: &str, mode, host: &str| {
+            ObligationKey::new(
+                "formal-lean",
+                "Bamti/Abi.lean::generation_never_wraps",
+                config,
+                mode,
+                host,
+            )
+            .expect("well-formed key")
+        };
+        let mode = ExecutionMode::Interpreter;
+        let host = "x86_64-unknown-linux-gnu";
+        let key = lean("default", mode, host);
+        let redex = ObligationKey::new(
+            "formal-redex",
+            "ecmascript/modules.rkt::rule::dynamic_import",
+            "default",
+            mode,
+            host,
+        )
+        .expect("Redex key");
+        merge(std::slice::from_ref(&key), "proof").expect("proof");
+        let before = fs::read(&dest).expect("published proof");
+        for (catalog, facet) in [
+            (vec![key.clone()], "diagnostics"),
+            (vec![lean("other", mode, host)], "proof"),
+            (vec![lean("default", ExecutionMode::Jit, host)], "proof"),
+            (vec![lean("default", mode, "aarch64-apple-darwin")], "proof"),
+            (vec![key, redex], "proof"),
+        ] {
+            let error = merge(&catalog, facet).expect_err("invalid formal shard");
+            assert_eq!(error.code(), ErrorCode::SetMismatch, "{catalog:?} {facet}");
+            assert_eq!(fs::read(&dest).expect("retained proof"), before);
+        }
     }
 }

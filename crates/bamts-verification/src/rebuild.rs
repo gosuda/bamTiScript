@@ -41,6 +41,7 @@ use crate::{
     catalog::{extract_test262_cells, extract_typescript_cells},
     classification::{ClassificationState, NonPassState, load_classifications},
     evidence::{EvidenceReader, EvidenceRow, RunBinding, TerminalState},
+    ledger_wiring::FORMAL_CATALOGS,
     schema::{
         MANIFEST_PATH, VerificationManifest, load_sources, parse_json, read_bytes, sha256_hex,
         validate_manifest,
@@ -205,7 +206,7 @@ pub enum RejectionReason {
     DuplicateReceipt,
     /// The modes of one obligation reported different states.
     ModeDisagreement { states: String },
-    /// A PASS row did not declare exactly the identity's observables.
+    /// A receipt row did not declare exactly the identity's observables.
     ObservableMismatch { expected: String, actual: String },
     /// A receipt declared an observable without a digest.
     MissingObservableDigest { observable: String },
@@ -244,7 +245,7 @@ impl fmt::Display for RejectionReason {
             }
             Self::ObservableMismatch { expected, actual } => write!(
                 formatter,
-                "PASS declares observables `{actual}` instead of `{expected}`"
+                "receipt declares observables `{actual}` instead of `{expected}`"
             ),
             Self::MissingObservableDigest { observable } => {
                 write!(
@@ -382,9 +383,11 @@ impl ObligationIndex {
                     catalog: catalog.to_owned(),
                     identifier: identifier.to_owned(),
                     modes,
-                    platform: platform.clone(),
+                    platform: obligation.key.platform().to_owned(),
                     observables: obligation.observables,
-                    classification: None,
+                    classification: FORMAL_CATALOGS
+                        .contains(&catalog)
+                        .then_some(ClassificationState::Pass),
                 },
             );
         }
@@ -858,43 +861,51 @@ fn admit(
             });
         }
     }
-    if let Some(expected) = slot.classification
-        && !classification_matches(expected, state)
-    {
-        return Some(RejectionReason::ClassificationMismatch {
-            expected: format!("{expected:?}"),
-            actual: state.as_str().to_owned(),
-        });
-    }
-    if state.is_pass() {
-        if observables != &slot.observables {
-            return Some(RejectionReason::ObservableMismatch {
-                expected: render_set(&slot.observables),
-                actual: render_set(observables),
-            });
-        }
-        for observable in observables {
-            if !artifacts.contains_key(observable) {
-                return Some(RejectionReason::MissingObservableDigest {
-                    observable: observable.clone(),
-                });
+    let classification_rejection = slot.classification.and_then(|expected| {
+        (!classification_matches(expected, state)).then(|| {
+            RejectionReason::ClassificationMismatch {
+                expected: format!("{expected:?}"),
+                actual: state.as_str().to_owned(),
             }
-        }
-        return None;
+        })
+    });
+    let observable_rejection = || {
+        (observables != &slot.observables).then(|| RejectionReason::ObservableMismatch {
+            expected: render_set(&slot.observables),
+            actual: render_set(observables),
+        })
+    };
+    let classification_or_blocking =
+        classification_rejection.or_else(|| blocking_state_rejection(state));
+    let rejection = if FORMAL_CATALOGS.contains(&slot.catalog.as_str()) {
+        observable_rejection().or(classification_or_blocking)
+    } else {
+        classification_or_blocking.or_else(observable_rejection)
+    };
+    if rejection.is_some() || !state.is_pass() {
+        return rejection;
     }
+    observables
+        .iter()
+        .find(|observable| !artifacts.contains_key(*observable))
+        .map(|observable| RejectionReason::MissingObservableDigest {
+            observable: observable.clone(),
+        })
+}
 
+fn blocking_state_rejection(state: TerminalState) -> Option<RejectionReason> {
     match state {
-        TerminalState::Pass => None,
-        TerminalState::InapplicableLanguageService
-        | TerminalState::InapplicableOutOfScopeHostFeature
-        | TerminalState::InapplicableV8Internal
-        | TerminalState::ExternalBlocked => None,
         TerminalState::BlockingFail
         | TerminalState::InapplicableCatalogError
         | TerminalState::Timeout
         | TerminalState::Signal
         | TerminalState::ProtocolError
         | TerminalState::WorkerCrash => Some(RejectionReason::BlockingState { state }),
+        TerminalState::Pass
+        | TerminalState::InapplicableLanguageService
+        | TerminalState::InapplicableOutOfScopeHostFeature
+        | TerminalState::InapplicableV8Internal
+        | TerminalState::ExternalBlocked => None,
     }
 }
 
@@ -1546,22 +1557,30 @@ mod tests {
                 ClassificationState::NonPass(NonPassState::ExternalBlocked),
             )]))
             .expect("classification");
-        let classified = root.join("classified.jsonl");
-        write_receipt(
-            &classified,
-            &[pass_row(&declared, "diagnostics")],
-            binding(),
-        );
-        let report = project(&root, &classified_index, &[classified], RebuildMode::Write)
-            .expect("classified PASS");
-        assert!(
-            report.rejections.iter().any(|rejection| matches!(
-                rejection.reason,
-                RejectionReason::ClassificationMismatch { .. }
-            )),
-            "{:?}",
-            report.rejections
-        );
+        for facet in ["diagnostics", "javascript"] {
+            let classified = root.join(format!("classified-{facet}.jsonl"));
+            write_receipt(&classified, &[pass_row(&declared, facet)], binding());
+            let report = project(&root, &classified_index, &[classified], RebuildMode::Write)
+                .expect("classified PASS");
+            assert!(
+                report.rejections.iter().any(|rejection| matches!(
+                    rejection.reason,
+                    RejectionReason::ClassificationMismatch { .. }
+                )),
+                "{:?}",
+                report.rejections
+            );
+            if facet == "javascript" {
+                assert!(
+                    !report.rejections.iter().any(|rejection| matches!(
+                        rejection.reason,
+                        RejectionReason::ObservableMismatch { .. }
+                    )),
+                    "{:?}",
+                    report.rejections
+                );
+            }
+        }
 
         // Nothing was published by any rejected rebuild.
         assert!(!root.join(LEDGER_PATH).exists());
@@ -1935,13 +1954,27 @@ mod tests {
         let index = multi_index(&[(CATALOG_A, &identity)]);
         let expected = BTreeMap::from([(CATALOG_A.to_owned(), run_binding(DIGEST, DIGEST))]);
         let foreign_catalog = "catalog-foreign";
-        let foreign_identity = catalog_identity(foreign_catalog, 0);
+        let foreign_key = ObligationKey::new(
+            foreign_catalog,
+            "catalog-foreign/case-0000.ts",
+            "default",
+            ExecutionMode::Aot,
+            platform().as_str(),
+        )
+        .expect("foreign key");
+        let row = EvidenceRow::new(
+            foreign_key,
+            vec!["bamts".to_owned()],
+            WorkingDirectoryPolicy::RepositoryRoot,
+            BTreeSet::from(["diagnostics".to_owned()]),
+            BTreeMap::from([("diagnostics".to_owned(), DIGEST.to_owned())]),
+            TerminalState::Pass,
+            1,
+            "receipt",
+        )
+        .expect("foreign catalog row");
         let receipt = root.join("foreign.jsonl");
-        write_receipt(
-            &receipt,
-            &[pass_row_for_catalog(foreign_catalog, &foreign_identity)],
-            run_binding(OTHER, OTHER),
-        );
+        write_receipt(&receipt, &[row], run_binding(OTHER, OTHER));
         let report =
             project_with_bindings(&root, &index, &[receipt], &expected, RebuildMode::Write)
                 .expect("rejection report");
@@ -2020,6 +2053,273 @@ mod tests {
         assert_eq!(text.matches("\"state\":\"PASS\"").count(), 2_000);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    const FORMAL_PLATFORM: &str = "x86_64-unknown-linux-gnu";
+    const CONTROL: &str = "control::x::y";
+    const FORMAL_CASES: [(&str, &str); 4] = [
+        ("formal-lean", "Bamti/Abi.lean::Abi::layout"),
+        ("formal-quint", "machine.qnt::Machine::InvReady"),
+        ("formal-redex", CONTROL),
+        ("formal-redex", "control::x::z"),
+    ];
+
+    fn formal_proof_rows() -> Vec<EvidenceRow> {
+        use crate::{
+            Gate,
+            ledger_wiring::{
+                FormalAuditReceipt, evidence_rows, gate_label, p07_universe, project_formal_ledger,
+                required_gates,
+            },
+            schema::{Catalog, CatalogSource, identifiers_sha256},
+        };
+
+        let catalogs = FORMAL_CASES
+            .chunk_by(|left, right| left.0 == right.0)
+            .map(|cases| {
+                let id = cases[0].0;
+                let identifiers: Vec<_> = cases.iter().map(|&(_, case)| case.to_owned()).collect();
+                Catalog {
+                    id: id.to_owned(),
+                    extractor: parse_json(Path::new(id), br#"{"kind":"formal"}"#)
+                        .expect("extractor"),
+                    identifier_count: identifiers.len(),
+                    identifiers_sha256: identifiers_sha256(&identifiers),
+                    identifiers,
+                    source: CatalogSource {
+                        pin: id.to_owned(),
+                        url: format!("local://{id}"),
+                        digest_algorithm: "sha256".to_owned(),
+                        digest: sha256_hex(id.as_bytes()),
+                    },
+                }
+            })
+            .collect();
+        let universe = p07_universe(&VerificationManifest {
+            schema: "bamti.verification-manifest/v1".to_owned(),
+            source_ledger_sha256: DIGEST.to_owned(),
+            catalogs,
+        })
+        .expect("formal universe");
+        let mut current = BTreeMap::new();
+        let receipts = Gate::FORMAL_ORDER.map(|gate| {
+            let keys = universe
+                .iter()
+                .filter(|row| {
+                    required_gates(row.catalog())
+                        .expect("formal gates")
+                        .contains(&gate)
+                })
+                .map(|row| row.key().clone())
+                .collect();
+            let digest = sha256_hex(gate_label(gate).as_bytes());
+            let receipt = FormalAuditReceipt::new(gate, 1, digest.clone(), keys).expect("gate");
+            current.insert(receipt.artifact().to_owned(), digest);
+            receipt
+        });
+        let projection = project_formal_ledger(&universe, &receipts, &current).expect("proofs");
+        evidence_rows(&projection).expect("formal evidence")
+    }
+
+    fn project_formal_rows(root: &Path, rows: &[EvidenceRow]) -> RebuildReport {
+        let index = multi_index(&FORMAL_CASES);
+        let expected = BTreeMap::from([
+            ("formal-lean".to_owned(), run_binding(DIGEST, DIGEST)),
+            ("formal-quint".to_owned(), run_binding(OTHER, DIGEST)),
+            ("formal-redex".to_owned(), run_binding(THIRD, DIGEST)),
+        ]);
+        let receipts: Vec<_> = rows
+            .chunk_by(|left, right| left.key().catalog() == right.key().catalog())
+            .map(|group| {
+                let catalog = group[0].key().catalog();
+                let path = root.join(format!("{catalog}.jsonl"));
+                write_receipt(&path, group, expected[catalog].clone());
+                path
+            })
+            .collect();
+        project_with_bindings(root, &index, &receipts, &expected, RebuildMode::Write)
+            .expect("formal rebuild")
+    }
+
+    #[test]
+    fn formal_proof_receipts_publish_exact_nested_ledger_ids() {
+        #[derive(serde::Deserialize)]
+        struct Ledger {
+            rows: Vec<Proof>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Proof {
+            id: String,
+            state: String,
+        }
+        let root = scratch("formal-pass");
+        let rows = formal_proof_rows();
+        assert_eq!(rows.len(), FORMAL_CASES.len());
+        for (row, (catalog, case)) in rows.iter().zip(FORMAL_CASES) {
+            let key = ObligationKey::new(
+                catalog,
+                case,
+                "default",
+                ExecutionMode::Interpreter,
+                FORMAL_PLATFORM,
+            )
+            .expect("formal key");
+            assert_eq!(row.key(), &key);
+            assert_eq!(row.observables(), &BTreeSet::from(["proof".to_owned()]));
+            assert!(row.artifacts().contains_key("proof"));
+        }
+        let report = project_formal_rows(&root, &rows);
+        assert!(report.is_clean(), "{:?}", report.rejections);
+        let bytes = read_bytes(&report.ledger_path).expect("ledger");
+        let ledger: Ledger = parse_json(&report.ledger_path, &bytes).expect("ledger rows");
+        assert_eq!(ledger.rows.len(), FORMAL_CASES.len());
+        for (row, (catalog, case)) in ledger.rows.iter().zip(FORMAL_CASES) {
+            assert_eq!(row.id, format!("{catalog}:{case}"));
+            assert_eq!(row.state, "PASS");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_formal_proof_rejects_only_its_full_key() {
+        let root = scratch("formal-missing");
+        let mut rows = formal_proof_rows();
+        rows.retain(|row| row.key().case() != CONTROL);
+        let report = project_formal_rows(&root, &rows);
+        assert_eq!(
+            report.rejections,
+            [RebuildRejection {
+                row_id: format!("formal-redex:{CONTROL}"),
+                reason: RejectionReason::MissingReceipt {
+                    mode: ExecutionMode::Interpreter,
+                },
+            }]
+        );
+        assert!(!report.ledger_path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formal_proof_pass_rejects_split_keys_wrong_modes_platforms_and_observables() {
+        let root = scratch("formal-forged");
+        let mut rows = formal_proof_rows();
+        let control = rows
+            .iter()
+            .position(|row| row.key().case() == CONTROL)
+            .expect("control");
+        let proof = rows[control].artifacts()["proof"].clone();
+        let key = |case: &str, config: &str, mode, platform: &str| {
+            ObligationKey::new("formal-redex", case, config, mode, platform).expect("key")
+        };
+        let interpreter = ExecutionMode::Interpreter;
+        for (forged, observable, reason) in [
+            (
+                key("control", "x::y", interpreter, FORMAL_PLATFORM),
+                "proof",
+                RejectionReason::UnknownObligation,
+            ),
+            (
+                key(CONTROL, "default", ExecutionMode::Aot, FORMAL_PLATFORM),
+                "proof",
+                RejectionReason::StaleBinding {
+                    field: "execution_mode".to_owned(),
+                },
+            ),
+            (
+                key(CONTROL, "default", interpreter, "aarch64-apple-darwin"),
+                "proof",
+                RejectionReason::StaleBinding {
+                    field: "platform".to_owned(),
+                },
+            ),
+            (
+                key(CONTROL, "default", interpreter, FORMAL_PLATFORM),
+                "diagnostics",
+                RejectionReason::ObservableMismatch {
+                    expected: "proof".to_owned(),
+                    actual: "diagnostics".to_owned(),
+                },
+            ),
+        ] {
+            let row_id = format!("formal-redex:{}", forged.case());
+            rows[control] = EvidenceRow::new(
+                forged,
+                rows[control].argv().to_vec(),
+                WorkingDirectoryPolicy::RepositoryRoot,
+                BTreeSet::from([observable.to_owned()]),
+                BTreeMap::from([(observable.to_owned(), proof.clone())]),
+                TerminalState::Pass,
+                0,
+                "",
+            )
+            .expect("well-formed receipt");
+            let report = project_formal_rows(&root, &rows);
+            assert!(
+                report
+                    .rejections
+                    .contains(&RebuildRejection { row_id, reason }),
+                "{:?}",
+                report.rejections
+            );
+            assert!(!report.ledger_path.exists());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn excluded_formal_row_rejects_diagnostics_in_place_of_proof() {
+        let root = scratch("formal-excluded-observable");
+        let catalog = "formal-redex";
+        let index = multi_index(&[(catalog, CONTROL)]);
+        let row = EvidenceRow::new(
+            lane_key(catalog, CONTROL, ExecutionMode::Interpreter),
+            vec![
+                "bamts-verification".to_owned(),
+                "formal".to_owned(),
+                "audit".to_owned(),
+            ],
+            WorkingDirectoryPolicy::RepositoryRoot,
+            BTreeSet::from(["diagnostics".to_owned()]),
+            BTreeMap::new(),
+            TerminalState::InapplicableLanguageService,
+            1,
+            "internal language-service operation",
+        )
+        .expect("well-formed exclusion");
+        let receipt = root.join("formal-redex.jsonl");
+        write_receipt(&receipt, &[row], binding());
+        let row_id = format!("{catalog}:{CONTROL}");
+        let prose = BTreeMap::from([(
+            row_id.clone(),
+            LedgerProse {
+                citation: "formal/extension_policy.md".to_owned(),
+                owner: catalog.to_owned(),
+                reason: "internal language-service operation".to_owned(),
+                matcher: CONTROL.to_owned(),
+            },
+        )]);
+        let report = rebuild_projection(
+            &root,
+            &index,
+            DIGEST,
+            &[receipt],
+            RebuildMode::Write,
+            &BTreeMap::from([(catalog.to_owned(), binding())]),
+            &prose,
+        )
+        .expect("exclusion admission");
+        assert_eq!(
+            report.rejections,
+            [RebuildRejection {
+                row_id,
+                reason: RejectionReason::ObservableMismatch {
+                    expected: "proof".to_owned(),
+                    actual: "diagnostics".to_owned(),
+                },
+            }]
+        );
+        assert!(!root.join(LEDGER_PATH).exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     const TEST262_CASE: &str = "test262/test262/test/built-ins/Array/case.js#default#runtime";

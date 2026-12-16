@@ -51,7 +51,7 @@ pub const FORMAL_CATALOGS: [&str; 3] = ["formal-lean", "formal-quint", "formal-r
 
 const FORMAL_CONFIGURATION: &str = "default";
 const FORMAL_PLATFORM: &str = "x86_64-unknown-linux-gnu";
-const PROOF_OBSERVABLE: &str = "proof";
+pub(crate) const PROOF_OBSERVABLE: &str = "proof";
 const BLOCKING_REASON_SUFFIX: &str = " has not passed its proof or property gate.";
 const FORMAL_AUDIT_ARGV: [&str; 4] = ["formal", "audit", "--gates", "G1,G2,G5,G3,G4,G6"];
 
@@ -707,9 +707,11 @@ fn bound_proof_digest(
     format!("{:x}", hasher.finalize())
 }
 
-fn formal_obligation(catalog: &str, case: &str) -> Result<FormalObligation> {
+pub(crate) fn formal_obligation(catalog: &str, case: &str) -> Result<FormalObligation> {
     require_token("formal catalog", catalog)?;
-    require_token("formal case", case)?;
+    for component in case.split("::") {
+        require_token("formal case", component)?;
+    }
     if !is_formal_catalog(catalog) {
         return Err(unknown_formal_catalog(catalog));
     }
