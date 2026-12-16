@@ -15,6 +15,16 @@ use crate::{
         validate_manifest,
     },
 };
+use bamts_compiler::{
+    parser,
+    public_ast::{
+        NodeRef,
+        visitor::{Visitor, visit_source_file},
+    },
+    scanner,
+    source::{ScriptKind, SourceId, SourceText, TextRange},
+    syntax::{Expr, Expression, MemberExpression, MemberProperty, SourceFile},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -26,6 +36,7 @@ use std::{
     path::{Component, Path},
     sync::atomic::{AtomicU64, Ordering},
 };
+use std::{ops::ControlFlow, sync::Arc};
 
 const DEFAULT_CONFIGURATION: &str = "default";
 const CATALOG_INPUTS_PATH: &str = "verification/catalog-inputs.json";
@@ -302,218 +313,6 @@ const TEST262_STABLE_PREFIXES: [&str; 4] = [
 ];
 const TEST262_STAGING_PREFIX: &str = "test/staging/";
 
-const API_OPERATIONS: [(&str, PublicSurface, ObservableKind); 42] = [
-    (
-        "baselineCompletions",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "baselineFindAllReferences",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "baselineFindAllReferencesAtRangesWithText",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "baselineGetDefinitionAtPosition",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "baselineGetDefinitionAtRangesWithText",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "baselineGetFileReferences",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "baselineGoToDefinition",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "baselineGoToDefinitionAtRangesWithText",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "baselineGoToImplementation",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "baselineGoToImplementationAtRangesWithText",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "baselineGoToSourceDefinition",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "baselineGoToType",
-        PublicSurface::CompilerApi,
-        ObservableKind::Types,
-    ),
-    (
-        "baselineGoToTypeAtRangesWithText",
-        PublicSurface::CompilerApi,
-        ObservableKind::Types,
-    ),
-    (
-        "baselineGetEmitOutput",
-        PublicSurface::CompilerApi,
-        ObservableKind::JavaScript,
-    ),
-    (
-        "baselineQuickInfo",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "baselineSignatureHelp",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "baselineSyntacticAndSemanticDiagnostics",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "baselineSyntacticDiagnostics",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "completions",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "errorExistsAfterMarker",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "errorExistsAtRange",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "errorExistsBeforeMarker",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "errorExistsBetweenMarkers",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "getEmitOutput",
-        PublicSurface::CompilerApi,
-        ObservableKind::JavaScript,
-    ),
-    (
-        "getRegionSemanticDiagnostics",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "getSemanticDiagnostics",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "getSuggestionDiagnostics",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "getSyntacticDiagnostics",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "noErrors",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "noSignatureHelp",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "noSignatureHelpForTriggerReason",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "numberOfErrorsInCurrentFile",
-        PublicSurface::CompilerApi,
-        ObservableKind::Diagnostics,
-    ),
-    (
-        "quickInfoAt",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "quickInfoExists",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "quickInfoIs",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "quickInfos",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "semanticClassificationsAre",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "signatureHelp",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "signatureHelpPresentForTriggerReason",
-        PublicSurface::LanguageServiceApi,
-        ObservableKind::Types,
-    ),
-    (
-        "symbolAtLocation",
-        PublicSurface::CompilerApi,
-        ObservableKind::Symbols,
-    ),
-    (
-        "typeAtLocation",
-        PublicSurface::CompilerApi,
-        ObservableKind::Types,
-    ),
-    (
-        "typeOfSymbolAtLocation",
-        PublicSurface::CompilerApi,
-        ObservableKind::Types,
-    ),
-];
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RunnerKind {
@@ -1243,19 +1042,9 @@ fn extract_fourslash_tree(
             continue;
         }
         let source = read_text(&root.join(&relative))?;
-        let configurations = parse_case_configuration(&source).map_err(|error| {
+        push_fourslash_cells(cells, authority, &relative, source).map_err(|error| {
             VerificationError::new(error.code(), format!("{relative}: {error}"))
         })?;
-        let operations = classify_fourslash_operations(&source);
-        for configuration in configurations {
-            push_fourslash_cells(
-                cells,
-                authority,
-                relative.clone(),
-                &configuration,
-                &operations,
-            )?;
-        }
     }
     Ok(())
 }
@@ -1290,95 +1079,192 @@ fn push_configuration_cells(
 fn push_fourslash_cells(
     cells: &mut Vec<CatalogCell>,
     authority: &str,
-    case: String,
-    configuration: &CaseConfiguration,
-    operations: &FourslashOperations,
+    case: &str,
+    source: String,
 ) -> Result<()> {
-    if operations.public_observables.is_empty() {
-        cells.push(CatalogCell::new(
-            authority,
-            RunnerKind::Fourslash,
-            case,
-            configuration.name.clone(),
-            ObservableKind::Parse,
-            PublicSurface::InternalHarness,
-        )?);
-        return Ok(());
+    let configurations = parse_case_configuration(&source)?;
+    let text = SourceText::new(source)
+        .map_err(|error| VerificationError::new(ErrorCode::Schema, error.to_string()))?;
+    let parsed = parser::parse(scanner::scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(text),
+    ));
+    if let Some(error) = parsed.diagnostics().first() {
+        return Err(VerificationError::new(
+            ErrorCode::Schema,
+            format!(
+                "unresolved fourslash syntax at {:?}: {}",
+                error.range(),
+                error.message()
+            ),
+        ));
     }
-    for (observable, surface) in &operations.public_observables {
-        cells.push(CatalogCell::new(
-            authority,
-            RunnerKind::Fourslash,
-            case.clone(),
-            configuration.name.clone(),
-            *observable,
-            *surface,
-        )?);
+    let mut calls = FourslashCalls {
+        file: parsed.product(),
+        facets: BTreeMap::new(),
+    };
+    if let ControlFlow::Break(range) = visit_source_file(parsed.product(), &mut calls) {
+        return Err(VerificationError::new(
+            ErrorCode::Schema,
+            format!("unresolved fourslash operation at {range:?}"),
+        ));
+    }
+    if calls.facets.is_empty() {
+        calls
+            .facets
+            .insert(ObservableKind::Parse, PublicSurface::InternalHarness);
+    }
+    for configuration in configurations {
+        for (&observable, &surface) in &calls.facets {
+            cells.push(CatalogCell::new(
+                authority,
+                RunnerKind::Fourslash,
+                case.to_owned(),
+                configuration.name.clone(),
+                observable,
+                surface,
+            )?);
+        }
     }
     Ok(())
 }
 
-#[derive(Default)]
-struct FourslashOperations {
-    public_observables: BTreeMap<ObservableKind, PublicSurface>,
+struct FourslashCalls<'a> {
+    file: &'a SourceFile,
+    facets: BTreeMap<ObservableKind, PublicSurface>,
 }
 
-fn classify_fourslash_operations(source: &str) -> FourslashOperations {
-    let imperative = fourslash_imperative(source);
-    let mut operations = FourslashOperations::default();
-    for method in method_calls(&imperative) {
-        if let Some((_, surface, observable)) = lookup_api_operation(method) {
-            operations
-                .public_observables
-                .entry(observable)
-                .and_modify(|existing| {
-                    if surface.rank() > existing.rank() {
-                        *existing = surface;
-                    }
-                })
-                .or_insert(surface);
-        }
+fn runtime_expression(mut expr: &Expr) -> &Expression {
+    loop {
+        expr = match expr.data() {
+            Expression::Parenthesized(inner) => inner,
+            Expression::As(cast) => &cast.expression,
+            Expression::Satisfies(check) => &check.expression,
+            Expression::TypeAssertion(assertion) => &assertion.expression,
+            Expression::NonNull(assertion) => &assertion.expression,
+            value => return value,
+        };
     }
-    operations
 }
 
-fn lookup_api_operation(method: &str) -> Option<(&'static str, PublicSurface, ObservableKind)> {
-    API_OPERATIONS
-        .iter()
-        .find(|candidate| candidate.0 == method)
-        .copied()
+impl FourslashCalls<'_> {
+    fn member_name(
+        &self,
+        member: &MemberExpression,
+    ) -> ControlFlow<TextRange, std::borrow::Cow<'_, str>> {
+        if let MemberProperty::Named(name) = &member.property
+            && let Some(text) = self.file.identifier_text(name.data().token())
+        {
+            return ControlFlow::Continue(text);
+        }
+        ControlFlow::Break(member.object.range())
+    }
+
+    fn receiver(&self, expr: &Expr) -> ControlFlow<TextRange, bool> {
+        let receiver = runtime_expression(expr);
+        let mut root = receiver;
+        while let Expression::Member(member) = root {
+            root = runtime_expression(&member.object);
+        }
+        let Expression::Identifier(id) = root else {
+            return ControlFlow::Continue(false);
+        };
+        let name = self.file.identifier_text(id.data().token());
+        let Some(name @ ("verify" | "test" | "edit" | "goTo" | "debug" | "config" | "format")) =
+            name.as_deref()
+        else {
+            return ControlFlow::Continue(false);
+        };
+        if let Expression::Member(member) = receiver
+            && (name != "verify"
+                || !matches!(
+                    runtime_expression(&member.object),
+                    Expression::Identifier(_)
+                )
+                || self.member_name(member)? != "not")
+        {
+            return ControlFlow::Break(expr.range());
+        }
+        ControlFlow::Continue(true)
+    }
 }
 
-fn fourslash_imperative(source: &str) -> String {
-    source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("////"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+impl<'ast> Visitor<'ast> for FourslashCalls<'ast> {
+    type Break = TextRange;
 
-fn method_calls(source: &str) -> Vec<&str> {
-    const RECEIVERS: [&str; 7] = [
-        "verify.", "edit.", "format.", "debug.", "goTo.", "test.", "config.",
-    ];
-    let mut methods = Vec::new();
-    for receiver in RECEIVERS {
-        let mut rest = source;
-        while let Some(index) = rest.find(receiver) {
-            let after = &rest[index + receiver.len()..];
-            let method = after
-                .char_indices()
-                .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || *ch == '_')
-                .last()
-                .map(|(end, ch)| &after[..end + ch.len_utf8()])
-                .unwrap_or("");
-            if !method.is_empty() {
-                methods.push(method);
+    fn visit(&mut self, node: NodeRef<'ast>) -> ControlFlow<Self::Break> {
+        if let NodeRef::Expression(expr) = node
+            && let Expression::Call(call) = expr.data()
+            && let Expression::Member(member) = runtime_expression(&call.callee)
+            && self.receiver(&member.object)?
+            && let Some((facet, surface)) = public_operation(&self.member_name(member)?)
+        {
+            let entry = self.facets.entry(facet).or_insert(surface);
+            if surface.rank() > entry.rank() {
+                *entry = surface;
             }
-            rest = &after[method.len()..];
         }
+        ControlFlow::Continue(())
     }
-    methods
+}
+
+fn public_operation(name: &str) -> Option<(ObservableKind, PublicSurface)> {
+    use ObservableKind::{Diagnostics, JavaScript, Symbols, Types};
+    use PublicSurface::{CompilerApi, LanguageServiceApi};
+
+    Some(match name {
+        "baselineSyntacticAndSemanticDiagnostics"
+        | "baselineSyntacticDiagnostics"
+        | "errorExistsAfterMarker"
+        | "errorExistsAtRange"
+        | "errorExistsBeforeMarker"
+        | "errorExistsBetweenMarkers"
+        | "getRegionSemanticDiagnostics"
+        | "getSemanticDiagnostics"
+        | "getSuggestionDiagnostics"
+        | "getSyntacticDiagnostics"
+        | "noErrors"
+        | "numberOfErrorsInCurrentFile" => (Diagnostics, CompilerApi),
+        "baselineGetEmitOutput"
+        | "getEmitOutput"
+        | "verifyGetEmitOutputContentsForCurrentFile"
+        | "verifyGetEmitOutputForCurrentFile" => (JavaScript, CompilerApi),
+        "symbolAtLocation" => (Symbols, CompilerApi),
+        "baselineGoToType"
+        | "baselineGoToTypeAtRangesWithText"
+        | "typeAtLocation"
+        | "typeOfSymbolAtLocation" => (Types, CompilerApi),
+        "baselineFindAllReferences"
+        | "baselineFindAllReferencesAtRangesWithText"
+        | "baselineGetDefinitionAtPosition"
+        | "baselineGetDefinitionAtRangesWithText"
+        | "baselineGetFileReferences"
+        | "baselineGoToDefinition"
+        | "baselineGoToDefinitionAtRangesWithText"
+        | "baselineGoToImplementation"
+        | "baselineGoToImplementationAtRangesWithText"
+        | "baselineGoToSourceDefinition"
+        | "baselineRename"
+        | "baselineRenameAtRangesWithText"
+        | "renameInfoFailed"
+        | "renameInfoSucceeded" => (Symbols, LanguageServiceApi),
+        "baselineCompletions"
+        | "baselineQuickInfo"
+        | "baselineSignatureHelp"
+        | "completions"
+        | "noSignatureHelp"
+        | "noSignatureHelpForTriggerReason"
+        | "quickInfoAt"
+        | "quickInfoExists"
+        | "quickInfoIs"
+        | "quickInfos"
+        | "semanticClassificationsAre"
+        | "signatureHelp"
+        | "signatureHelpPresentForTriggerReason"
+        | "verifyQuickInfoDisplayParts" => (Types, LanguageServiceApi),
+        _ => return None,
+    })
 }
 
 fn parse_directives(source: &str) -> Result<(BTreeMap<String, String>, Vec<String>)> {
@@ -2145,6 +2031,120 @@ mod tests {
             cells_for(&cells, "tests/cases/fourslash/fourslash.ts").is_empty(),
             "harness DSL file itself is excluded"
         );
+    }
+
+    #[test]
+    fn only_called_operations_can_prevent_a_fourslash_exclusion() {
+        use crate::classification::{ClassificationState, NonPassState, validate_classifications};
+
+        let root = typescript_fixture();
+        let call = "tests/cases/fourslash/call.ts";
+        let inert = "tests/cases/fourslash/server/inert.ts";
+        let active = r#"
+            goTo.eachMarker(() => verify /* marker */ .not.quickInfoExists());
+            v\u0065rify.not.errorExistsAfterMarker("1");
+            (verify).baselineRename("1");
+            verify.verifyGetEmitOutputForCurrentFile("text");
+        "#;
+        let lookalikes = r#"
+            //// verify.noErrors();
+            // verify.completions({});
+            /* verify.not.quickInfoExists(); */
+            const ref = verify.baselineRename;
+            const message = `verify.noErrors()`;
+            const pattern = /verify.noErrors()/;
+            verify.currentLineContentIs("verify.noErrors()");
+            notverify.noErrors();
+            other.verify.noErrors();
+        "#;
+        write_file(&root, call, active);
+        write_file(&root, inert, lookalikes);
+        let cells = extract_typescript_cells(&root, "typescript-7.0.2").expect("extract");
+        let actual = cells_for(&cells, call);
+        assert_eq!(
+            actual
+                .iter()
+                .map(|c| (c.observable, c.public_surface))
+                .collect::<Vec<_>>(),
+            [
+                (ObservableKind::Diagnostics, PublicSurface::CompilerApi),
+                (ObservableKind::JavaScript, PublicSurface::CompilerApi),
+                (ObservableKind::Symbols, PublicSurface::LanguageServiceApi),
+                (ObservableKind::Types, PublicSurface::LanguageServiceApi),
+            ]
+        );
+        let internal = cells_for(&cells, inert);
+        assert_eq!(internal.len(), 1);
+        for cell in actual.into_iter().chain(internal) {
+            let id = cell.rendered_identity();
+            let digest = sha256_hex(&fs::read(root.join(&cell.case)).expect("case"));
+            let policy = format!(
+                "schema = 'bamti.cell-classification/v1'\n[[policy]]\nid = 'private-dsl'\nstate = 'INAPPLICABLE_LANGUAGE_SERVICE'\ncells = ['{id}']\ncitation = '{}'\nreason = 'Internal editing only'\nowner = 'compiler'\nevidence_sha256 = '{digest}'\npublic_surface = 'non_public'\n",
+                cell.case,
+            );
+            let result = validate_classifications(&policy, &cells);
+            if cell.case == inert {
+                assert_eq!(cell.observable, ObservableKind::Parse);
+                assert_eq!(
+                    result.expect("private DSL")[&id],
+                    ClassificationState::NonPass(NonPassState::InapplicableLanguageService)
+                );
+            } else {
+                assert_eq!(
+                    result.expect_err("cannot exclude a public call").code(),
+                    ErrorCode::Transition
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn erasing_type_syntax_preserves_the_called_public_operation() {
+        let root = typescript_fixture();
+        let case = "tests/cases/fourslash/typed.ts";
+        for input in [
+            "(verify as any).noErrors();",
+            "(verify satisfies any).noErrors();",
+            "verify!.noErrors();",
+            "(<any>verify).noErrors();",
+            "(verify.noErrors as any)();",
+            "(verify!.not as any).noErrors();",
+            "test.getSemanticDiagnostics();",
+        ] {
+            write_file(&root, case, input);
+            let cells = extract_typescript_cells(&root, "typescript-7.0.2").expect("extract");
+            let calls = cells_for(&cells, case);
+            assert_eq!(calls.len(), 1, "{input}");
+            assert_eq!(calls[0].observable, ObservableKind::Diagnostics, "{input}");
+            assert_eq!(
+                calls[0].public_surface,
+                PublicSurface::CompilerApi,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_fourslash_calls_cannot_become_private_parse_cells() {
+        let root = typescript_fixture();
+        for input in [
+            "verify.not.",
+            "verify[method]();",
+            "verify['not'].noErrors();",
+            "verify[negation].quickInfoExists();",
+            "(verify['not']).renameInfoFailed();",
+            "verify.not[method]();",
+            "verify.foo.quickInfoExists();",
+            "verify.not.not.quickInfoExists();",
+            "test.not.noErrors();",
+            "(verify[not].bound).noErrors();",
+            "verify.something.noErrors();",
+        ] {
+            write_file(&root, "tests/cases/fourslash/unresolved.ts", input);
+            let error = extract_typescript_cells(&root, "typescript-7.0.2")
+                .expect_err("unresolved operation");
+            assert_eq!(error.code(), ErrorCode::Schema);
+        }
     }
 
     #[test]
