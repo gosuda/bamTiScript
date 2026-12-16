@@ -49,7 +49,9 @@ A logical obligation identity is:
 <authority>/<runner>/<case>#<configuration>#<observable>#<mode>#<platform>
 ```
 
-`verification/evidence/<catalog>/<shard>.jsonl` uses `bamti.evidence/v1`. Its header binds the source authority digest, catalog manifest digest, candidate tree and binary digests, harness digest, execution mode, platform, normalized environment, and runner version. Every sorted row records the logical obligation, exact argv and working-directory policy, declared observable set, observed artifact digests, terminal state, duration, and diagnostic detail. A `PASS` without a matching current receipt is invalid.
+Each suite or formal shard MUST use `bamti.evidence/v2`. The header binds the shard to its catalog and obligation-set digests. It also records the source authority, candidate tree and binary digests, harness digest, toolchain, normalized environment and runner version. The execution binding identifies the workflow, run, attempt, source commit, job, host and runtime.
+
+Each sorted row records the logical obligation, including mode and platform, the exact arguments and working-directory policy, declared observables, observed artifact digests, terminal state, duration and diagnostic detail. The logical platform does not identify the execution host. A `PASS` without a matching current receipt is invalid. The reader MUST reject a v1 schema tag even if the receipt includes an execution binding.
 
 Shards use sorted-index striding: obligation at sorted index `i` belongs to shard `k/N` iff `i % N == k`. Merge rejects a missing shard, duplicate obligation, zero-case shard, mixed authority, mixed candidate, mixed harness, undeclared normalization, missing observable, timeout reclassified as PASS, and any unconsumed row.
 
