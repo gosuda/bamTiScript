@@ -92,15 +92,15 @@ const REQUIRED_FIXTURES: [(&str, &str); 37] = [
     ),
     (
         "corpus-citty",
-        "d4d8fe86618757c557339094395ab2e334cee7581e2243418ad9bd407fc89a68",
+        "72b637a86b4cc478535221adae9c96813b422f5b07703f55a9ac1743c378223f",
     ),
     (
         "corpus-defu",
-        "4114ff22793337e83730269fae964e91c85edf79bda841fadd29493dbefa8096",
+        "221b9437b5b4330a19fca55e928dfbdabd130eb2292d7d3c2c2925b25aab4c74",
     ),
     (
         "corpus-destr",
-        "38f3421fdecc25c7c06f71217e826f5a65b0bf17ca3a3580cf92307ca99a897d",
+        "1ca9be7b11687c9fd3dd1c14e82664cffb2ecbcdd60a54ceea64ea6a8477ccad",
     ),
     (
         "corpus-dot-prop",
@@ -112,7 +112,7 @@ const REQUIRED_FIXTURES: [(&str, &str); 37] = [
     ),
     (
         "corpus-hookable",
-        "a4180e92356b5949f509e56c6b228e5cb501450e0dd35358be8e3d49d76a0f0d",
+        "8d2e6216460eca913e900c040a85c86030b8e3ad370b5f0636b469212b14ba14",
     ),
     (
         "corpus-is-plain-obj",
@@ -124,7 +124,7 @@ const REQUIRED_FIXTURES: [(&str, &str); 37] = [
     ),
     (
         "corpus-ohash",
-        "9dafd257a9527392533c394c462612a8819fd987cbccc9ab8eb271ed05ebcdca",
+        "4b9b8d934f5ed0199368ad1ace9481a19a107b024f6f1115d87ba70164d2a1d1",
     ),
     (
         "corpus-p-defer",
@@ -140,27 +140,27 @@ const REQUIRED_FIXTURES: [(&str, &str); 37] = [
     ),
     (
         "corpus-pathe",
-        "de21dc371c4893b8c1b09f774a481852da6e04645269153a6cfef83b9461942b",
+        "e1eb87f2862dd693a09cdced8baee541c12cde1d7b00f5103bf2ab7f0d92ca4d",
     ),
     (
         "corpus-perfect-debounce",
-        "408096139ed44b824edb7d50d708e1e1fe53e00b4e853b1a2e375f22d8414a75",
+        "53a3b000524c3bb0bdb224342e4c769abf7bb8179ae250f5d7a4cb9f3f6c2241",
     ),
     (
         "corpus-rou3",
-        "671119971f8dfdd7a8b3842909dbbf7c62452e0553dc51a14aaed4323ecb2d24",
+        "1ba6195fbeefb487069462e6aae1c5eb789615a6acbd3ad6e248e0edb832a476",
     ),
     (
         "corpus-tiny-invariant",
-        "92fa226f7c2e869af7608b96eec3e15908fd5f83926fc66ac90fbbbc7d69d603",
+        "c427b6e2790ecb28e73f0de81eefce432a3f30782d9c21b1467ff0712fcf4791",
     ),
     (
         "corpus-tslib",
-        "3f8d46da8739debe9df317f0bd5b31f1e8146bfa1594a1592d55905e2d076740",
+        "1e3fa90e01985b0190b961d0f1a62ce6ebb6f8c6d3949d4c96e7ac8a8a901b6d",
     ),
     (
         "corpus-ufo",
-        "62b3e30bd6019b5287572fe6ebe82c7f888e29ff0732bfc7fe15e71e201b21fe",
+        "a1e436681c77abd67bf80853e02a263d783c48568b57892819b72c8a7a15046d",
     ),
     (
         "corpus-valita",

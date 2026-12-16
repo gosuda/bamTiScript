@@ -189,8 +189,8 @@ id = "corpus-citty"
 group = "corpus"
 path = "corpus/projects/citty"
 spec = "corpus/specs/citty.toml"
-tree_sha256 = "a4ac35a8156379204fe1029ca3f9d8c35c46c203d25f897463aa8d556566f0d6"
-file_count = 39
+tree_sha256 = "f3f18744652d319c5d8a425a0c0ca1d2a44a58270d9bc57a9fb0d7b15bc85cf7"
+file_count = 38
 origin = "corpus"
 
 [[fixture]]
@@ -198,8 +198,8 @@ id = "corpus-defu"
 group = "corpus"
 path = "corpus/projects/defu"
 spec = "corpus/specs/defu.toml"
-tree_sha256 = "b248b84db2c3bc22dea9c4263c277552fc7cb4462d042bc6740e6bfc5b9bbc4b"
-file_count = 21
+tree_sha256 = "4432b40fc191f4d6cbc2a076ecdedcc300f4555c98564de820683e89a59a152e"
+file_count = 20
 origin = "corpus"
 
 [[fixture]]
@@ -207,8 +207,8 @@ id = "corpus-destr"
 group = "corpus"
 path = "corpus/projects/destr"
 spec = "corpus/specs/destr.toml"
-tree_sha256 = "a8f1720904d704d8456d279d8fb2d03d897f3b826a8402f2c0e168719158b04e"
-file_count = 19
+tree_sha256 = "079e59a2ea9e4c2237535ab1b304f03e4c7dc35d4607f78537e356421b25d454"
+file_count = 18
 origin = "corpus"
 
 [[fixture]]
@@ -234,8 +234,8 @@ id = "corpus-hookable"
 group = "corpus"
 path = "corpus/projects/hookable"
 spec = "corpus/specs/hookable.toml"
-tree_sha256 = "e5b22250cf026f2c3f98a45ecbc8cad0167b6b2ce27a7b39d3296752e9b9ecbd"
-file_count = 26
+tree_sha256 = "b357affae46da819e4fb3c574ab240f034fa6ee44c43616ebf2617482e1db423"
+file_count = 25
 origin = "corpus"
 
 [[fixture]]
@@ -261,8 +261,8 @@ id = "corpus-ohash"
 group = "corpus"
 path = "corpus/projects/ohash"
 spec = "corpus/specs/ohash.toml"
-tree_sha256 = "5d2608a271200fe8f76fbfc32d90144582b2b8a84b05ccdb99e4ba5d01e114e5"
-file_count = 29
+tree_sha256 = "aa8a5f8076b863805a66574731cc538235b592fb14aa7c89663bcb4c0ac7af00"
+file_count = 28
 origin = "corpus"
 
 [[fixture]]
@@ -297,8 +297,8 @@ id = "corpus-pathe"
 group = "corpus"
 path = "corpus/projects/pathe"
 spec = "corpus/specs/pathe.toml"
-tree_sha256 = "c29779276fc36c80d9fde1ca7f48849a61067fad92d5c0bbe995deb5eefa94e1"
-file_count = 25
+tree_sha256 = "c7853e9278c3d76cf94c25d221b6b960490e9dab8a754e52ee049f2317b252b7"
+file_count = 24
 origin = "corpus"
 
 [[fixture]]
@@ -306,8 +306,8 @@ id = "corpus-perfect-debounce"
 group = "corpus"
 path = "corpus/projects/perfect-debounce"
 spec = "corpus/specs/perfect-debounce.toml"
-tree_sha256 = "13a80c878caa11a817a7bc8270ae0a884fbc6f99e1cab1b1e9b3cd8811a17e10"
-file_count = 17
+tree_sha256 = "b7c65228377271d48fcff7ef9e349f0bb5e516a74deecd406a73c502bf05aa35"
+file_count = 16
 origin = "corpus"
 
 [[fixture]]
@@ -315,8 +315,8 @@ id = "corpus-rou3"
 group = "corpus"
 path = "corpus/projects/rou3"
 spec = "corpus/specs/rou3.toml"
-tree_sha256 = "b793ec2286d7a0c4adb489ca1481c8262c1e542f9d921008f94a53596ab773d4"
-file_count = 61
+tree_sha256 = "3e6a8aa727a21e67961219b700600684e34074e77a76c5215d9a53cb792e4d8c"
+file_count = 60
 origin = "corpus"
 
 [[fixture]]
@@ -324,8 +324,8 @@ id = "corpus-tiny-invariant"
 group = "corpus"
 path = "corpus/projects/tiny-invariant"
 spec = "corpus/specs/tiny-invariant.toml"
-tree_sha256 = "69e9e1cd7bf2cf8b378fe209a8e481a5799fac4bf7297c3843e3f6f508f4478f"
-file_count = 21
+tree_sha256 = "42bc6931c5560b5658e2abb2803d3ae1ce4a9d52a2bba77dfdf9d59396829850"
+file_count = 20
 origin = "corpus"
 
 [[fixture]]
@@ -333,7 +333,7 @@ id = "corpus-tslib"
 group = "corpus"
 path = "corpus/projects/tslib"
 spec = "corpus/specs/tslib.toml"
-tree_sha256 = "aeb3325a9ed532c1863d359be70bf13692e61b416a415a6e6c2da27d68b67af1"
+tree_sha256 = "e4abbdeb196234f99d4d2dc48419d31172d352981c6fe0cf44ef8518f90396ec"
 file_count = 43
 origin = "corpus"
 
@@ -342,8 +342,8 @@ id = "corpus-ufo"
 group = "corpus"
 path = "corpus/projects/ufo"
 spec = "corpus/specs/ufo.toml"
-tree_sha256 = "fd200a29e87f54d5e02dc064979f0623a24dca10f5976e1c2aa43de31e781c91"
-file_count = 39
+tree_sha256 = "aad42f16a1ab0f02fbfdbd65e94faa033983477cd995e21bb9fb72d0321da51d"
+file_count = 38
 origin = "corpus"
 
 [[fixture]]
