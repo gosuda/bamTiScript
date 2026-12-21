@@ -248,49 +248,41 @@ export class Transport {
 
   #receive(generation, chunk) {
     if (generation !== this.#generation || !this.#decoder) return;
-    let messages;
     try {
-      messages = this.#decoder.push(chunk);
-    } catch (error) {
-      this.#crash(generation, { cause: error });
-      return;
-    }
-    for (const message of messages) {
-      if (!message || typeof message !== "object" || !("id" in message)) {
-        continue;
-      }
-      if ("error" in message && message.error !== undefined) {
-        const error = message.error;
-        if (
-          error === null ||
-          typeof error !== "object" ||
-          Array.isArray(error) ||
-          (error.code !== undefined &&
-            error.code !== null &&
-            typeof error.code !== "string" &&
-            !Number.isFinite(error.code)) ||
-          typeof error.message !== "string" ||
-          "result" in message
-        ) {
-          this.#crash(generation, {
-            cause: new ProtocolError("response has an invalid error payload."),
-          });
-          return;
+      for (const message of this.#decoder.frames(chunk)) {
+        if (!message || typeof message !== "object" || !("id" in message)) {
+          continue;
         }
-        const pending = this.#pending.get(message.id);
-        this.#settle(
-          message.id,
-          "reject",
-          new ServiceRequestError(pending?.method ?? "request", error),
-        );
-      } else if ("result" in message) {
-        this.#settle(message.id, "resolve", message.result);
-      } else {
-        this.#crash(generation, {
-          cause: new ProtocolError(`response ${JSON.stringify(message.id)} has neither result nor error.`),
-        });
-        return;
+        if ("error" in message && message.error !== undefined) {
+          const error = message.error;
+          if (
+            error === null ||
+            typeof error !== "object" ||
+            Array.isArray(error) ||
+            (error.code !== undefined &&
+              error.code !== null &&
+              typeof error.code !== "string" &&
+              !Number.isFinite(error.code)) ||
+            typeof error.message !== "string" ||
+            "result" in message
+          ) {
+            throw new ProtocolError("response has an invalid error payload.");
+          }
+          const pending = this.#pending.get(message.id);
+          this.#settle(
+            message.id,
+            "reject",
+            new ServiceRequestError(pending?.method ?? "request", error),
+          );
+        } else if ("result" in message) {
+          this.#settle(message.id, "resolve", message.result);
+        } else {
+          throw new ProtocolError(`response ${JSON.stringify(message.id)} has neither result nor error.`);
+        }
       }
+    } catch (cause) {
+      if (!(cause instanceof ProtocolError)) throw cause;
+      this.#crash(generation, { cause });
     }
   }
 

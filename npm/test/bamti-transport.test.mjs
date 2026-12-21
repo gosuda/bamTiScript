@@ -397,6 +397,32 @@ test("frame headers reject bytes that ASCII decoding would silently change", () 
   }
 });
 
+test("a complete reply survives a later decode error at every byte split", async () => {
+  const input = Buffer.concat([
+    encodeFrame({ id: 1, result: "ok" }),
+    Buffer.from("Content-Length: 1\r\n\r\n{"),
+  ]);
+  for (let split = 0; split <= input.length; split++) {
+    const { transport, children, requests } = requestFixture();
+    try {
+      const replies = Promise.allSettled([transport.request("first"), transport.request("second")]);
+      const output = children[0].stdout;
+      output.write(input.subarray(0, split));
+      output.write(input.subarray(split));
+      const [first, second] = await replies;
+      assert.deepEqual(first, { status: "fulfilled", value: "ok" }, "split " + split);
+      assert.equal(second.status, "rejected");
+      assert.equal(second.reason.name, "ProtocolError");
+      const recovered = transport.request("next");
+      assert.equal(children.length, 2);
+      children[1].stdout.write(encodeFrame({ id: requests.at(-1).id, result: "ready" }));
+      assert.equal(await recovered, "ready");
+    } finally {
+      await transport.dispose();
+    }
+  }
+});
+
 test("abort cancels one initialization waiter without cancelling its peers", async (t) => {
   const { transport, children, requests } = requestFixture();
   const session = api.createSession({ transport });
