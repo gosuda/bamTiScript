@@ -298,7 +298,8 @@ export function run(args = [], options = {}) {
       child = spawnFn(binary, args, {
         cwd: options.cwd,
         env: options.env,
-        stdio: options.stdio ?? "inherit",
+        // run() returns only the exit code. No caller can drain pipes or end stdin.
+        stdio: options.stdio === "pipe" ? "ignore" : options.stdio ?? "inherit",
       });
     } catch (error) {
       cleanupStaged(binary);

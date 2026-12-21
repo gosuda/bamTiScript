@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile, chmod, symlink } from "node:fs/promises"
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, delimiter } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import test from "node:test";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -720,6 +720,27 @@ test("staged bytes remain verified even if the source binary is replaced after r
     await writeFile(fixture.binaryPath, "#!/bin/sh\necho tampered\n");
     // The staged copy must still hold the original verified bytes.
     assert.deepEqual(readFileSync(stagedPath), original);
+  });
+});
+
+test("run with pipe lets the child finish output and read EOF", { timeout: 30000 }, async () => {
+  await withTemporaryDirectory(async (directory) => {
+    const fixture = await createCliFixture(directory);
+    const script = `
+      process.stdout.write(Buffer.alloc(4 * 1024 * 1024));
+      process.stderr.write(Buffer.alloc(4 * 1024 * 1024));
+      process.stdin.resume();
+      process.stdin.on("end", () => { process.exitCode = 7; });
+    `;
+    const code = await run([], {
+      ...fixture,
+      platform: "linux",
+      arch: "x64",
+      stdio: "pipe",
+      spawn: (_path, _args, options) =>
+        spawn(process.execPath, ["-e", script], { ...options, timeout: 15000 }),
+    });
+    assert.equal(code, 7);
   });
 });
 
