@@ -171,19 +171,14 @@ function defaultTable() {
   return { manifest, table };
 }
 
-const stagedBinaries = new Map();
-
 function cleanupStaged(stagedPath) {
-  const directory = stagedBinaries.get(stagedPath);
-  if (directory === undefined) return;
-  stagedBinaries.delete(stagedPath);
   try {
     unlinkSync(stagedPath);
   } catch {
     // Best-effort: the child may still hold the file on Windows.
   }
   try {
-    rmdirSync(directory);
+    rmdirSync(dirname(stagedPath));
   } catch {
     // Best-effort cleanup.
   }
@@ -278,19 +273,30 @@ export function resolveBinary(options = {}) {
     const digest = createHash("sha256").update(bytes).digest("hex");
     if (digest !== row.sha256) throw new Error("CLI binary SHA-256 does not match release table");
     (options.access ?? accessSync)(binary, platform === "win32" ? constants.F_OK : constants.X_OK);
-    const stagedPath = stageVerifiedBinary(bytes, platform, options);
-    stagedBinaries.set(stagedPath, dirname(stagedPath));
-    return stagedPath;
+    return stageVerifiedBinary(bytes, platform, options);
   } catch (cause) {
     throw new ArtifactLoadError(packageName, row.version, cause);
   }
+}
+
+export function acquireBinary(options = {}) {
+  const path = resolveBinary(options);
+  let released = false;
+  return {
+    path,
+    release() {
+      if (released) return;
+      released = true;
+      cleanupStaged(path);
+    },
+  };
 }
 
 export function run(args = [], options = {}) {
   if (!Array.isArray(args)) {
     throw new TypeError("bamti-cli run() expects an array of command-line arguments.");
   }
-  const binary = resolveBinary(options);
+  const { path: binary, release } = acquireBinary(options);
   const spawnFn = options.spawn ?? spawn;
   return new Promise((resolveCode, reject) => {
     let child;
@@ -302,17 +308,16 @@ export function run(args = [], options = {}) {
         stdio: options.stdio === "pipe" ? "ignore" : options.stdio ?? "inherit",
       });
     } catch (error) {
-      cleanupStaged(binary);
+      release();
       reject(error);
       return;
     }
-    const cleanup = () => cleanupStaged(binary);
     child.once("error", (error) => {
-      cleanup();
+      release();
       reject(error);
     });
     child.once("exit", (code) => {
-      cleanup();
+      release();
       resolveCode(code ?? 1);
     });
   });

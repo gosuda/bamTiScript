@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { resolveBinary } from "bamti-cli";
+import { acquireBinary } from "bamti-cli";
 import {
   DisposedError,
   ProtocolError,
@@ -134,14 +134,25 @@ export class Transport {
       maxHeaderBytes: this.options.maxHeaderBytes,
       maxFrameBytes: this.options.maxFrameBytes,
     });
-    const binary = this.options.binary ?? resolveBinary(this.options.binaryOptions);
-    const child = this.options.spawnChild(binary, ["--api", ...this.options.args], {
-      cwd: this.options.cwd,
-      env: this.options.env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    if (!child?.stdin || !child?.stdout || !child?.stderr) {
-      throw new TypeError("spawnChild must return a child with stdin, stdout, and stderr streams.");
+    const staged = this.options.binary == null ? acquireBinary(this.options.binaryOptions) : null;
+    const binary = this.options.binary ?? staged.path;
+    let child;
+    try {
+      child = this.options.spawnChild(binary, ["--api", ...this.options.args], {
+        cwd: this.options.cwd,
+        env: this.options.env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      if (!child?.stdin || !child?.stdout || !child?.stderr) {
+        throw new TypeError("spawnChild must return a child with stdin, stdout, and stderr streams.");
+      }
+    } catch (cause) {
+      staged?.release();
+      throw cause;
+    }
+    if (staged) {
+      child.once("exit", staged.release);
+      child.once("close", staged.release);
     }
 
     this.#child = child;
