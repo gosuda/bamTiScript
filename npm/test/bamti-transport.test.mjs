@@ -443,6 +443,32 @@ test("abort removes a queued request without letting later work overtake", async
   await serial.dispose();
 });
 
+test("both session disposal entry points wait for one teardown and share errors", async () => {
+  for (const fail of [false, true]) {
+    const gate = Promise.withResolvers();
+    const transport = new Transport();
+    let calls = 0;
+    transport.dispose = () => {
+      calls++;
+      return gate.promise;
+    };
+    const session = api.createSession({ transport });
+    const first = session.dispose();
+    const second = session[Symbol.asyncDispose]();
+    assert.equal(await Promise.race([second, nextTurn("waiting")]), "waiting");
+    await assert.rejects(session.snapshot(), { name: "DisposedError" });
+    assert.equal(calls, 1);
+    if (fail) {
+      const failure = new Error("teardown failed");
+      gate.reject(failure);
+      await Promise.all([assert.rejects(first, failure), assert.rejects(second, failure)]);
+    } else {
+      gate.resolve();
+      await Promise.all([first, second]);
+    }
+  }
+});
+
 test("session publishes exactly the ten service methods including quickInfo", () => {
   assert.deepEqual(SERVICE_METHODS, [
     "open",

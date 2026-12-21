@@ -25,7 +25,7 @@ export function waitForRequest(promise, signal) {
 }
 
 export class Session {
-  #disposed = false;
+  #disposing = null;
   #initializedGeneration = 0;
   #initializing = null;
 
@@ -49,7 +49,7 @@ export class Session {
   }
 
   async #initialize(signal) {
-    if (this.#disposed) throw new DisposedError("session");
+    if (this.#disposing) throw new DisposedError("session");
     const generation = this.transport.ready();
     if (this.#initializedGeneration === generation) return;
 
@@ -75,16 +75,16 @@ export class Session {
       if (options?.signal?.aborted) throw abortError(options.signal.reason);
       await this.#initialize(options?.signal);
       if (options?.signal?.aborted) throw abortError(options.signal.reason);
+      if (this.#disposing) throw new DisposedError("session");
       if (this.transport.ready() === this.#initializedGeneration) {
         return this.transport.request(method, params, options);
       }
     }
   }
 
-  async dispose() {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    await this.transport.dispose();
+  dispose() {
+    this.#disposing ??= this.transport.dispose();
+    return this.#disposing;
   }
 
   async [Symbol.asyncDispose]() {
