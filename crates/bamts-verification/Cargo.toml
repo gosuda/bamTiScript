@@ -21,10 +21,10 @@ bamts-node = { workspace = true, features = ["script-compiler"] }
 bamts-runtime.workspace = true
 anyhow = "=1.0.104"
 quint-connect = "=0.1.2"
-serde = { version = "=1.0.229", features = ["derive"] }
+serde.workspace = true
 serde-saphyr = "=1.1.0"
-serde_json = "=1.0.151"
-sha2 = "=0.10.9"
+serde_json.workspace = true
+sha2.workspace = true
 getrandom = "=0.3.4"
 toml = "=0.9.12"
 

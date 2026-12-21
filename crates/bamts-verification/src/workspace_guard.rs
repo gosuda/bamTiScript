@@ -714,6 +714,11 @@ impl DependencySources<'_> {
                     self.require_inheritance(name, table, &context)?;
                     table
                 }
+                _ if self.workspace_declares(name) => {
+                    return Err(workspace_error(format!(
+                        "{context}: dependency `{name}` is declared in [workspace.dependencies] and must use `workspace = true`"
+                    )));
+                }
                 Value::Table(table) if table.contains_key("path") => {
                     self.require_member_path(member, name, table, &context)?;
                     table
@@ -738,9 +743,13 @@ impl DependencySources<'_> {
         Ok(())
     }
 
+    fn workspace_declares(&self, name: &str) -> bool {
+        self.workspace.is_some_and(|pins| pins.contains_key(name))
+    }
+
     fn require_inheritance(&self, name: &str, attributes: &Table, context: &str) -> Result<()> {
         require_exact_bool(attributes, "workspace", true, context)?;
-        if self.workspace.is_none_or(|pins| !pins.contains_key(name)) {
+        if !self.workspace_declares(name) {
             return Err(workspace_error(format!(
                 "{context}: missing from [workspace.dependencies]"
             )));
@@ -968,7 +977,6 @@ fn expected_internal_graph() -> InternalGraph {
                 "bamts-native".to_owned(),
                 internal_dependency(false, &["gc"]),
             ),
-            ("bamts-platform".to_owned(), internal_dependency(false, &[])),
         ]),
     );
     graph.insert(
@@ -1819,6 +1827,8 @@ unsafe_code = "forbid"
         for prefix in ["", "target.'cfg(unix)'."] {
             for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
                 for declaration in [
+                    "libc = '0.2'",
+                    "libc = { version = '0.2', default-features = false }",
                     "alias = { package = 'libc', version = '0.2' }",
                     "libc = { workspace = true, package = 'libc' }",
                     "libc = { workspace = true, version = '0.2' }",
@@ -1837,6 +1847,17 @@ unsafe_code = "forbid"
                 }
             }
         }
+    }
+
+    #[test]
+    fn workspace_audit_rejects_a_local_version_for_a_shared_member() {
+        let workspace = dependency_workspace();
+        let path = workspace.path().join("crates/bamts-compiler/Cargo.toml");
+        let mut member = parse_manifest(&fs::read_to_string(&path).unwrap());
+        member["dependencies"]["bamts-bytecode"] =
+            parse_manifest("path = '../bamts-bytecode'\nversion = '>=0.1'");
+        fs::write(path, toml::to_string(&member).unwrap()).unwrap();
+        assert_workspace_error(audit_workspace(workspace.path()));
     }
 
     #[test]
