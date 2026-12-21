@@ -2,7 +2,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 host_triple := `rustc -vV | awk '/^host:/{print $2}'`
 export PATH := env_var_or_default('HOME', '') + "/.nvm/versions/node/v24.18.0/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/llvm/bin:" + env_var('PATH')
-xcheck_targets := "x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc"
+xcheck_targets := "aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc"
 
 doctor:
     [[ "$(node -v)" == "v24.18.0" ]]
@@ -13,7 +13,7 @@ doctor:
     command -v lake
     command -v npm
     test -x formal/quint/node_modules/.bin/quint
-    installed="$(rustup target list --installed)"; for target in {{xcheck_targets}}; do grep -qx "$target" <<< "$installed"; done
+    installed="$(rustup target list --installed)"; for target in {{xcheck_targets}}; do grep -qx "$target" <<< "$installed" || { echo "Missing Rust target: $target" >&2; exit 1; }; done
     printf '%s\n' 'DOCTOR PASS'
 
 # The finish line: prints PRODUCT COMPLETE or a bounded failure summary.
