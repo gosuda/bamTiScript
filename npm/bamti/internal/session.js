@@ -14,6 +14,16 @@ export const SERVICE_METHODS = [
   "diagnostics",
 ];
 
+export function waitForRequest(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError(signal.reason));
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(abortError(signal.reason));
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 export class Session {
   #disposed = false;
   #initializedGeneration = 0;
@@ -38,7 +48,7 @@ export class Session {
     }
   }
 
-  async #initialize() {
+  async #initialize(signal) {
     if (this.#disposed) throw new DisposedError("session");
     const generation = this.transport.ready();
     if (this.#initializedGeneration === generation) return;
@@ -57,13 +67,14 @@ export class Session {
         });
       this.#initializing = { generation, promise };
     }
-    await this.#initializing.promise;
+    await waitForRequest(this.#initializing.promise, signal);
   }
 
   async request(method, params = {}, options) {
-    if (options?.signal?.aborted) throw abortError(options.signal.reason);
     for (;;) {
-      await this.#initialize();
+      if (options?.signal?.aborted) throw abortError(options.signal.reason);
+      await this.#initialize(options?.signal);
+      if (options?.signal?.aborted) throw abortError(options.signal.reason);
       if (this.transport.ready() === this.#initializedGeneration) {
         return this.transport.request(method, params, options);
       }

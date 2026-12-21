@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 import { FrameDecoder, encodeFrame } from "../bamti/internal/framing.js";
 
@@ -394,6 +395,52 @@ test("frame headers reject bytes that ASCII decoding would silently change", () 
     frame[offset] |= 0x80;
     assert.throws(() => new FrameDecoder().push(frame), { name: "ProtocolError" });
   }
+});
+
+test("abort cancels one initialization waiter without cancelling its peers", async (t) => {
+  const { transport, children, requests } = requestFixture();
+  const session = api.createSession({ transport });
+  t.after(() => session.dispose());
+  const controller = new AbortController();
+  const reason = new Error("editor closed");
+  const aborted = assert.rejects(session.snapshot({}, { signal: controller.signal }), {
+    name: "AbortError", cause: reason,
+  });
+  const other = session.snapshot();
+  controller.abort(reason);
+  assert.equal(await Promise.race([aborted, nextTurn("still waiting")]), undefined);
+  assert.deepEqual(requests.map((r) => r.method), ["initialize"]);
+  children[0].stdout.write(encodeFrame({ id: requests[0].id, result: {} }));
+  await nextTurn();
+  assert.equal(requests.length, 2);
+  children[0].stdout.write(encodeFrame({ id: requests[1].id, result: "ok" }));
+  assert.equal(await other, "ok");
+});
+
+test("abort removes a queued request without letting later work overtake", async (t) => {
+  const { transport, children, requests } = requestFixture();
+  const serial = createSerialService({ transport });
+  t.after(() => transport.dispose());
+  const first = serial.request("first");
+  await nextTurn();
+  children[0].stdout.write(encodeFrame({ id: requests[0].id, result: {} }));
+  await nextTurn();
+  const controller = new AbortController();
+  const aborted = assert.rejects(serial.request("second", {}, { signal: controller.signal }), {
+    name: "AbortError",
+  });
+  const last = serial.request("third");
+  controller.abort();
+  assert.equal(await Promise.race([aborted, nextTurn("still queued")]), undefined);
+  await nextTurn();
+  assert.deepEqual(requests.map((r) => r.method), ["initialize", "first"]);
+  children[0].stdout.write(encodeFrame({ id: requests[1].id, result: 1 }));
+  assert.equal(await first, 1);
+  await nextTurn();
+  assert.equal(requests[2].method, "third");
+  children[0].stdout.write(encodeFrame({ id: requests[2].id, result: 3 }));
+  assert.equal(await last, 3);
+  await serial.dispose();
 });
 
 test("session publishes exactly the ten service methods including quickInfo", () => {

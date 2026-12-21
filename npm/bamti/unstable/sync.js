@@ -1,11 +1,16 @@
-import { SERVICE_METHODS, createSession } from "../internal/session.js";
+import { SERVICE_METHODS, createSession, waitForRequest } from "../internal/session.js";
 
 export function createSerialService(options) {
   const session = createSession(options);
   let tail = Promise.resolve();
   const enqueue = (method, params = {}, requestOptions) => {
-    const result = tail.then(() => session.request(method, params, requestOptions));
-    tail = result.catch(() => undefined);
+    const signal = requestOptions?.signal;
+    const previous = tail;
+    const result = waitForRequest(previous, signal)
+      .then(() => session.request(method, params, requestOptions));
+    // A cancelled waiter can settle before the active request releases its slot.
+    const settled = result.catch(() => undefined);
+    tail = signal ? Promise.all([previous, settled]).then(() => undefined) : settled;
     return result;
   };
   return Object.assign(
