@@ -66,7 +66,7 @@ fn parse_proc_cpuinfo(content: &str) -> Result<(String, u32, u32, String)> {
     }
 
     let model = model.ok_or_else(|| malformed("/proc/cpuinfo", "missing model name"))?;
-    let microcode = microcode.ok_or_else(|| malformed("/proc/cpuinfo", "missing microcode"))?;
+    let microcode = microcode.unwrap_or_else(|| UNAVAILABLE.to_owned());
     let cores_per_socket =
         cores_per_socket.ok_or_else(|| malformed("/proc/cpuinfo", "missing cpu cores"))?;
     let socket_count = u32::try_from(sockets.len())
@@ -726,11 +726,9 @@ mod tests {
             parse_proc_cpuinfo(X86_CPUINFO).unwrap()
         );
         let no_microcode = "model name\t: Intel(R) Xeon(R)\ncpu cores\t: 4\n";
-        assert!(
-            cpu_identity(no_microcode, unreached)
-                .unwrap_err()
-                .to_string()
-                .contains("missing microcode")
+        assert_eq!(
+            cpu_identity(no_microcode, unreached).unwrap(),
+            ("Intel(R) Xeon(R)".to_owned(), 1, 4, UNAVAILABLE.to_owned(),)
         );
         assert!(
             cpu_identity("", unreached)

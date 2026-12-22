@@ -2,7 +2,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 host_triple := `rustc -vV | awk '/^host:/{print $2}'`
 export PATH := env_var_or_default('HOME', '') + "/.nvm/versions/node/v24.18.0/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/llvm/bin:" + env_var('PATH')
-xcheck_targets := "x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc"
+xcheck_targets := "aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc"
 
 doctor:
     [[ "$(node -v)" == "v24.18.0" ]]
@@ -13,7 +13,7 @@ doctor:
     command -v lake
     command -v npm
     test -x formal/quint/node_modules/.bin/quint
-    installed="$(rustup target list --installed)"; for target in {{xcheck_targets}}; do grep -qx "$target" <<< "$installed"; done
+    installed="$(rustup target list --installed)"; for target in {{xcheck_targets}}; do grep -qx "$target" <<< "$installed" || { echo "Missing Rust target: $target" >&2; exit 1; }; done
     printf '%s\n' 'DOCTOR PASS'
 
 # The finish line: prints PRODUCT COMPLETE or a bounded failure summary.
@@ -78,8 +78,11 @@ sweep catalog runner shards="32" jobs="10":
     cargo build --locked --release -p bamts-verification --bin bamts-verification --bin ts_lane_worker --bin runtime_lane_worker
     sha="$(git rev-parse HEAD)"
     run="local-${sha:0:12}"
-    out="target/evidence-local/{{catalog}}/{{runner}}/{{host_triple}}/$run"
-    mkdir -p "$out" target/evidence-local/merged
+    mkdir -p target/evidence-local/merged
+    attempt="$(mktemp -d target/evidence-local/merged/.sweep.XXXXXXXXXX)"
+    out="$attempt/shards"
+    mkdir "$out"
+    trap 'rm -f "$out"/*.jsonl "$attempt/result.jsonl"; rmdir "$out" "$attempt"' EXIT
     export BAMTS_SUITE_COMPILER_ADAPTER=target/release/ts_lane_worker
     export BAMTS_SUITE_INTERPRETER_ADAPTER=target/release/runtime_lane_worker
     export BAMTS_SUITE_JIT_ADAPTER=target/release/runtime_lane_worker
@@ -92,8 +95,9 @@ sweep catalog runner shards="32" jobs="10":
       --job sweep --host "$(uname -sm | tr ' ' '-')" \
       --runtime "node-v24.18.0;rust-$(rustc --version)"
     merged="target/evidence-local/merged/{{catalog}}-{{runner}}-{{host_triple}}.jsonl"
-    target/release/bamts-verification suite merge --catalog {{catalog}} --receipts "$out" --out "$merged"
-    target/release/bamts-verification suite merge --catalog {{catalog}} --receipts "$out" --out "$merged" --check
+    target/release/bamts-verification suite merge --catalog {{catalog}} --receipts "$out" --out "$attempt/result.jsonl"
+    target/release/bamts-verification suite merge --catalog {{catalog}} --receipts "$out" --out "$attempt/result.jsonl" --check
+    mv -f "$attempt/result.jsonl" "$merged"
     target/release/bamts-verification suite status --receipts target/evidence-local/merged --out target/evidence-local/status.md
     printf 'SWEEP PASS %s\n' "$merged"
 
