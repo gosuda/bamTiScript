@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import { test } from 'node:test'
+
+const mode = process.argv[2]
+if (process.argv.length !== 3 || !['node', 'jit', 'aot'].includes(mode)) {
+    throw new Error('Usage: node verification/regressions/runtime.mjs node|jit|aot')
+}
+const executable = mode === 'node' ? process.execPath : process.env.BAMTS
+if (!executable || !isAbsolute(executable)) {
+    throw new Error('Set BAMTS to the absolute path of the built bamts executable')
+}
+const args = mode === 'node' ? ['main.ts'] : ['--run', '--' + mode, 'main.ts']
+
+function compare(name, source, expected, zone = 'UTC') {
+    test(mode + ' / ' + name + ' (TZ=' + zone + ')', t => {
+        const cwd = mkdtempSync(join(tmpdir(), 'bamts-runtime-'))
+        t.after(() => rmSync(cwd, { recursive: true, force: true }))
+        writeFileSync(join(cwd, 'main.ts'), source)
+        const result = spawnSync(executable, args, {
+            cwd,
+            env: { ...process.env, TZ: zone, BAMTS_CACHE_DIR: join(cwd, 'cache') },
+            timeout: 60_000,
+            killSignal: 'SIGKILL',
+        })
+        if (result.error) throw result.error
+        if (result.stderr.length) t.diagnostic(result.stderr.toString())
+        assert.equal(result.signal, null, 'child terminated by signal ' + result.signal)
+        assert.equal(result.status, 0, 'child exited with status ' + result.status)
+        assert.deepEqual(result.stdout, Buffer.from(expected))
+    })
+}
+
+compare(
+    '#293 same-type equality precedes coercion',
+    String.raw`function equal(a, b) {
+    return a == b
+}
+const a = []
+const b = []
+process.stdout.write([
+    equal("1", "01"),
+    !equal("1", "01"),
+    equal(a, b),
+    equal("01", 1),
+    equal(a, a)
+].join(" ") + "\n")
+`,
+    'false true false true true\n',
+)
+
+compare(
+    '#294 instanceof starts at the first prototype',
+    String.raw`function C() {}
+process.stdout.write([
+    C.prototype instanceof C,
+    Object.prototype instanceof Object,
+    new C() instanceof C
+].join(" ") + "\n")
+`,
+    'false false true\n',
+)
+
+compare(
+    '#295 typed arrays observe writes and get the iterator once',
+    String.raw`const items = {length: 2, 0: 1, 1: 2}
+const mapped = Uint8Array.from(items, (value, index) => {
+    if (index === 0) items[1] = 9
+    return value
+})
+const source = {
+    length: 2,
+    0: { valueOf() { source[1] = 9; return 1 } },
+    1: 2
+}
+process.stdout.write(mapped.join(",") + "\n")
+process.stdout.write(new Uint8Array(source).join(",") + "\n")
+let reads = 0
+const iterable = {
+    get [Symbol.iterator]() {
+        reads += 1
+        return function () { return [7][Symbol.iterator]() }
+    }
+}
+const from = Uint8Array.from(iterable)
+process.stdout.write(from[0] + " " + reads + "\n")
+reads = 0
+const constructed = new Uint8Array(iterable)
+process.stdout.write(constructed[0] + " " + reads + "\n")
+`,
+    '1,9\n1,9\n7 1\n7 1\n',
+)
+
+compare(
+    '#296 JSON replacers preserve exact UTF-16 keys',
+    String.raw`const key = "\ud800"
+const record = {[key]: 1, "\ufffd": 2}
+process.stdout.write(JSON.stringify(record, [key]) + "\n")
+process.stdout.write(JSON.stringify(record, [new String(key), "\ufffd"]) + "\n")
+`,
+    '{"\\ud800":1}\n{"\\ud800":1,"\ufffd":2}\n',
+)
+
+compare(
+    '#297 JSON detects arrays behind proxies',
+    String.raw`process.stdout.write(JSON.stringify(new Proxy([1,,3], {})) + "\n")
+process.stdout.write(JSON.stringify({a: 1, b: 2}, new Proxy(["b"], {})) + "\n")
+const keys = []
+JSON.parse('{"a":0,"b":1}', function (name, value) {
+    if (name === "a") this.b = new Proxy([,3], {})
+    keys.push(name)
+    return value
+})
+process.stdout.write(keys.join(",") + "\n")
+`,
+    '[1,null,3]\n{"b":2}\na,0,1,b,\n',
+)
+
+compare(
+    '#298 JSON applies the conversion for each wrapper kind',
+    String.raw`const number = new Number(1)
+number.valueOf = () => 7
+const string = new String("before")
+string.toString = () => "after"
+const symbol = Object(Symbol())
+symbol.extra = 1
+process.stdout.write(JSON.stringify([number, string, symbol]) + "\n")
+`,
+    '[7,"after",{"extra":1}]\n',
+)
+
+compare(
+    '#299 POSIX standard offsets preserve their sign',
+    String.raw`const epoch = new Date(0)
+process.stdout.write([epoch.getTimezoneOffset(), epoch.getHours(), epoch.getDate()].join(" ") + "\n")
+`,
+    '-540 9 1\n',
+    'KST-9',
+)
+
+compare(
+    '#300 invalid dates reset to local civil fields',
+    String.raw`const local = new Date(NaN)
+local.setFullYear(2024)
+process.stdout.write(local.toISOString() + "\n")
+const legacy = new Date(NaN)
+legacy.setYear(2024)
+process.stdout.write(legacy.toISOString() + "\n")
+const utc = new Date(NaN)
+utc.setUTCFullYear(2024)
+process.stdout.write(utc.toISOString() + "\n")
+`,
+    '2024-01-01T05:00:00.000Z\n2024-01-01T05:00:00.000Z\n2024-01-01T00:00:00.000Z\n',
+    'EST5',
+)
