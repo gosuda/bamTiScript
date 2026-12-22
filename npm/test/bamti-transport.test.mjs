@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 import { FrameDecoder, encodeFrame } from "../bamti/internal/framing.js";
 
@@ -393,6 +394,104 @@ test("frame headers reject bytes that ASCII decoding would silently change", () 
     const frame = encodeFrame({ id: 1, result: true });
     frame[offset] |= 0x80;
     assert.throws(() => new FrameDecoder().push(frame), { name: "ProtocolError" });
+  }
+});
+
+test("a complete reply survives a later decode error at every byte split", async () => {
+  const input = Buffer.concat([
+    encodeFrame({ id: 1, result: "ok" }),
+    Buffer.from("Content-Length: 1\r\n\r\n{"),
+  ]);
+  for (let split = 0; split <= input.length; split++) {
+    const { transport, children, requests } = requestFixture();
+    try {
+      const replies = Promise.allSettled([transport.request("first"), transport.request("second")]);
+      const output = children[0].stdout;
+      output.write(input.subarray(0, split));
+      output.write(input.subarray(split));
+      const [first, second] = await replies;
+      assert.deepEqual(first, { status: "fulfilled", value: "ok" }, "split " + split);
+      assert.equal(second.status, "rejected");
+      assert.equal(second.reason.name, "ProtocolError");
+      const recovered = transport.request("next");
+      assert.equal(children.length, 2);
+      children[1].stdout.write(encodeFrame({ id: requests.at(-1).id, result: "ready" }));
+      assert.equal(await recovered, "ready");
+    } finally {
+      await transport.dispose();
+    }
+  }
+});
+
+test("abort cancels one initialization waiter without cancelling its peers", async (t) => {
+  const { transport, children, requests } = requestFixture();
+  const session = api.createSession({ transport });
+  t.after(() => session.dispose());
+  const controller = new AbortController();
+  const reason = new Error("editor closed");
+  const aborted = assert.rejects(session.snapshot({}, { signal: controller.signal }), {
+    name: "AbortError", cause: reason,
+  });
+  const other = session.snapshot();
+  controller.abort(reason);
+  assert.equal(await Promise.race([aborted, nextTurn("still waiting")]), undefined);
+  assert.deepEqual(requests.map((r) => r.method), ["initialize"]);
+  children[0].stdout.write(encodeFrame({ id: requests[0].id, result: {} }));
+  await nextTurn();
+  assert.equal(requests.length, 2);
+  children[0].stdout.write(encodeFrame({ id: requests[1].id, result: "ok" }));
+  assert.equal(await other, "ok");
+});
+
+test("abort removes a queued request without letting later work overtake", async (t) => {
+  const { transport, children, requests } = requestFixture();
+  const serial = createSerialService({ transport });
+  t.after(() => transport.dispose());
+  const first = serial.request("first");
+  await nextTurn();
+  children[0].stdout.write(encodeFrame({ id: requests[0].id, result: {} }));
+  await nextTurn();
+  const controller = new AbortController();
+  const aborted = assert.rejects(serial.request("second", {}, { signal: controller.signal }), {
+    name: "AbortError",
+  });
+  const last = serial.request("third");
+  controller.abort();
+  assert.equal(await Promise.race([aborted, nextTurn("still queued")]), undefined);
+  await nextTurn();
+  assert.deepEqual(requests.map((r) => r.method), ["initialize", "first"]);
+  children[0].stdout.write(encodeFrame({ id: requests[1].id, result: 1 }));
+  assert.equal(await first, 1);
+  await nextTurn();
+  assert.equal(requests[2].method, "third");
+  children[0].stdout.write(encodeFrame({ id: requests[2].id, result: 3 }));
+  assert.equal(await last, 3);
+  await serial.dispose();
+});
+
+test("both session disposal entry points wait for one teardown and share errors", async () => {
+  for (const fail of [false, true]) {
+    const gate = Promise.withResolvers();
+    const transport = new Transport();
+    let calls = 0;
+    transport.dispose = () => {
+      calls++;
+      return gate.promise;
+    };
+    const session = api.createSession({ transport });
+    const first = session.dispose();
+    const second = session[Symbol.asyncDispose]();
+    assert.equal(await Promise.race([second, nextTurn("waiting")]), "waiting");
+    await assert.rejects(session.snapshot(), { name: "DisposedError" });
+    assert.equal(calls, 1);
+    if (fail) {
+      const failure = new Error("teardown failed");
+      gate.reject(failure);
+      await Promise.all([assert.rejects(first, failure), assert.rejects(second, failure)]);
+    } else {
+      gate.resolve();
+      await Promise.all([first, second]);
+    }
   }
 });
 

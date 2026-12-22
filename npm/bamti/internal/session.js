@@ -14,8 +14,18 @@ export const SERVICE_METHODS = [
   "diagnostics",
 ];
 
+export function waitForRequest(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError(signal.reason));
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(abortError(signal.reason));
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 export class Session {
-  #disposed = false;
+  #disposing = null;
   #initializedGeneration = 0;
   #initializing = null;
 
@@ -38,8 +48,8 @@ export class Session {
     }
   }
 
-  async #initialize() {
-    if (this.#disposed) throw new DisposedError("session");
+  async #initialize(signal) {
+    if (this.#disposing) throw new DisposedError("session");
     const generation = this.transport.ready();
     if (this.#initializedGeneration === generation) return;
 
@@ -57,23 +67,24 @@ export class Session {
         });
       this.#initializing = { generation, promise };
     }
-    await this.#initializing.promise;
+    await waitForRequest(this.#initializing.promise, signal);
   }
 
   async request(method, params = {}, options) {
-    if (options?.signal?.aborted) throw abortError(options.signal.reason);
     for (;;) {
-      await this.#initialize();
+      if (options?.signal?.aborted) throw abortError(options.signal.reason);
+      await this.#initialize(options?.signal);
+      if (options?.signal?.aborted) throw abortError(options.signal.reason);
+      if (this.#disposing) throw new DisposedError("session");
       if (this.transport.ready() === this.#initializedGeneration) {
         return this.transport.request(method, params, options);
       }
     }
   }
 
-  async dispose() {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    await this.transport.dispose();
+  dispose() {
+    this.#disposing ??= this.transport.dispose();
+    return this.#disposing;
   }
 
   async [Symbol.asyncDispose]() {

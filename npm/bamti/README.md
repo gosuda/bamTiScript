@@ -38,7 +38,7 @@ const exitCode = await run(["--noEmit", "input.ts"], {
 });
 ```
 
-`stdio` accepts `"inherit"`, `"ignore"`, or `"pipe"`. The public API returns only the exit code, so `"pipe"` captures and discards compiler output.
+`stdio` accepts `"inherit"`, `"ignore"`, or `"pipe"`. The public API returns only the exit code. Both `"pipe"` and `"ignore"` discard output and give the child EOF on stdin.
 
 ## Persistent compiler state
 

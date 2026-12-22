@@ -18,8 +18,15 @@ published support guarantee.
 The package also defines this programmatic API:
 
 ```js
-import { resolveBinary, run } from "bamti-cli";
+import { run } from "bamti-cli";
 
-const binary = resolveBinary();
 const exitCode = await run(["input.ts"]);
 ```
+
+`run` cleans up the temporary executable when the child exits. It returns only
+an exit code. Use `stdio: "pipe"` to discard output and supply EOF on stdin.
+
+To manage a child yourself, call `acquireBinary()` and start the child with
+the returned `path`. Call `release()` on the same object after the child
+exits or if spawning fails. Repeated calls are safe. The existing
+`resolveBinary()` API returns only a path and leaves cleanup to the caller.

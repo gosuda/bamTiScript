@@ -110,11 +110,14 @@ export class FrameDecoder {
   }
 
   push(chunk) {
+    return Array.from(this.frames(chunk));
+  }
+
+  *frames(chunk) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     this.#pending.push(bytes);
     this.#pendingBytes += bytes.byteLength;
 
-    const messages = [];
     let buffer = this.#materialize();
 
     for (;;) {
@@ -148,15 +151,16 @@ export class FrameDecoder {
       const body = buffer.subarray(0, this.#expected);
       buffer = buffer.subarray(this.#expected);
       this.#expected = null;
+      let message;
       try {
-        messages.push(JSON.parse(UTF8.decode(body)));
+        message = JSON.parse(UTF8.decode(body));
       } catch (cause) {
         throw new ProtocolError("frame body is not valid JSON.", { cause });
       }
+      yield message;
     }
 
     this.#buffer = buffer.byteLength > 0 ? buffer : null;
-    return messages;
   }
 
   /** Fail if the stream ended mid-frame. */

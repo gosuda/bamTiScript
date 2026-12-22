@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, rm, writeFile, chmod, symlink } from "node:fs/promises";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { existsSync, readFileSync } from "node:fs";
+import { createRequire, registerHooks } from "node:module";
 import { dirname, join, delimiter } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import test from "node:test";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -720,6 +720,83 @@ test("staged bytes remain verified even if the source binary is replaced after r
     await writeFile(fixture.binaryPath, "#!/bin/sh\necho tampered\n");
     // The staged copy must still hold the original verified bytes.
     assert.deepEqual(readFileSync(stagedPath), original);
+  });
+});
+
+test("run with pipe lets the child finish output and read EOF", { timeout: 30000 }, async () => {
+  await withTemporaryDirectory(async (directory) => {
+    const fixture = await createCliFixture(directory);
+    const script = `
+      process.stdout.write(Buffer.alloc(4 * 1024 * 1024));
+      process.stderr.write(Buffer.alloc(4 * 1024 * 1024));
+      process.stdin.resume();
+      process.stdin.on("end", () => { process.exitCode = 7; });
+    `;
+    const code = await run([], {
+      ...fixture,
+      platform: "linux",
+      arch: "x64",
+      stdio: "pipe",
+      spawn: (_path, _args, options) =>
+        spawn(process.execPath, ["-e", script], { ...options, timeout: 15000 }),
+    });
+    assert.equal(code, 7);
+  });
+});
+
+test("transport releases only its own staged executable", { timeout: 30000 }, async () => {
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "bamti-cli") {
+        return { shortCircuit: true, url: new URL("../bamti-cli/index.js", import.meta.url).href };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  const { Transport } = await import("../bamti/internal/transport.js").finally(() => hooks.deregister());
+  await withTemporaryDirectory(async (directory) => {
+    const fixture = await createCliFixture(directory);
+    const binaryOptions = { ...fixture, platform: "linux", arch: "x64" };
+    let staged;
+    let child;
+    const transport = new Transport({
+      binaryOptions,
+      spawnChild(path, _args, options) {
+        staged = path;
+        const script = child ? "process.stdin.resume()" : "process.exit(1)";
+        child = spawn(process.execPath, ["-e", script], options);
+        return child;
+      },
+    });
+    try {
+      transport.ready();
+      const first = staged;
+      assert.equal(await new Promise((resolve) => child.once("close", resolve)), 1);
+      assert.equal(existsSync(dirname(first)), false);
+      transport.ready();
+      assert.notEqual(staged, first);
+      assert.notEqual(staged, fixture.binaryPath);
+      assert.deepEqual(readFileSync(staged), fixture.bytes);
+    } finally {
+      await transport.dispose();
+    }
+    assert.equal(existsSync(dirname(staged)), false);
+
+    for (const binary of [undefined, fixture.binaryPath]) {
+      const failed = new Transport({
+        binary,
+        binaryOptions,
+        spawnChild(path) {
+          staged = path;
+          throw new Error("spawn failed");
+        },
+      });
+      assert.throws(() => failed.ready(), /spawn failed/);
+      await failed.dispose();
+      if (binary === undefined) assert.equal(existsSync(dirname(staged)), false);
+      else assert.equal(staged, binary);
+      assert.deepEqual(readFileSync(fixture.binaryPath), fixture.bytes);
+    }
   });
 });
 
