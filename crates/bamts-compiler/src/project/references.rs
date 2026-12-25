@@ -612,6 +612,18 @@ fn raw_bool(options: Option<&JsonObject>, key: &str) -> Option<bool> {
     options?.get(key)?.as_bool()
 }
 
+fn build_info_file_name(config_path: &Path) -> PathBuf {
+    let stem = match config_path.file_name().and_then(|name| name.to_str()) {
+        Some(name) => match name.rfind('.') {
+            Some(dot) if dot > 0 && dot + 1 < name.len() => &name[..dot],
+            _ if !name.is_empty() => name,
+            _ => "tsconfig",
+        },
+        None => "tsconfig",
+    };
+    PathBuf::from(format!("{stem}.tsbuildinfo"))
+}
+
 fn compute_build_info_path(
     root: &ProjectRoot,
     config: &ProjectConfig,
@@ -639,30 +651,20 @@ fn compute_build_info_path(
     }
 
     let config_path = config.path();
-    let extension_less = config_path.with_extension("");
+    let info_name = build_info_file_name(config_path);
 
     if let Some(out_dir) = config.options().out_dir() {
-        let out_dir = out_dir.to_path_buf();
-        let build_info_stem = if let Some(root_dir) = config.options().root_dir() {
-            match extension_less.strip_prefix(root_dir) {
-                Ok(relative) => out_dir.join(relative),
-                Err(_) => out_dir.join(
-                    extension_less
-                        .file_stem()
-                        .map_or_else(|| "tsbuildinfo".into(), PathBuf::from),
-                ),
-            }
-        } else {
-            out_dir.join(
-                extension_less
-                    .file_stem()
-                    .map_or_else(|| "tsbuildinfo".into(), PathBuf::from),
-            )
+        let target_dir = match (config.options().root_dir(), config_path.parent()) {
+            (Some(root_dir), Some(parent)) => match parent.strip_prefix(root_dir) {
+                Ok(relative) if !relative.as_os_str().is_empty() => out_dir.join(relative),
+                _ => out_dir.to_path_buf(),
+            },
+            _ => out_dir.to_path_buf(),
         };
-        return Ok(Some(build_info_stem.with_extension("tsbuildinfo")));
+        return Ok(Some(target_dir.join(info_name)));
     }
 
-    Ok(Some(extension_less.with_extension("tsbuildinfo")))
+    Ok(Some(dir.join(info_name)))
 }
 
 fn sort_references(references: &mut [ReferenceEdge]) {
@@ -943,6 +945,34 @@ mod tests {
         assert_eq!(
             node.build_info_path.as_deref(),
             Some(abs("/workspace/test/p/tsconfig.tsbuildinfo").as_path())
+        );
+    }
+
+    #[test]
+    fn dotted_config_names_preserve_stem_with_and_without_out_dir() {
+        let root = test_root();
+        let app = parse(
+            &root,
+            abs("/workspace/test/p/tsconfig.app.json"),
+            r#"{"compilerOptions": {"composite": true}}"#,
+        );
+        let lib = parse(
+            &root,
+            abs("/workspace/test/p/tsconfig.lib.json"),
+            r#"{"compilerOptions": {"composite": true, "outDir": "dist"}}"#,
+        );
+
+        let graph = ReferenceGraph::from_tsconfigs(&root, &[&app, &lib]).unwrap();
+        let app_node = graph.node(app.config().path()).unwrap();
+        let lib_node = graph.node(lib.config().path()).unwrap();
+
+        assert_eq!(
+            app_node.build_info_path.as_deref(),
+            Some(abs("/workspace/test/p/tsconfig.app.tsbuildinfo").as_path())
+        );
+        assert_eq!(
+            lib_node.build_info_path.as_deref(),
+            Some(abs("/workspace/test/p/dist/tsconfig.lib.tsbuildinfo").as_path())
         );
     }
 

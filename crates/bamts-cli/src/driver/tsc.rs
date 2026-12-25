@@ -282,7 +282,7 @@ pub(super) fn compile_tsc_artifacts(
     if roots.is_empty() {
         return Ok(CommandOutcome {
             stdout,
-            exit_code: TscExitStatus::DiagnosticsPresentOutputsGenerated.code(),
+            exit_code: TscExitStatus::DiagnosticsPresentOutputsSkipped.code(),
             ..CommandOutcome::default()
         });
     }
@@ -301,11 +301,16 @@ pub(super) fn compile_tsc_artifacts(
         Ok(project) => project,
         Err(error) => return Ok(project_compile_error_outcome(error, command, cwd)),
     };
-    let result = match compile_project(&project, &ProjectCompileOptions::default(), &filesystem) {
+    let skip_emit = command.flag("noEmit") || command.flag("noEmitOnError");
+    let compile_options = ProjectCompileOptions {
+        emit: missing.is_empty() || !skip_emit,
+        ..ProjectCompileOptions::default()
+    };
+    let result = match compile_project(&project, &compile_options, &filesystem) {
         Ok(result) => result,
         Err(error) => return Ok(project_compile_error_outcome(error, command, cwd)),
     };
-    if !result.up_to_date {
+    if compile_options.emit && !result.up_to_date {
         publish_project_result(&result)?;
     }
     let mut outcome = project_result_outcome(command, &result);
@@ -313,7 +318,7 @@ pub(super) fn compile_tsc_artifacts(
     merged.append(&mut outcome.stdout);
     outcome.stdout = merged;
     if !missing.is_empty() {
-        outcome.exit_code = TscExitStatus::DiagnosticsPresentOutputsGenerated.code();
+        outcome.exit_code = TscExitStatus::from_compilation(true, result.emitted).code();
     }
     Ok(outcome)
 }
