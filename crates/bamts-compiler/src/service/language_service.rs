@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -119,23 +119,21 @@ impl<F: FileSystem> ServiceState<F> {
         let (prefix, replacement) = completion_prefix(&document, position);
         if let Some(dot) = member_access_dot(&document, position)
             && let Some(receiver) = member_receiver_type(document.semantic(), dot)
+            && let Some(members) = member_entries(document.semantic().types(), receiver)
         {
-            let members = member_entries(document.semantic().types(), receiver);
-            if !members.is_empty() {
-                let mut seen = BTreeSet::new();
-                let mut completions = members
-                    .into_iter()
-                    .filter(|(name, _)| name.starts_with(prefix.as_str()))
-                    .filter(|(name, _)| seen.insert(name.clone()))
-                    .map(|(name, kind)| Completion {
-                        name,
-                        kind,
-                        replacement,
-                    })
-                    .collect::<Vec<_>>();
-                completions.sort_by(|left, right| left.name.cmp(&right.name));
-                return Ok(completions);
-            }
+            let mut seen = BTreeSet::new();
+            let mut completions = members
+                .into_iter()
+                .filter(|(name, _)| name.starts_with(prefix.as_str()))
+                .filter(|(name, _)| seen.insert(name.clone()))
+                .map(|(name, kind)| Completion {
+                    name,
+                    kind,
+                    replacement,
+                })
+                .collect::<Vec<_>>();
+            completions.sort_by(|left, right| left.name.cmp(&right.name));
+            return Ok(completions);
         }
         let mut seen = BTreeSet::new();
         let mut completions = document
@@ -237,8 +235,8 @@ impl<F: FileSystem> ServiceState<F> {
         let symbol = symbol_at(&document, position)?.ok_or(ServiceError::RenameUnavailable)?;
         let target = document.semantic().symbol(symbol);
         let old_name = target.name();
-        if document
-            .semantic()
+        let model = document.semantic();
+        if model
             .symbols()
             .iter()
             .enumerate()
@@ -252,14 +250,40 @@ impl<F: FileSystem> ServiceState<F> {
                 "rename would conflict with existing symbol `{new_name}`"
             )));
         }
-        let edits = reference_locations(&document, symbol)
-            .into_iter()
-            .map(|location| DocumentEdit {
-                path: location.path,
-                range: location.range,
-                replacement: new_name.to_owned(),
+        let shorthand_refs = collect_shorthand_value_references(document.source(), model);
+        let locations = reference_locations_with_shorthand(&document, symbol, &shorthand_refs);
+        let shorthand_ranges: HashSet<TextRange> = model
+            .property_anchors()
+            .iter()
+            .filter(|anchor| matches!(anchor.kind, PropertyAnchorKind::Shorthand))
+            .map(|anchor| anchor.range)
+            .collect();
+        let edits: Vec<DocumentEdit> = locations
+            .iter()
+            .map(|location| {
+                let replacement =
+                    if !location.is_declaration && shorthand_ranges.contains(&location.range) {
+                        format!("{old_name}: {new_name}")
+                    } else {
+                        new_name.to_owned()
+                    };
+                DocumentEdit {
+                    path: location.path.clone(),
+                    range: location.range,
+                    replacement,
+                }
             })
             .collect();
+        verify_rename_alpha_equivalence(
+            &document,
+            symbol,
+            old_name,
+            new_name,
+            &locations,
+            &edits,
+            &shorthand_refs,
+            &shorthand_ranges,
+        )?;
         Ok(RenameResult {
             symbol: old_name.to_owned(),
             edit: RenameEdit { edits },
@@ -309,7 +333,7 @@ fn completion_prefix(document: &DocumentSnapshot, position: Utf16Pos) -> (String
             String::new(),
             TextRange::new(position, position).expect("ordered empty range"),
         );
-    }
+    };
     if position < token.range().start() || position > token.range().end() {
         return (
             String::new(),
@@ -391,51 +415,63 @@ fn member_kind(property: &PropertyType) -> SymbolKind {
 /// `private` members never complete outside the declaring class.
 /// Anything else (primitives, arrays, tuples, enums, aliases the table
 /// has not reduced) yields no entries and the slot keeps the symbol list.
-fn member_entries(table: &TypeTable, receiver: TypeId) -> Vec<(String, SymbolKind)> {
+fn member_entries(table: &TypeTable, receiver: TypeId) -> Option<Vec<(String, SymbolKind)>> {
     let view = table.named_structural_view(receiver);
     if let Some(object) = table.current_object_view(view) {
-        return object
-            .properties()
-            .iter()
-            .filter(|property| !matches!(property.access(), Accessibility::Private))
-            .map(|property| (property.name().to_owned(), member_kind(property)))
-            .collect();
+        return Some(
+            object
+                .properties()
+                .iter()
+                .filter(|property| !matches!(property.access(), Accessibility::Private))
+                .map(|property| (property.name().to_owned(), member_kind(property)))
+                .collect(),
+        );
     }
     match table.get(view) {
-        Type::Named(symbol) | Type::AppliedClass { symbol, .. } => table
-            .class_template_properties(*symbol)
-            .iter()
-            .filter(|property| !matches!(property.access(), Accessibility::Private))
-            .map(|property| (property.name().to_owned(), member_kind(property)))
-            .collect(),
+        Type::Named(symbol) | Type::AppliedClass { symbol, .. } => Some(
+            table
+                .class_template_properties(*symbol)
+                .iter()
+                .filter(|property| !matches!(property.access(), Accessibility::Private))
+                .map(|property| (property.name().to_owned(), member_kind(property)))
+                .collect(),
+        ),
         Type::ConstructorType { structural, .. } => member_entries(table, *structural),
         Type::Union(members) => {
-            let mut parts = members.iter().map(|member| {
-                member_entries(table, *member)
-                    .into_iter()
-                    .collect::<BTreeMap<_, _>>()
-            });
-            let Some(mut common) = parts.next() else {
-                return Vec::new();
+            let mut resolved = Vec::with_capacity(members.len());
+            for member in members {
+                resolved.push(
+                    member_entries(table, *member)?
+                        .into_iter()
+                        .collect::<BTreeMap<_, _>>(),
+                );
+            }
+            let mut iter = resolved.into_iter();
+            let Some(mut common) = iter.next() else {
+                return Some(Vec::new());
             };
-            for entries in parts {
+            for entries in iter {
                 common.retain(|name, _| entries.contains_key(name));
             }
-            common.into_iter().collect()
+            Some(common.into_iter().collect())
         }
         Type::Intersection(members) => {
             let mut seen = BTreeSet::new();
             let mut union = Vec::new();
+            let mut any_modeled = false;
             for member in members {
-                for (name, kind) in member_entries(table, *member) {
-                    if seen.insert(name.clone()) {
-                        union.push((name, kind));
+                if let Some(entries) = member_entries(table, *member) {
+                    any_modeled = true;
+                    for (name, kind) in entries {
+                        if seen.insert(name.clone()) {
+                            union.push((name, kind));
+                        }
                     }
                 }
             }
-            union
+            any_modeled.then_some(union)
         }
-        _ => Vec::new(),
+        _ => None,
     }
 }
 
@@ -471,14 +507,239 @@ fn symbol_at(
         .find_map(|(range, symbol)| (*range == token.range()).then_some(*symbol)))
 }
 
+struct ShorthandValueCollector<'a> {
+    model: &'a SemanticModel,
+    refs: Vec<(TextRange, SymbolId)>,
+}
+
+impl<'ast> crate::public_ast::visitor::Visitor<'ast> for ShorthandValueCollector<'_> {
+    type Break = std::convert::Infallible;
+
+    fn visit(
+        &mut self,
+        node: crate::public_ast::NodeRef<'ast>,
+    ) -> std::ops::ControlFlow<Self::Break> {
+        if let crate::public_ast::NodeRef::ObjectMember(member) = node
+            && let crate::syntax::ObjectMember::Property(property) = member.data()
+            && property.shorthand
+        {
+            let resolved = match property.value.data() {
+                crate::syntax::Expression::Identifier(ident) => self
+                    .model
+                    .reference(ident.id())
+                    .or_else(|| self.model.reference(property.value.id())),
+                _ => self.model.reference(property.value.id()),
+            };
+            if let Some(symbol) = resolved {
+                self.refs.push((property.value.range(), symbol));
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+fn collect_shorthand_value_references(
+    source: &crate::syntax::SourceFile,
+    model: &SemanticModel,
+) -> Vec<(TextRange, SymbolId)> {
+    let mut collector = ShorthandValueCollector {
+        model,
+        refs: Vec::new(),
+    };
+    let _ = crate::public_ast::visitor::visit_source_file(source, &mut collector);
+    collector.refs
+}
+
+fn shift_utf16_pos(pos: Utf16Pos, sorted_edits: &[DocumentEdit]) -> Utf16Pos {
+    let mut delta: isize = 0;
+    for edit in sorted_edits {
+        if edit.range.end() <= pos {
+            let new_len = edit.replacement.encode_utf16().count() as isize;
+            let old_len = edit.range.len() as isize;
+            delta += new_len - old_len;
+        } else {
+            break;
+        }
+    }
+    let shifted = (pos.get() as isize + delta).max(0) as usize;
+    Utf16Pos::new(shifted)
+}
+
+fn shift_untouched_range(range: TextRange, sorted_edits: &[DocumentEdit]) -> Option<TextRange> {
+    let start = shift_utf16_pos(range.start(), sorted_edits);
+    let end = shift_utf16_pos(range.end(), sorted_edits);
+    TextRange::new(start, end).ok()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rename alpha-equivalence verification inputs"
+)]
+fn verify_rename_alpha_equivalence(
+    document: &DocumentSnapshot,
+    symbol: SymbolId,
+    old_name: &str,
+    new_name: &str,
+    locations: &[Location],
+    edits: &[DocumentEdit],
+    shorthand_refs: &[(TextRange, SymbolId)],
+    shorthand_ranges: &HashSet<TextRange>,
+) -> Result<(), ServiceError> {
+    if old_name == new_name || edits.is_empty() {
+        return Ok(());
+    }
+    let source_text = document.source().source_text();
+    let raw = source_text.as_str();
+    let mut sorted_edits = edits.to_vec();
+    sorted_edits.sort_by_key(|edit| (edit.range.start(), edit.range.end()));
+
+    let mut rewritten = raw.to_owned();
+    for edit in sorted_edits.iter().rev() {
+        let byte_start = source_text.utf16_to_byte(edit.range.start())?;
+        let byte_end = source_text.utf16_to_byte(edit.range.end())?;
+        rewritten.replace_range(byte_start..byte_end, &edit.replacement);
+    }
+
+    let updated_source = Arc::new(
+        SourceText::new(rewritten)?.with_declaration_file(source_text.is_declaration_file()),
+    );
+    let scanned = scanner::scan(
+        document.source().source_id(),
+        document.source().script_kind(),
+        updated_source,
+    );
+    let parsed = crate::parser::parse(scanned);
+    let checked = crate::checker::check_source(parsed.product());
+    let new_model = checked.product();
+    let orig_model = document.semantic();
+
+    let orig_dups = document
+        .diagnostics()
+        .iter()
+        .filter(|d| d.code() == crate::checker::DUPLICATE_DECLARATION)
+        .count();
+    let new_dups = checked
+        .diagnostics()
+        .iter()
+        .filter(|d| d.code() == crate::checker::DUPLICATE_DECLARATION)
+        .count();
+    if new_dups > orig_dups {
+        return Err(ServiceError::InvalidRename(format!(
+            "rename would conflict with existing symbol `{new_name}`"
+        )));
+    }
+
+    let target_symbol = orig_model.symbol(symbol);
+    let decl_start = shift_utf16_pos(target_symbol.range().start(), &sorted_edits);
+    let new_utf16_len = new_name.encode_utf16().count();
+    let old_utf16_len = old_name.encode_utf16().count();
+    let shifted_target_decl =
+        TextRange::new(decl_start, Utf16Pos::new(decl_start.get() + new_utf16_len))?;
+
+    let new_target = new_model
+        .symbols()
+        .iter()
+        .enumerate()
+        .find(|(_, candidate)| {
+            candidate.range() == shifted_target_decl && candidate.kind() == target_symbol.kind()
+        })
+        .or_else(|| {
+            new_model
+                .symbols()
+                .iter()
+                .enumerate()
+                .find(|(_, candidate)| {
+                    candidate.range() == shifted_target_decl && candidate.name() == new_name
+                })
+        })
+        .map(|(idx, _)| SymbolId::new(u32::try_from(idx).expect("symbol table exceeds u32")))
+        .ok_or_else(|| {
+            ServiceError::InvalidRename(format!(
+                "rename of `{old_name}` to `{new_name}` invalidated target declaration"
+            ))
+        })?;
+
+    let new_shorthand_refs = collect_shorthand_value_references(parsed.product(), new_model);
+    let new_all_refs: Vec<(TextRange, SymbolId)> = new_model
+        .symbol_references()
+        .iter()
+        .copied()
+        .chain(new_shorthand_refs)
+        .collect();
+
+    for location in locations.iter().filter(|loc| !loc.is_declaration) {
+        let edit_start = shift_utf16_pos(location.range.start(), &sorted_edits);
+        let value_start = if shorthand_ranges.contains(&location.range) {
+            Utf16Pos::new(edit_start.get() + old_utf16_len + 2)
+        } else {
+            edit_start
+        };
+        let expected_range = TextRange::new(
+            value_start,
+            Utf16Pos::new(value_start.get() + new_utf16_len),
+        )?;
+        if !new_all_refs
+            .iter()
+            .any(|&(r, s)| r == expected_range && s == new_target)
+        {
+            return Err(ServiceError::InvalidRename(format!(
+                "rename of `{old_name}` to `{new_name}` captured by nested `{new_name}`"
+            )));
+        }
+    }
+
+    for &(orig_range, orig_sym) in orig_model
+        .symbol_references()
+        .iter()
+        .chain(shorthand_refs.iter())
+    {
+        if orig_sym == symbol || orig_model.symbol(orig_sym).name() != new_name {
+            continue;
+        }
+        let Some(shifted_ref) = shift_untouched_range(orig_range, &sorted_edits) else {
+            continue;
+        };
+        if new_all_refs
+            .iter()
+            .any(|&(r, s)| r == shifted_ref && s == new_target)
+        {
+            return Err(ServiceError::InvalidRename(format!(
+                "rename of `{old_name}` to `{new_name}` would capture outer `{new_name}`"
+            )));
+        }
+        if let Some(shifted_orig_decl) =
+            shift_untouched_range(orig_model.symbol(orig_sym).range(), &sorted_edits)
+            && !new_all_refs
+                .iter()
+                .any(|&(r, s)| r == shifted_ref && new_model.symbol(s).range() == shifted_orig_decl)
+        {
+            return Err(ServiceError::InvalidRename(format!(
+                "rename of `{old_name}` to `{new_name}` would capture outer `{new_name}`"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 fn reference_locations(document: &DocumentSnapshot, symbol: SymbolId) -> Vec<Location> {
+    let shorthand_refs = collect_shorthand_value_references(document.source(), document.semantic());
+    reference_locations_with_shorthand(document, symbol, &shorthand_refs)
+}
+
+fn reference_locations_with_shorthand(
+    document: &DocumentSnapshot,
+    symbol: SymbolId,
+    shorthand_refs: &[(TextRange, SymbolId)],
+) -> Vec<Location> {
     let model = document.semantic();
-    let mut ranges = Vec::with_capacity(model.symbol_references().len() + 1);
+    let mut ranges = Vec::with_capacity(model.symbol_references().len() + shorthand_refs.len() + 1);
     ranges.push((model.symbol(symbol).range(), true));
     ranges.extend(
         model
             .symbol_references()
             .iter()
+            .chain(shorthand_refs.iter())
             .filter_map(|(range, target)| (*target == symbol).then_some((*range, false))),
     );
     ranges.sort_by_key(|(range, _)| (range.start(), range.end()));
@@ -731,1000 +992,4 @@ const fn symbol_index(symbol: SymbolId) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-    use crate::service::{ServiceError, ServiceState, filesystem::OsFileSystem};
-    use crate::syntax::{ClassMember, PropertyName, SourceFile, Statement, TypeMember};
-
-    fn state(source: &str) -> (PathBuf, ServiceState<OsFileSystem>) {
-        let root = crate::service::test_support::fresh_dir("bamts-language-service");
-        let mut state = ServiceState::new(OsFileSystem::new(&root).expect("filesystem"));
-        state.open("a.ts", source, 1).expect("open");
-        (root, state)
-    }
-
-    #[test]
-    fn completion_navigation_references_and_rename_share_checker_snapshot() {
-        let (root, mut state) = state("const answer = 1;\nans\nanswer;\n");
-        let completions = state
-            .completions("a.ts", Utf16Pos::new(21))
-            .expect("completions");
-        assert_eq!(
-            completions
-                .iter()
-                .map(|item| item.name.as_str())
-                .collect::<Vec<_>>(),
-            ["answer"]
-        );
-
-        let definition = state
-            .definition("a.ts", Utf16Pos::new(28))
-            .expect("definition")
-            .expect("symbol");
-        assert_eq!(definition.range.start(), Utf16Pos::new(6));
-        let references = state
-            .references("a.ts", Utf16Pos::new(28))
-            .expect("references");
-        assert_eq!(references.len(), 2);
-        let rename = state
-            .rename("a.ts", Utf16Pos::new(28), "result")
-            .expect("rename");
-        assert_eq!(rename.edit.edits.len(), 2);
-        assert!(
-            rename
-                .edit
-                .edits
-                .iter()
-                .all(|edit| edit.replacement == "result")
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn unicode_identifiers_support_completion_navigation_and_rename() {
-        for name in [
-            "e\u{301}",
-            "a\u{200c}",
-            "a\u{200d}",
-            "\u{2118}",
-            "\u{10400}",
-        ] {
-            let source = format!("const {name} = 1;\n{name};");
-            let positions = SourceText::new(source.as_str()).expect("source");
-            let reference_byte = source.rfind(name).expect("reference");
-            let reference = positions.byte_to_utf16(reference_byte).expect("boundary");
-            let end = positions
-                .byte_to_utf16(reference_byte + name.len())
-                .expect("boundary");
-            let (root, mut state) = state(&source);
-
-            let definition = state
-                .definition("a.ts", reference)
-                .expect("definition query")
-                .expect("Unicode identifier definition");
-            assert_eq!(definition.range.start(), Utf16Pos::new(6), "{name:?}");
-            let references = state.references("a.ts", reference).expect("references");
-            assert_eq!(references.len(), 2, "{name:?}");
-            let info = state
-                .quick_info("a.ts", reference)
-                .expect("quick info query")
-                .expect("Unicode identifier quick info");
-            assert_eq!(info.name, name);
-            let completions = state.completions("a.ts", end).expect("completions");
-            assert_eq!(completions.len(), 1, "{name:?}: {completions:?}");
-            assert_eq!(completions[0].name, name);
-            assert_eq!(completions[0].replacement.start(), reference);
-            assert_eq!(completions[0].replacement.end(), end);
-            let rename = state.rename("a.ts", reference, "result").expect("rename");
-            assert_eq!(rename.edit.edits.len(), 2, "{name:?}");
-            fs::remove_dir_all(root).expect("remove root");
-        }
-    }
-
-    #[test]
-    fn rename_property_rejects_positions_inside_surrogate_pairs() {
-        let source = "const a = { \u{10400}: 1 }; a.\u{10400};";
-        let positions = SourceText::new(source).expect("source");
-        let (root, mut state) = state(source);
-        for (byte, _) in source.match_indices('\u{10400}') {
-            let start = positions.byte_to_utf16(byte).expect("boundary");
-            let position = Utf16Pos::new(start.get() + 1);
-            assert!(
-                matches!(
-                    state.rename("a.ts", position, "result"),
-                    Err(ServiceError::InvalidPosition { offset, .. })
-                        if offset == position.get()
-                ),
-                "rename accepted a position inside a surrogate pair at {position:?}"
-            );
-        }
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_property_to_same_name_keeps_shorthand_unchanged() {
-        let source = "const value = 1; const a = { value }; a.value; a[\"value\"];";
-        let (root, mut state) = state(source);
-        let rename = state
-            .rename("a.ts", cursor(source, "a.value", 2), "value")
-            .expect("unchanged property name does not conflict with itself");
-        assert!(rename.edit.edits.is_empty());
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_checks_collisions_using_cooked_identifier_names() {
-        for (source, needle, offset) in [
-            ("const a = 1; const value = 2; value;", "value;", 0),
-            (
-                "const object = { a: 1, value: 2 }; object.value;",
-                "object.value",
-                7,
-            ),
-        ] {
-            let (root, mut state) = state(source);
-            let result = state.rename("a.ts", cursor(source, needle, offset), r"\u0061");
-            assert!(
-                matches!(result, Err(ServiceError::InvalidRename(_))),
-                "{result:?}"
-            );
-            fs::remove_dir_all(root).expect("remove root");
-        }
-    }
-
-    #[test]
-    fn rename_rejects_escaped_backslashes_in_identifier_names() {
-        for (source, needle, offset) in [
-            ("const a = 1; const value = 2; value;", "value;", 0),
-            (
-                "const object = { a: 1, value: 2 }; object.value;",
-                "object.value",
-                7,
-            ),
-        ] {
-            let (root, mut state) = state(source);
-            let position = cursor(source, needle, offset);
-            for name in [r"\u005cu0061", r"\u{5c}u0061", r"a\u005cu0062"] {
-                let result = state.rename("a.ts", position, name);
-                assert!(
-                    matches!(result, Err(ServiceError::InvalidRename(_))),
-                    "{name:?}: {result:?}"
-                );
-            }
-            fs::remove_dir_all(root).expect("remove root");
-        }
-    }
-
-    #[test]
-    fn rename_validates_the_cooked_identifier_before_building_edits() {
-        let source = "const value = 1; value;";
-        let (root, mut state) = state(source);
-        let position = cursor(source, "value;", 0);
-        let rename = state
-            .rename("a.ts", position, r"\u0061")
-            .expect("escaped identifier rename");
-        assert_eq!(rename.edit.edits.len(), 2);
-        assert!(rename.edit.edits.iter().all(|edit| edit.replacement == "a"));
-        for name in [r"\u006cet", r"\u0061wait", r"\u0069f", r"\u0020", r"\u{}"] {
-            assert!(
-                matches!(
-                    state.rename("a.ts", position, name),
-                    Err(ServiceError::InvalidRename(_))
-                ),
-                "rename accepted invalid cooked identifier {name:?}"
-            );
-        }
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_property_accepts_keyword_identifier_names() {
-        let source = "const value = 1; const object = { value }; object.value; object[\"value\"];";
-        let (root, mut state) = state(source);
-        let shorthand = cursor(source, "value };", 0);
-        for (name, canonical) in [
-            ("type", "type"),
-            (r"\u0074ype", "type"),
-            ("class", "class"),
-            (r"\u0063lass", "class"),
-            ("default", "default"),
-            (r"\u0064efault", "default"),
-            ("await", "await"),
-            (r"\u0061wait", "await"),
-            ("new", "new"),
-            (r"\u006eew", "new"),
-            ("readonly", "readonly"),
-            (r"\u0072eadonly", "readonly"),
-            ("constructor", "constructor"),
-            (r"\u0063onstructor", "constructor"),
-        ] {
-            let rename = state
-                .rename("a.ts", cursor(source, "object.value", 7), name)
-                .expect("keywords are valid property names");
-            assert_eq!(rename.edit.edits.len(), 3, "{name:?}");
-            for edit in &rename.edit.edits {
-                assert_eq!(edited_text(source, edit), "value");
-                let expected = if edit.range.start() == shorthand {
-                    format!("{canonical}: value")
-                } else {
-                    canonical.to_owned()
-                };
-                assert_eq!(edit.replacement, expected, "{name:?}");
-            }
-        }
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_class_members_rejects_constructor_targets() {
-        for source in [
-            "class C { value() {} } const c = new C(); c.value();",
-            "class C { \"value\"() {} } const c = new C(); c.value();",
-            "class C { value = 1; } const c = new C(); c.value;",
-            "class C { \"value\" = 1; } const c = new C(); c.value;",
-        ] {
-            let (root, mut state) = state(source);
-            for name in ["constructor", r"\u0063onstructor"] {
-                assert!(
-                    matches!(
-                        state.rename("a.ts", cursor(source, "c.value", 2), name),
-                        Err(ServiceError::InvalidRename(_))
-                    ),
-                    "{source}: {name:?}"
-                );
-            }
-            fs::remove_dir_all(root).expect("remove root");
-        }
-    }
-
-    #[test]
-    fn rename_type_method_keywords_preserves_method_signatures() {
-        for source in [
-            "interface I { value(): void; } declare const object: I; object.value();",
-            "interface I { \"value\"(): void; } declare const object: I; object.value();",
-        ] {
-            let (root, mut state) = state(source);
-            for name in ["new", "readonly"] {
-                let rename = state
-                    .rename("a.ts", cursor(source, "object.value", 7), name)
-                    .expect("type method rename");
-                assert_eq!(rename.edit.edits.len(), 2);
-                let renamed = parse_renamed_source(source, rename);
-                let Statement::Interface(interface) = renamed.statements()[0].data() else {
-                    panic!("interface declaration changed kind");
-                };
-                assert_eq!(interface.members.len(), 1);
-                let TypeMember::Method(method) = interface.members[0].data() else {
-                    panic!("property rename changed the method signature kind");
-                };
-                assert_quoted_property_name(&renamed, &method.name, name);
-            }
-            fs::remove_dir_all(root).expect("remove root");
-        }
-    }
-
-    #[test]
-    fn rename_type_property_to_readonly_preserves_the_property() {
-        let source = "interface I { value: number; } const object: I = { value: 1 }; object.value;";
-        let (root, mut state) = state(source);
-        let rename = state
-            .rename("a.ts", cursor(source, "object.value", 7), "readonly")
-            .expect("type property rename");
-        assert_eq!(rename.edit.edits.len(), 3);
-        let renamed = parse_renamed_source(source, rename);
-        let Statement::Interface(interface) = renamed.statements()[0].data() else {
-            panic!("interface declaration changed kind");
-        };
-        assert_eq!(interface.members.len(), 1);
-        let TypeMember::Property(property) = interface.members[0].data() else {
-            panic!("property rename changed the property signature kind");
-        };
-        assert!(!property.readonly);
-        assert_quoted_property_name(&renamed, &property.name, "readonly");
-        assert!(renamed.source_text().as_str().contains("{ readonly: 1 }"));
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_class_field_keywords_preserves_following_members() {
-        let source = "class C { value\nnext: number; }";
-        let (root, mut state) = state(source);
-        for name in ["readonly", "static", "public", "get", "set"] {
-            let rename = state
-                .rename("a.ts", cursor(source, "value", 0), name)
-                .expect("class field rename");
-            assert_eq!(rename.edit.edits.len(), 1);
-            let renamed = parse_renamed_source(source, rename);
-            let Statement::Class(class) = renamed.statements()[0].data() else {
-                panic!("class declaration changed kind");
-            };
-            assert_eq!(class.members.len(), 2, "{name:?}");
-            for member in &class.members {
-                let ClassMember::Property(property) = member.data() else {
-                    panic!("property rename changed the class field kind");
-                };
-                assert!(!property.modifiers.is_readonly);
-                assert!(!property.modifiers.is_static);
-                assert!(property.modifiers.accessibility.is_none());
-            }
-            let ClassMember::Property(property) = class.members[0].data() else {
-                unreachable!("class property checked above");
-            };
-            assert_quoted_property_name(&renamed, &property.name, name);
-        }
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_ignores_unrelated_nested_shadowing_declarations() {
-        let (root, mut state) =
-            state("const outer = 1; { const replacement = 2; replacement; } outer;");
-        let rename = state
-            .rename("a.ts", Utf16Pos::new(58), "replacement")
-            .expect("nested declaration is outside the target scope");
-        assert_eq!(rename.edit.edits.len(), 2);
-        assert!(
-            rename
-                .edit
-                .edits
-                .iter()
-                .all(|edit| edit.replacement == "replacement")
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn diagnostics_include_the_syntax_errors_of_the_scanner_and_parser() {
-        let (root, mut state) = state("let text = \"unterminated;\r\n");
-        let diagnostics = state.diagnostics("a.ts").expect("diagnostics");
-        assert!(
-            diagnostics.iter().any(|item| {
-                item.severity == DiagnosticSeverity::Error
-                    && item.range.start() == Utf16Pos::new(25)
-            }),
-            "{diagnostics:?}"
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn diagnostics_and_failure_paths_are_public_data() {
-        let (root, mut state) = state("const value: number = 'wrong';");
-        assert!(
-            state
-                .diagnostics("a.ts")
-                .expect("diagnostics")
-                .iter()
-                .any(|item| item.code == "BAMTS-C004")
-        );
-        assert!(matches!(
-            state.definition("a.ts", Utf16Pos::new(10_000)),
-            Err(ServiceError::InvalidPosition { .. })
-        ));
-        assert!(matches!(
-            state.rename("a.ts", Utf16Pos::new(6), "not-valid!"),
-            Err(ServiceError::InvalidRename(_))
-        ));
-        fs::remove_dir_all(root).expect("remove root");
-    }
-    #[test]
-    fn quick_info_renders_primitives_functions_and_unions() {
-        let (root, mut state) = state(
-            "const value: number = 1;\nfunction greet(name: string): string { return name; }\nconst choice: number | string = value;\n",
-        );
-        let value = state
-            .quick_info("a.ts", Utf16Pos::new(6))
-            .expect("quick info")
-            .expect("value");
-        assert_eq!(value.type_display, "number");
-        assert_eq!(value.display(), "const value: number");
-        let function = state
-            .quick_info("a.ts", Utf16Pos::new(34))
-            .expect("quick info")
-            .expect("function");
-        assert_eq!(function.type_display, "(name: string) => string");
-        assert_eq!(
-            function.display(),
-            "function greet: (name: string) => string"
-        );
-        let union = state
-            .quick_info("a.ts", Utf16Pos::new(85))
-            .expect("quick info")
-            .expect("union");
-        assert_eq!(union.type_display, "number | string");
-        std::fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn quick_info_uses_reference_token_range_and_returns_none_for_whitespace() {
-        let (root, mut state) = state("const answer: number = 1;\nanswer;\n");
-        let info = state
-            .quick_info("a.ts", Utf16Pos::new(30))
-            .expect("quick info")
-            .expect("reference");
-        assert_eq!(info.range.start(), Utf16Pos::new(26));
-        assert_eq!(info.range.end(), Utf16Pos::new(32));
-        assert!(
-            state
-                .quick_info("a.ts", Utf16Pos::new(25))
-                .expect("whitespace")
-                .is_none()
-        );
-        std::fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn semantic_ranges_distinguish_shadowed_symbols() {
-        let (root, mut state) =
-            state("const value: number = 1;\n{ const value: string = \"x\"; value; }\nvalue;\n");
-        let inner = state
-            .quick_info("a.ts", Utf16Pos::new(54))
-            .expect("quick info")
-            .expect("inner reference");
-        let outer = state
-            .quick_info("a.ts", Utf16Pos::new(63))
-            .expect("quick info")
-            .expect("outer reference");
-        assert_eq!(inner.type_display, "string");
-        assert_eq!(outer.type_display, "number");
-        assert_eq!(
-            state
-                .references("a.ts", Utf16Pos::new(54))
-                .expect("inner references")
-                .into_iter()
-                .map(|location| location.range.start())
-                .collect::<Vec<_>>(),
-            [Utf16Pos::new(33), Utf16Pos::new(54)]
-        );
-        assert_eq!(
-            state
-                .references("a.ts", Utf16Pos::new(63))
-                .expect("outer references")
-                .into_iter()
-                .map(|location| location.range.start())
-                .collect::<Vec<_>>(),
-            [Utf16Pos::new(6), Utf16Pos::new(63)]
-        );
-        std::fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn quick_info_reports_member_property_type() {
-        let (root, mut state) =
-            state("const value: number = 1;\nconst object = { value: \"x\" };\nobject.value;\n");
-        let property = state
-            .quick_info("a.ts", Utf16Pos::new(63))
-            .expect("quick info")
-            .expect("property reference");
-        assert_eq!(property.kind, QuickInfoKind::Property);
-        assert_eq!(property.type_display, "string");
-        assert_eq!(property.display(), "property value: string");
-        std::fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn quick_info_honors_utf16_positions_and_cancellation() {
-        let (root, mut state) = state("const value: number = 1;\n😀; value;\n");
-        let info = state
-            .quick_info("a.ts", Utf16Pos::new(29))
-            .expect("quick info")
-            .expect("reference");
-        assert_eq!(info.name, "value");
-        let cancellation = bamts_cancel::CancellationToken::new();
-        cancellation.cancel();
-        assert!(matches!(
-            state.quick_info_with_cancel("a.ts", Utf16Pos::new(29), &cancellation),
-            Err(ServiceError::Cancelled)
-        ));
-        std::fs::remove_dir_all(root).expect("remove root");
-    }
-
-    fn cursor(source: &str, needle: &str, offset: usize) -> Utf16Pos {
-        let position = source.find(needle).expect("fixture contains cursor needle") + offset;
-        Utf16Pos::new(position)
-    }
-
-    fn edited_text<'a>(source: &'a str, edit: &DocumentEdit) -> &'a str {
-        let start = edit.range.start().get();
-        let end = edit.range.end().get();
-        source.get(start..end).expect("ASCII fixture edit range")
-    }
-
-    fn parse_renamed_source(source: &str, rename: RenameResult) -> SourceFile {
-        let positions = SourceText::new(source).expect("source");
-        let mut edits = rename.edit.edits;
-        edits.sort_unstable_by_key(|edit| std::cmp::Reverse(edit.range.start()));
-        let mut renamed = source.to_owned();
-        for edit in edits {
-            let start = positions.utf16_to_byte(edit.range.start()).expect("start");
-            let end = positions.utf16_to_byte(edit.range.end()).expect("end");
-            renamed.replace_range(start..end, &edit.replacement);
-        }
-        let parsed = crate::parser::parse(scanner::scan(
-            SourceId::new(0),
-            ScriptKind::TypeScript,
-            Arc::new(SourceText::new(renamed).expect("renamed source")),
-        ));
-        assert!(
-            parsed.diagnostics().is_empty(),
-            "{:?}",
-            parsed.diagnostics()
-        );
-        parsed.into_parts().0
-    }
-
-    fn assert_quoted_property_name(source: &SourceFile, name: &PropertyName, expected: &str) {
-        let PropertyName::String(literal) = name else {
-            panic!("keyword declaration name must be quoted");
-        };
-        let lexeme = source.token_text(literal.data().token()).expect("literal");
-        let value = crate::literal::string_value(lexeme).expect("string literal");
-        assert!(value.eq_ascii(expected), "{lexeme}: {expected}");
-    }
-
-    #[test]
-    fn rename_property_covers_anchor_forms_and_preserves_shorthand_binding() {
-        let source =
-            "const value = 1; const a = { \"other\": 2, value }; a.other; a[\"other\"]; a?.other;";
-        let (root, mut state) = state(source);
-        let rename = state
-            .rename("a.ts", cursor(source, "a.other", 2), "result")
-            .expect("static property rename");
-        assert_eq!(rename.edit.edits.len(), 4);
-        assert!(
-            rename
-                .edit
-                .edits
-                .iter()
-                .all(|edit| edited_text(source, edit) == "other")
-        );
-
-        let shorthand = state
-            .rename("a.ts", cursor(source, "value };", 0), "result")
-            .expect("shorthand property rename");
-        assert_eq!(shorthand.edit.edits.len(), 1);
-        assert_eq!(shorthand.edit.edits[0].replacement, "result: value");
-        assert_eq!(edited_text(source, &shorthand.edit.edits[0]), "value");
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_property_keeps_unrelated_structurally_equal_owners_separate() {
-        let source = "const a = { value: 1 }; const b = { value: 2 }; a.value; b.value;";
-        let (root, mut state) = state(source);
-        let rename = state
-            .rename("a.ts", cursor(source, "a.value", 2), "result")
-            .expect("owner-local property rename");
-        assert_eq!(rename.edit.edits.len(), 2);
-        let mut starts: Vec<usize> = rename
-            .edit
-            .edits
-            .iter()
-            .map(|edit| edit.range.start().get())
-            .collect();
-        starts.sort_unstable();
-        assert_eq!(
-            starts,
-            [
-                source.find("value: 1").expect("a declaration"),
-                source.find("a.value").expect("a access") + 2,
-            ]
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_property_includes_bracket_access_on_annotated_receiver() {
-        let source = "interface I { value: string } const a: I = { value: \"x\" }; a[\"value\"];";
-        let (root, mut state) = state(source);
-        let rename = state
-            .rename("a.ts", cursor(source, "a[\"value\"]", 4), "result")
-            .expect("bracket property rename");
-        assert_eq!(rename.edit.edits.len(), 3, "{rename:?}");
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_property_includes_bracket_access_in_function_body() {
-        let source = "interface I { value: string } function f(o: I) { o[\"value\"]; }";
-        let (root, mut state) = state(source);
-        let from_interface = state
-            .rename("a.ts", cursor(source, "{ value", 2), "result")
-            .expect("interface trigger");
-        assert_eq!(from_interface.edit.edits.len(), 2, "{from_interface:?}");
-        let from_bracket = state.rename("a.ts", cursor(source, "o[\"value\"]", 4), "result");
-        assert!(
-            matches!(&from_bracket, Ok(result) if result.edit.edits.len() == 2),
-            "{from_bracket:?}"
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_property_anchors_module_receiver_bracket_inside_function_body() {
-        let source = "interface I { value: string } const a: I = { value: \"x\" }; function g() { a[\"value\"]; }";
-        let (root, mut state) = state(source);
-        let rename = state
-            .rename("a.ts", cursor(source, "a[\"value\"]", 3), "result")
-            .expect("module receiver bracket rename");
-        assert_eq!(rename.edit.edits.len(), 3);
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_property_tracks_named_contextual_parameter_and_alias_owners() {
-        let source = "interface I { value: string } const a: I = { value: \"x\" }; const b = a; function f(o: I) { o[\"value\"]; } b.value;";
-        let (root, mut state) = state(source);
-        let rename = state
-            .rename("a.ts", cursor(source, "b.value", 2), "result")
-            .expect("named contextual property rename");
-        assert_eq!(rename.edit.edits.len(), 4);
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn rename_property_fails_closed_for_dynamic_and_escaped_keys() {
-        let dynamic = "declare const k: string; const a = { value: 1 }; a[k];";
-        let (dynamic_root, mut dynamic_state) = state(dynamic);
-        let rename = dynamic_state
-            .rename("a.ts", cursor(dynamic, "value", 0), "result")
-            .expect("declared static key remains renameable");
-        assert_eq!(rename.edit.edits.len(), 1);
-        fs::remove_dir_all(dynamic_root).expect("remove dynamic root");
-
-        let escaped = r"const a = { 'va\u006cue': 1 };";
-        let (escaped_root, mut escaped_state) = state(escaped);
-        assert!(matches!(
-            escaped_state.rename("a.ts", cursor(escaped, r"va\u006cue", 1), "result"),
-            Err(ServiceError::RenameUnavailable)
-        ));
-        fs::remove_dir_all(escaped_root).expect("remove escaped root");
-    }
-
-    #[test]
-    fn rename_property_rejects_owner_collision_but_not_foreign_owner_name() {
-        let collision = "const a = { value: 1, result: 2 }; a.value;";
-        let (collision_root, mut collision_state) = state(collision);
-        assert!(matches!(
-            collision_state.rename("a.ts", cursor(collision, "a.value", 2), "result"),
-            Err(ServiceError::InvalidRename(_))
-        ));
-        fs::remove_dir_all(collision_root).expect("remove collision root");
-
-        let separate = "const a = { value: 1 }; const b = { result: 2 }; a.value;";
-        let (separate_root, mut separate_state) = state(separate);
-        assert!(
-            separate_state
-                .rename("a.ts", cursor(separate, "a.value", 2), "result")
-                .is_ok()
-        );
-        fs::remove_dir_all(separate_root).expect("remove separate root");
-    }
-
-    #[test]
-    fn rename_filters_composite_symbol_ranges_and_refuses_incomplete_properties() {
-        let class = "class C { n = 1; m() { return this.n; } } const c = new C(); c.n;";
-        let (class_root, mut class_state) = state(class);
-        let rename = class_state
-            .rename("a.ts", cursor(class, "n = 1", 0), "result")
-            .expect("class property rename");
-        assert!(rename.edit.edits.len() >= 3);
-        assert!(
-            rename
-                .edit
-                .edits
-                .iter()
-                .all(|edit| edited_text(class, edit) == "n")
-        );
-        fs::remove_dir_all(class_root).expect("remove class root");
-
-        let spread = "const a = { value: 1 }; const c = { ...a }; c.value;";
-        let (spread_root, mut spread_state) = state(spread);
-        assert!(matches!(
-            spread_state.rename("a.ts", cursor(spread, "c.value", 2), "result"),
-            Err(ServiceError::RenameUnavailable)
-        ));
-        fs::remove_dir_all(spread_root).expect("remove spread root");
-    }
-
-    #[test]
-    fn property_navigation_resolves_definition_and_exact_reference_ranges() {
-        let source = "const a = { value: \"x\" };\na.value;\n";
-        let (root, mut state) = state(source);
-        let declaration = source.find("value: \"x\"").expect("declaration key");
-        let use_position = cursor(source, "a.value", 2);
-        let from_use = state
-            .definition("a.ts", use_position)
-            .expect("property definition from use")
-            .expect("declaration location");
-        assert_eq!(from_use.range.start(), Utf16Pos::new(declaration));
-        assert_eq!(
-            from_use.range.end(),
-            Utf16Pos::new(declaration + "value".len())
-        );
-        assert!(from_use.is_declaration);
-        let from_declaration = state
-            .definition("a.ts", cursor(source, "value: \"x\"", 0))
-            .expect("property definition from declaration")
-            .expect("declaration location");
-        assert_eq!(from_declaration.range, from_use.range);
-        let references = state
-            .references("a.ts", use_position)
-            .expect("property references");
-        assert_eq!(
-            references
-                .iter()
-                .map(|location| (
-                    location.range.start(),
-                    location.range.end(),
-                    location.is_declaration
-                ))
-                .collect::<Vec<_>>(),
-            [
-                (
-                    Utf16Pos::new(declaration),
-                    Utf16Pos::new(declaration + "value".len()),
-                    true
-                ),
-                (
-                    Utf16Pos::new(use_position.get()),
-                    Utf16Pos::new(use_position.get() + "value".len()),
-                    false
-                ),
-            ]
-        );
-        assert!(matches!(
-            state.references("a.ts", Utf16Pos::new(10_000)),
-            Err(ServiceError::InvalidPosition { .. })
-        ));
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn property_navigation_keeps_same_spelled_properties_distinct() {
-        let source = "const a = { value: 1 };\nconst b = { value: 2 };\na.value;\nb.value;\n";
-        let (root, mut state) = state(source);
-        let a_declaration = source.find("value: 1").expect("a declaration key");
-        let b_declaration = source.find("value: 2").expect("b declaration key");
-        let a_access = source.find("a.value").expect("a access");
-        let definition = state
-            .definition("a.ts", cursor(source, "b.value", 2))
-            .expect("property definition")
-            .expect("declaration location");
-        assert_eq!(definition.range.start(), Utf16Pos::new(b_declaration));
-        assert_eq!(
-            definition.range.end(),
-            Utf16Pos::new(b_declaration + "value".len())
-        );
-        let references = state
-            .references("a.ts", cursor(source, "a.value", 2))
-            .expect("property references");
-        assert_eq!(
-            references
-                .iter()
-                .map(|location| (
-                    location.range.start(),
-                    location.range.end(),
-                    location.is_declaration
-                ))
-                .collect::<Vec<_>>(),
-            [
-                (
-                    Utf16Pos::new(a_declaration),
-                    Utf16Pos::new(a_declaration + "value".len()),
-                    true
-                ),
-                (
-                    Utf16Pos::new(a_access + 2),
-                    Utf16Pos::new(a_access + "a.value".len()),
-                    false
-                ),
-            ]
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn property_navigation_covers_string_key_bracket_access() {
-        let source = "const a = { \"value\": \"x\" };\na[\"value\"];\n";
-        let (root, mut state) = state(source);
-        let declaration = source.find("\"value\"").expect("string key") + 1;
-        let access = source.find("a[\"value\"]").expect("bracket access");
-        let definition = state
-            .definition("a.ts", cursor(source, "a[\"value\"]", 4))
-            .expect("bracket property definition")
-            .expect("declaration location");
-        assert_eq!(definition.range.start(), Utf16Pos::new(declaration));
-        assert_eq!(
-            definition.range.end(),
-            Utf16Pos::new(declaration + "value".len())
-        );
-        assert!(definition.is_declaration);
-        let references = state
-            .references("a.ts", cursor(source, "a[\"value\"]", 4))
-            .expect("bracket property references");
-        assert_eq!(
-            references
-                .iter()
-                .map(|location| (
-                    location.range.start(),
-                    location.range.end(),
-                    location.is_declaration
-                ))
-                .collect::<Vec<_>>(),
-            [
-                (
-                    Utf16Pos::new(declaration),
-                    Utf16Pos::new(declaration + "value".len()),
-                    true
-                ),
-                (
-                    Utf16Pos::new(access + 3),
-                    Utf16Pos::new(access + 3 + "value".len()),
-                    false
-                ),
-            ]
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn property_navigation_exposes_declaration_filter_flag() {
-        let source = "const a = { value: \"x\" };\na.value;\na?.value;\n";
-        let (root, mut state) = state(source);
-        let references = state
-            .references("a.ts", cursor(source, "a.value", 2))
-            .expect("property references");
-        let uses = references
-            .iter()
-            .filter(|location| !location.is_declaration)
-            .map(|location| location.range.start())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            uses,
-            [
-                Utf16Pos::new(source.find("a.value").expect("dot access") + 2),
-                Utf16Pos::new(source.find("a?.value").expect("optional access") + 3),
-            ]
-        );
-        let declarations = references
-            .iter()
-            .filter(|location| location.is_declaration)
-            .map(|location| location.range.start())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            declarations,
-            [Utf16Pos::new(
-                source.find("value: \"x\"").expect("declaration key")
-            )]
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn completions_after_dot_offer_receiver_members_not_globals() {
-        // Mirrors the fourslash `publicCompletions.ts` oracle:
-        // `const value = { field: 1 }; value./*1*/` with
-        // `verify.completions({ marker: "1", includes: "field" })`.
-        // Today the slot returns the in-scope globals; the member path
-        // returns the receiver's own members instead.
-        let (root, mut state) = state("const value = { field: 1 };\nvalue.");
-        let completions = state
-            .completions("a.ts", Utf16Pos::new(34))
-            .expect("completions");
-        assert_eq!(
-            completions
-                .iter()
-                .map(|item| (item.name.as_str(), item.kind))
-                .collect::<Vec<_>>(),
-            [("field", SymbolKind::Variable(VariableKind::Let))]
-        );
-        // The receiver name before its dot is not a member slot: it keeps
-        // the global symbol list.
-        let globals = state
-            .completions("a.ts", Utf16Pos::new(30))
-            .expect("receiver completions");
-        assert_eq!(
-            globals
-                .iter()
-                .map(|item| item.name.as_str())
-                .collect::<Vec<_>>(),
-            ["value"]
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn completions_after_dot_include_later_namespace_keys_of_retained_records() {
-        let source = r#"class C { static initial = 1; }
-declare const row: Record<keyof typeof C, number>;
-namespace C { export const extra = 1; }
-const selected = row.extra;
-row."#;
-        let (root, mut state) = state(source);
-        let positions = SourceText::new(source).expect("source");
-        let completions = state
-            .completions(
-                "a.ts",
-                positions.byte_to_utf16(source.len()).expect("end position"),
-            )
-            .expect("completions");
-        assert_eq!(
-            completions
-                .iter()
-                .map(|item| (item.name.as_str(), item.kind))
-                .collect::<Vec<_>>(),
-            [
-                ("extra", SymbolKind::Variable(VariableKind::Let)),
-                ("initial", SymbolKind::Variable(VariableKind::Let)),
-                ("prototype", SymbolKind::Variable(VariableKind::Let)),
-            ]
-        );
-        let position = positions
-            .byte_to_utf16(source.find("selected").expect("selected binding"))
-            .expect("binding position");
-        let selected = state
-            .quick_info("a.ts", position)
-            .expect("quick info")
-            .expect("selected binding info");
-        assert_eq!(selected.type_display, "number");
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn completions_after_dot_filter_by_typed_prefix_and_report_method_kind() {
-        let source = "interface I { one: number; two(): void; }\ndeclare const x: I;\nx.t";
-        let (root, mut state) = state(source);
-        let completions = state
-            .completions("a.ts", Utf16Pos::new(65))
-            .expect("completions");
-        assert_eq!(
-            completions
-                .iter()
-                .map(|item| (item.name.as_str(), item.kind))
-                .collect::<Vec<_>>(),
-            [("two", SymbolKind::Function)]
-        );
-        assert_eq!(completions[0].replacement.start(), Utf16Pos::new(64));
-        assert_eq!(completions[0].replacement.end(), Utf16Pos::new(65));
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn completions_after_dot_keep_only_members_shared_by_every_union_part() {
-        // Mirrors `completionEntryForUnionMethod.ts`: a union receiver
-        // offers the members every part shares (`isMemberCompletion`).
-        let source = "declare const u: { a: number } | { a: number; b: string };\nu.";
-        let (root, mut state) = state(source);
-        let completions = state
-            .completions("a.ts", Utf16Pos::new(61))
-            .expect("completions");
-        assert_eq!(
-            completions
-                .iter()
-                .map(|item| item.name.as_str())
-                .collect::<Vec<_>>(),
-            ["a"]
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-
-    #[test]
-    fn completions_after_dot_hide_private_class_members() {
-        let source = "class C { pub = 1; private priv = 2; }\nconst c = new C();\nc.";
-        let (root, mut state) = state(source);
-        let completions = state
-            .completions("a.ts", Utf16Pos::new(60))
-            .expect("completions");
-        assert_eq!(
-            completions
-                .iter()
-                .map(|item| item.name.as_str())
-                .collect::<Vec<_>>(),
-            ["pub"]
-        );
-        fs::remove_dir_all(root).expect("remove root");
-    }
-}
+mod tests;
