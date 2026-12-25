@@ -199,6 +199,22 @@ pub(super) fn execute_tsc_build(
                 .expect("writing to Vec cannot fail");
         } else if !project.result.up_to_date {
             publish_project_result(&project.result)?;
+            if project.result.emitted
+                && project.result.build_info.is_none()
+                && let Ok(loaded) = EffectiveProject::load(
+                    &ProjectLoadRequest {
+                        config_path: Some(project.config_path.clone()),
+                        cwd: cwd.to_path_buf(),
+                        overrides: ProjectOptionOverrides::default(),
+                        allow_missing_config: false,
+                        source_files: None,
+                    },
+                    &filesystem,
+                )
+                && let Some(info_path) = loaded.build_info_path()
+            {
+                let _ = fs::remove_file(info_path);
+            }
             outputs_generated |= project.result.emitted;
         }
     }
