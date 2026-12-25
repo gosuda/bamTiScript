@@ -269,10 +269,12 @@ impl<F: FileSystem> ServiceState<F> {
                 disk_metadata: None,
             },
             cancel,
-            self.resolution_config.as_ref(),
-            &self.lint_table,
-            &self.filesystem,
-            &self.documents,
+            SnapshotBuildContext {
+                resolution: self.resolution_config.as_ref(),
+                lint_table: &self.lint_table,
+                filesystem: &self.filesystem,
+                documents: &self.documents,
+            },
         )?);
         let committed = self.commit_new_document(path.clone(), snapshot, cancel)?;
         self.refresh_open_importers(Some(&path));
@@ -320,10 +322,12 @@ impl<F: FileSystem> ServiceState<F> {
                 disk_metadata: None,
             },
             cancel,
-            self.resolution_config.as_ref(),
-            &self.lint_table,
-            &self.filesystem,
-            &self.documents,
+            SnapshotBuildContext {
+                resolution: self.resolution_config.as_ref(),
+                lint_table: &self.lint_table,
+                filesystem: &self.filesystem,
+                documents: &self.documents,
+            },
         )?);
         let committed = self.commit_replacement_document(path.clone(), snapshot, cancel)?;
         self.refresh_open_importers(Some(&path));
@@ -360,10 +364,12 @@ impl<F: FileSystem> ServiceState<F> {
                         disk_metadata: metadata,
                     },
                     cancel,
-                    self.resolution_config.as_ref(),
-                    &self.lint_table,
-                    &self.filesystem,
-                    &self.documents,
+                    SnapshotBuildContext {
+                        resolution: self.resolution_config.as_ref(),
+                        lint_table: &self.lint_table,
+                        filesystem: &self.filesystem,
+                        documents: &self.documents,
+                    },
                 )?;
                 self.commit_replacement_document(path.clone(), Arc::new(snapshot), cancel)?;
             }
@@ -436,10 +442,12 @@ impl<F: FileSystem> ServiceState<F> {
                 disk_metadata: Some(metadata),
             },
             cancel,
-            self.resolution_config.as_ref(),
-            &self.lint_table,
-            &self.filesystem,
-            &self.documents,
+            SnapshotBuildContext {
+                resolution: self.resolution_config.as_ref(),
+                lint_table: &self.lint_table,
+                filesystem: &self.filesystem,
+                documents: &self.documents,
+            },
         )?);
         self.commit_new_document(path, snapshot, cancel)
     }
@@ -630,16 +638,26 @@ fn load_lint_table<F: FileSystem>(filesystem: &F, root: &Path) -> LintTable {
     table
 }
 
+struct SnapshotBuildContext<'a, F: FileSystem> {
+    resolution: Option<&'a ResolutionConfig>,
+    lint_table: &'a LintTable,
+    filesystem: &'a F,
+    documents: &'a BTreeMap<PathBuf, Arc<DocumentSnapshot>>,
+}
+
 fn build_snapshot_with_cancel<F: FileSystem>(
     path: PathBuf,
     source_id: SourceId,
     content: SnapshotContent,
     cancel: &CancellationToken,
-    resolution: Option<&ResolutionConfig>,
-    lint_table: &LintTable,
-    filesystem: &F,
-    documents: &BTreeMap<PathBuf, Arc<DocumentSnapshot>>,
+    ctx: SnapshotBuildContext<'_, F>,
 ) -> Result<DocumentSnapshot, ServiceError> {
+    let SnapshotBuildContext {
+        resolution,
+        lint_table,
+        filesystem,
+        documents,
+    } = ctx;
     cancel.check().map_err(|_| ServiceError::Cancelled)?;
     let SnapshotContent {
         text,
@@ -952,7 +970,7 @@ mod tests {
 
     use super::{
         BTreeMap, CancellationToken, LintProfile, LintTable, ServiceError, ServiceState,
-        SnapshotContent, build_snapshot_with_cancel,
+        SnapshotBuildContext, SnapshotContent, build_snapshot_with_cancel,
     };
     use crate::{service::filesystem::OsFileSystem, source::SourceId};
 
@@ -1106,10 +1124,12 @@ mod tests {
                     disk_metadata: None,
                 },
                 &cancel,
-                None,
-                &LintTable::new(LintProfile::Default),
-                &OsFileSystem::new(std::env::temp_dir()).expect("temp filesystem"),
-                &BTreeMap::new(),
+                SnapshotBuildContext {
+                    resolution: None,
+                    lint_table: &LintTable::new(LintProfile::Default),
+                    filesystem: &OsFileSystem::new(std::env::temp_dir()).expect("temp filesystem"),
+                    documents: &BTreeMap::new(),
+                },
             ),
             Err(ServiceError::Cancelled)
         ));
