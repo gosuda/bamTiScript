@@ -1026,9 +1026,9 @@ fn rename_rejects_bidirectional_lexical_capture_and_expands_shorthand() {
 #[test]
 fn empty_object_member_completion_does_not_fall_back_to_globals_and_rejects_surrogate_split() {
     // #292: modeled empty object `{}` returns empty member completions, not global symbols
-    let (root, mut state) = state("const globalVal = 1;\nconst empty: {} = {};\nempty.");
+    let (root, mut empty_state) = state("const globalVal = 1;\nconst empty: {} = {};\nempty.");
     let end_pos = Utf16Pos::new("const globalVal = 1;\nconst empty: {} = {};\nempty.".len());
-    let items = state
+    let items = empty_state
         .completions("a.ts", end_pos)
         .expect("member completions");
     assert!(
