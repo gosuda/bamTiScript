@@ -78,8 +78,8 @@ sweep catalog runner shards="32" jobs="10":
     cargo build --locked --release -p bamts-verification --bin bamts-verification --bin ts_lane_worker --bin runtime_lane_worker
     sha="$(git rev-parse HEAD)"
     run="local-${sha:0:12}"
-    mkdir -p target/evidence-local/merged
-    attempt="$(mktemp -d target/evidence-local/merged/.sweep.XXXXXXXXXX)"
+    mkdir -p target/evidence-local/merged target/evidence-local/.sweep-tmp
+    attempt="$(mktemp -d target/evidence-local/.sweep-tmp/sweep.XXXXXXXXXX)"
     out="$attempt/shards"
     mkdir "$out"
     trap 'rm -f "$out"/*.jsonl "$attempt/result.jsonl"; rmdir "$out" "$attempt"' EXIT
@@ -162,20 +162,142 @@ nightly: ci ci-accounting ci-formal
 # verification time, not only at capture time: without it, `ledger rebuild`
 # resolves the harness, the receipt names the worker, and every row is
 # rejected as a stale candidate binding.
-release-gate:
+release-gate shards="32" jobs="10":
     just ci
-    just ci-formal
-    just sweep typescript-7.0.2 compiler
-    just sweep test262 interpreter
-    just sweep test262 jit
-    just sweep test262 aot
-    for d in verification/receipts verification/evidence/pr-merged verification/evidence/nightly-merged verification/evidence/typescript-7.0.2; do test -z "$(ls -A "$d" 2>/dev/null)" || { echo "stale receipt set: $d"; exit 1; }; done
-    rm -rf verification/evidence/release && mkdir -p verification/evidence/release
-    cp target/evidence-local/merged/*.jsonl verification/evidence/release/
-    cargo run --locked -p bamts-verification --bin bamts-verification -- completion regenerate --check
-    BAMTS_SUITE_COMPILER_ADAPTER=target/release/ts_lane_worker BAMTS_SUITE_INTERPRETER_ADAPTER=target/release/runtime_lane_worker BAMTS_SUITE_JIT_ADAPTER=target/release/runtime_lane_worker BAMTS_SUITE_AOT_ADAPTER=target/release/runtime_lane_worker cargo run --locked -p bamts-verification --bin bamts-verification -- ledger rebuild --write
-    cargo run --locked -p bamts-verification --bin bamts-verification -- completion verify --root product
+    just release-capture {{shards}} {{jobs}}
+
+release-capture shards="32" jobs="10":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    test -z "$(git status --porcelain)" || { echo "release-gate needs a clean tree" >&2; exit 1; }
+    if [[ -z "${BAMTS_RELEASE_RUN_ID:-}" || ! "${BAMTS_RELEASE_RUN_ID}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+        echo "missing or invalid BAMTS_RELEASE_RUN_ID" >&2
+        exit 1
+    fi
+    if [[ -z "${BAMTS_RELEASE_RUN_ATTEMPT:-}" || ! "${BAMTS_RELEASE_RUN_ATTEMPT}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "expected a positive BAMTS_RELEASE_RUN_ATTEMPT" >&2
+        exit 1
+    fi
+    for d in verification/receipts verification/evidence/pr-merged verification/evidence/nightly-merged verification/evidence/typescript-7.0.2; do
+        test -z "$(ls -A "$d" 2>/dev/null)" || { echo "stale receipt set: $d" >&2; exit 1; }
+    done
+    cargo build --locked --release -p bamts-verification --bin bamts-verification --bin ts_lane_worker --bin runtime_lane_worker --bin ts_conformance
+    verifier="target/release/bamts-verification"
+    compiler_worker="target/release/ts_lane_worker"
+    runtime_worker="target/release/runtime_lane_worker"
+    conformance_tool="target/release/ts_conformance"
+    for tool in "$verifier" "$compiler_worker" "$runtime_worker" "$conformance_tool"; do
+        test -x "$tool" || { echo "missing release tool: $tool" >&2; exit 1; }
+    done
+    export BAMTS_SUITE_COMPILER_ADAPTER="$compiler_worker"
+    export BAMTS_SUITE_INTERPRETER_ADAPTER="$runtime_worker"
+    export BAMTS_SUITE_JIT_ADAPTER="$runtime_worker"
+    export BAMTS_SUITE_AOT_ADAPTER="$runtime_worker"
+    unset BAMTS_SUITE_LEAN_ADAPTER BAMTS_SUITE_QUINT_ADAPTER BAMTS_SUITE_REDEX_ADAPTER
+    sha="$(git rev-parse HEAD)"
+    host="{{host_triple}}"
+    runtime_tag="node-v24.18.0;rust-$(rustc --version)"
+    attempt_root="verification/evidence/attempts/${sha}/${BAMTS_RELEASE_RUN_ID}/${BAMTS_RELEASE_RUN_ATTEMPT}"
+    "$verifier" source fetch typescript-7-compiler --dest target/authority/typescript-7.0.2
+    "$verifier" source fetch typescript-primary-tests --dest target/authority/typescript-7.0.2-tests
+    "$verifier" source fetch test262 --dest target/authority/test262
+    test -f verification/ts-suite/index.json || "$conformance_tool" sync --verify-pin --write-snapshot
+    "$verifier" authority verify --release typescript-7.0.2
+    "$verifier" catalog regenerate --release typescript-7.0.2 --check
+    "$verifier" formal audit --gates G1,G2,G5,G3,G4
+    suite_stage="$attempt_root/suites"
+    rm -rf "$suite_stage"
+    mkdir -p "$suite_stage"
+    for pair in "typescript-7.0.2:compiler" "test262:interpreter" "test262:jit" "test262:aot"; do
+        catalog="${pair%%:*}"
+        runner="${pair##*:}"
+        shard_dir="$suite_stage/${catalog}-${runner}-shards"
+        merged_out="$suite_stage/${catalog}-${runner}-${host}.jsonl"
+        mkdir -p "$shard_dir"
+        seq 0 $(( {{shards}} - 1 )) | xargs -P {{jobs}} -I{} "$verifier" suite run \
+          --catalog "$catalog" --shard "{}/{{shards}}" --receipt "$shard_dir/{}.jsonl" \
+          --runner "$runner" --platform "$host" \
+          --workflow Justfile --run-id "$BAMTS_RELEASE_RUN_ID" --run-attempt "$BAMTS_RELEASE_RUN_ATTEMPT" \
+          --source-sha "$sha" --job sweep --host "$host" --runtime "$runtime_tag"
+        "$verifier" suite merge --catalog "$catalog" --receipts "$shard_dir" --out "$merged_out"
+        "$verifier" suite merge --catalog "$catalog" --receipts "$shard_dir" --out "$merged_out" --check
+    done
+    just release-stage "$sha" "$BAMTS_RELEASE_RUN_ID" "$BAMTS_RELEASE_RUN_ATTEMPT" "$host"
+    "$verifier" completion regenerate --check
+    "$verifier" ledger rebuild --write
+    "$verifier" completion verify --root product
     printf '%s\n' 'RELEASE GATE PASS'
+
+release-stage sha run_id run_attempt host="{{host_triple}}":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    attempt_root="verification/evidence/attempts/{{sha}}/{{run_id}}/{{run_attempt}}"
+    suite_dir="$attempt_root/suites"
+    formal_dir="$attempt_root/formal/streams"
+    mkdir -p verification/evidence
+    staging="$(mktemp -d verification/evidence/.release-staging.XXXXXXXXXX)"
+    backup=""
+    cleanup() {
+        rm -rf "$staging"
+        if [[ -n "$backup" && -d "$backup" && ! -d verification/evidence/release ]]; then
+            mv "$backup" verification/evidence/release
+        fi
+    }
+    trap cleanup EXIT
+    expected=(
+        "$suite_dir/typescript-7.0.2-compiler-{{host}}.jsonl:sweep"
+        "$suite_dir/test262-interpreter-{{host}}.jsonl:sweep"
+        "$suite_dir/test262-jit-{{host}}.jsonl:sweep"
+        "$suite_dir/test262-aot-{{host}}.jsonl:sweep"
+        "$formal_dir/formal-lean-lean-{{host}}.jsonl:formal"
+        "$formal_dir/formal-quint-quint-{{host}}.jsonl:formal"
+        "$formal_dir/formal-redex-redex-{{host}}.jsonl:formal"
+    )
+    for source_dir in "$suite_dir" "$formal_dir"; do
+        test -d "$source_dir" || { echo "missing release stream directory: $source_dir" >&2; exit 1; }
+    done
+    suite_count="$(find "$suite_dir" -maxdepth 1 -type f -name '*.jsonl' | wc -l | tr -d ' ')"
+    formal_count="$(find "$formal_dir" -maxdepth 1 -type f -name '*.jsonl' | wc -l | tr -d ' ')"
+    [[ "$suite_count" == "4" ]] || { echo "expected 4 suite streams in $suite_dir, found $suite_count" >&2; exit 1; }
+    [[ "$formal_count" == "3" ]] || { echo "expected 3 formal streams in $formal_dir, found $formal_count" >&2; exit 1; }
+    manifest_args=()
+    for spec in "${expected[@]}"; do
+        src="${spec%%:*}"
+        expected_job="${spec##*:}"
+        test -f "$src" || { echo "missing required release stream: $src" >&2; exit 1; }
+        base="$(basename "$src")"
+        cp "$src" "$staging/$base"
+        manifest_args+=("$staging/$base:$expected_job")
+    done
+    node -e '
+      const fs = require("node:fs");
+      const [sha, runId, attempt, host, ...specs] = process.argv.slice(1);
+      for (const spec of specs) {
+        const splitAt = spec.lastIndexOf(":");
+        const file = spec.slice(0, splitAt);
+        const job = spec.slice(splitAt + 1);
+        const first = fs.readFileSync(file, "utf8").split("\n")[0];
+        const header = JSON.parse(first);
+        const exec = header.execution || {};
+        if (exec.workflow !== "Justfile" || exec.run_id !== runId || String(exec.run_attempt) !== attempt || exec.source_sha !== sha || exec.host !== host || exec.job !== job) {
+          console.error(`mismatched execution binding in ${file}`);
+          process.exit(1);
+        }
+      }
+    ' "{{sha}}" "{{run_id}}" "{{run_attempt}}" "{{host}}" "${manifest_args[@]}"
+    if [[ "${BAMTS_STAGE_INTERRUPT_TEST:-}" == "1" ]]; then
+        exit 9
+    fi
+    staged_count="$(find "$staging" -maxdepth 1 -type f -name '*.jsonl' | wc -l | tr -d ' ')"
+    [[ "$staged_count" == "7" ]] || { echo "expected 7 staged release streams, found $staged_count" >&2; exit 1; }
+    if [[ -d verification/evidence/release ]]; then
+        backup="verification/evidence/.release-backup.$$"
+        rm -rf "$backup"
+        mv verification/evidence/release "$backup"
+    fi
+    mv "$staging" verification/evidence/release
+    rm -rf "$backup"
+    backup=""
 
 # Run one compiler conformance shard locally with the lane worker wired.
 # The compiler runner ships no built-in adapter, so without

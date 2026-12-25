@@ -22,7 +22,9 @@ use bamts_verification::{
     ErrorCode, Result, VerificationError,
     lane::{LANE_WORKER_REQUEST, LaneOutcome, LaneRequest, LaneResponse},
     oracles::{
-        test262::{self, ExecutionMode, OracleError, backend_runner, evaluate_in_mode},
+        test262::{
+            self, ExecutionMode, FailureCause, OracleError, backend_runner, evaluate_in_mode,
+        },
         test262_harness::{FileHarnessLoader, load_harness_sources},
     },
     schema::sha256_hex,
@@ -178,52 +180,44 @@ fn execute_obligation(workspace: &Path, request: &LaneRequest) -> LaneOutcome {
                     .collect(),
             }
         }
-        Err(OracleError::ModeFailure(failure)) => {
-            // Check if the failure was a timeout (fuel exhaustion).
-            if is_timeout_failure(&failure.detail) {
-                LaneOutcome::Timeout {
-                    detail: format!(
-                        "test262 {} mode timed out within {:?}: {}",
-                        mode.as_str(),
-                        deadline,
-                        failure.detail
-                    ),
-                }
-            } else {
-                LaneOutcome::BlockingFail {
-                    detail: format!("test262 {} mode failure: {}", mode.as_str(), failure.detail),
-                }
-            }
-        }
-        Err(OracleError::BlockedRun { detail }) => {
-            if is_timeout_failure(&detail) {
-                LaneOutcome::Timeout {
-                    detail: format!(
-                        "test262 {} mode timed out within {:?}: {}",
-                        mode.as_str(),
-                        deadline,
-                        detail
-                    ),
-                }
-            } else {
-                LaneOutcome::BlockingFail {
-                    detail: format!("test262 {} mode blocked: {}", mode.as_str(), detail),
-                }
-            }
-        }
-        Err(error) => LaneOutcome::BlockingFail {
-            detail: format!("test262 {} mode error: {error:?}", mode.as_str()),
-        },
+        Err(error) => classify_oracle_error(mode, deadline, error),
     }
 }
 
-/// Heuristic: checks whether a failure detail string indicates a timeout or
-/// fuel exhaustion rather than a genuine assertion failure.
-fn is_timeout_failure(detail: &str) -> bool {
-    detail.contains("FuelExhausted")
-        || detail.contains("fuel exhausted")
-        || detail.contains("timeout")
-        || detail.contains("Timeout")
+fn classify_oracle_error(
+    mode: ExecutionMode,
+    deadline: Duration,
+    error: OracleError,
+) -> LaneOutcome {
+    match error {
+        OracleError::ModeFailure(failure) => match failure.cause {
+            FailureCause::Timeout => LaneOutcome::Timeout {
+                detail: format!(
+                    "test262 {} mode timed out within {deadline:?}: {}",
+                    mode.as_str(),
+                    failure.detail
+                ),
+            },
+            FailureCause::Assertion => LaneOutcome::BlockingFail {
+                detail: format!("test262 {} mode failure: {}", mode.as_str(), failure.detail),
+            },
+            FailureCause::Blocked => LaneOutcome::BlockingFail {
+                detail: format!("test262 {} mode blocked: {}", mode.as_str(), failure.detail),
+            },
+        },
+        OracleError::TimedOut { detail } => LaneOutcome::Timeout {
+            detail: format!(
+                "test262 {} mode timed out within {deadline:?}: {detail}",
+                mode.as_str()
+            ),
+        },
+        OracleError::BlockedRun { detail } => LaneOutcome::BlockingFail {
+            detail: format!("test262 {} mode blocked: {detail}", mode.as_str()),
+        },
+        other => LaneOutcome::BlockingFail {
+            detail: format!("test262 {} mode error: {other:?}", mode.as_str()),
+        },
+    }
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -267,10 +261,33 @@ mod tests {
     }
 
     #[test]
-    fn timeout_detection() {
-        assert!(is_timeout_failure("FuelExhausted { limit: 100000 }"));
-        assert!(is_timeout_failure("fuel exhausted within the deadline"));
-        assert!(!is_timeout_failure("assertion failed: 1 !== 2"));
+    fn timeout_classification_uses_typed_cause_not_message_text() {
+        let deadline = Duration::from_millis(500);
+        for keyword in ["timeout", "Timeout", "FuelExhausted", "fuel exhausted"] {
+            let assertion = classify_oracle_error(
+                test262::ExecutionMode::Interpreter,
+                deadline,
+                OracleError::ModeFailure(test262::ModeFailure {
+                    mode: test262::ExecutionMode::Interpreter,
+                    cause: FailureCause::Assertion,
+                    detail: format!("expected success, got Runtime/Test262Error: {keyword}"),
+                }),
+            );
+            assert!(
+                matches!(assertion, LaneOutcome::BlockingFail { .. }),
+                "keyword `{keyword}` must remain BlockingFail"
+            );
+        }
+        let timed_out = classify_oracle_error(
+            test262::ExecutionMode::Jit,
+            deadline,
+            OracleError::ModeFailure(test262::ModeFailure {
+                mode: test262::ExecutionMode::Jit,
+                cause: FailureCause::Timeout,
+                detail: "fuel exhausted within the 500ms deadline".to_owned(),
+            }),
+        );
+        assert!(matches!(timed_out, LaneOutcome::Timeout { .. }));
     }
 
     #[test]

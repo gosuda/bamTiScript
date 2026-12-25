@@ -180,3 +180,111 @@ fn workers_cannot_mint_pass_or_upload_logs_as_receipts() {
         }
     }
 }
+
+#[test]
+fn aarch64_runtime_receipt_jobs_use_pinned_test262_and_shared_tools() {
+    const TOOLS_ARTIFACT: &str =
+        "runtime-receipt-tools-aarch64-${{ github.run_id }}-${{ github.run_attempt }}";
+    #[derive(serde::Deserialize)]
+    struct Workflow {
+        jobs: BTreeMap<String, Job>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Job {
+        #[serde(default)]
+        steps: Vec<Step>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Step {
+        #[serde(default)]
+        run: String,
+        #[serde(default)]
+        uses: String,
+        #[serde(default)]
+        with: ArtifactInputs,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    }
+
+    #[derive(Default, serde::Deserialize)]
+    struct ArtifactInputs {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        path: String,
+    }
+
+    let parsed: Workflow = serde_saphyr::from_str(&workflow("nightly.yml"))
+        .unwrap_or_else(|error| panic!("cannot parse nightly.yml: {error}"));
+    let producer = parsed
+        .jobs
+        .get("preflight-aarch64")
+        .expect("preflight-aarch64 job");
+    let upload = producer
+        .steps
+        .iter()
+        .position(|step| {
+            step.uses.starts_with("actions/upload-artifact@")
+                && step.with.name == TOOLS_ARTIFACT
+                && step.with.path == "target/receipt-tools"
+        })
+        .expect("nightly.yml must publish one canonical AArch64 runtime receipt tool artifact");
+    assert!(producer.steps[..upload].iter().any(|step| {
+        step.run.contains("cargo build --locked --release")
+            && step
+                .run
+                .contains("--bin bamts-verification --bin runtime_lane_worker")
+    }));
+
+    for job_name in ["report-aarch64", "report-aarch64-accounting"] {
+        let job = parsed.jobs.get(job_name).expect(job_name);
+        let execution = job
+            .steps
+            .iter()
+            .position(|step| {
+                step.run.contains("--catalog test262")
+                    && (step.run.contains("suite run") || step.run.contains("suite merge"))
+            })
+            .unwrap_or_else(|| panic!("nightly.yml:{job_name} missing test262 suite step"));
+        let download = job.steps[..execution]
+            .iter()
+            .position(|step| {
+                step.uses.starts_with("actions/download-artifact@")
+                    && step.with.name == TOOLS_ARTIFACT
+                    && step.with.path == "target/receipt-tools"
+            })
+            .unwrap_or_else(|| panic!("nightly.yml:{job_name} must download AArch64 tools"));
+        assert!(job.steps[download + 1..execution].iter().any(|step| {
+            step.run.contains(
+                "chmod +x target/receipt-tools/bamts-verification target/receipt-tools/runtime_lane_worker",
+            )
+        }));
+        assert!(job.steps[..execution].iter().any(|step| {
+            step.run
+                .contains("source fetch test262 --dest target/authority/test262")
+        }));
+        for step in &job.steps[execution..] {
+            if step.run.contains("--catalog test262") {
+                assert!(
+                    step.run
+                        .contains("target/receipt-tools/bamts-verification suite ")
+                        && !step.run.contains("cargo run"),
+                    "nightly.yml:{job_name} must execute downloaded AArch64 harness"
+                );
+                for variable in [
+                    "BAMTS_SUITE_INTERPRETER_ADAPTER",
+                    "BAMTS_SUITE_JIT_ADAPTER",
+                    "BAMTS_SUITE_AOT_ADAPTER",
+                ] {
+                    assert_eq!(
+                        step.env.get(variable).map(String::as_str),
+                        Some("target/receipt-tools/runtime_lane_worker"),
+                        "nightly.yml:{job_name} must bind {variable}"
+                    );
+                }
+            }
+        }
+    }
+}
