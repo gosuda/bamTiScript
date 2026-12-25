@@ -424,24 +424,20 @@ pub fn compile_project<F: FileSystem + Clone>(
         .transpose()
         .map_err(ProjectCompileError::Output)?;
 
-    let node_formats: HashMap<PathBuf, ModuleKind> = if project
-        .options()
-        .module()
-        .and_then(emitter::parse_module)
-        == Some(ModuleKind::Node)
-    {
-        program
-            .modules()
-            .iter()
-            .map(|module| {
-                let path = module.path().to_path_buf();
-                let format = node_module_format(project, &path, fs);
-                (path, format)
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let node_formats: HashMap<PathBuf, ModuleKind> =
+        if project.options().module().and_then(emitter::parse_module) == Some(ModuleKind::Node) {
+            program
+                .modules()
+                .iter()
+                .map(|module| {
+                    let path = module.path().to_path_buf();
+                    let format = node_module_format(project, &path, fs);
+                    (path, format)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
     let build_state = build_state(
         project,
