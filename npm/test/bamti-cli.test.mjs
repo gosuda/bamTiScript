@@ -741,6 +741,15 @@ test("run with pipe lets the child finish output and read EOF", { timeout: 30000
         spawn(process.execPath, ["-e", script], { ...options, timeout: 15000 }),
     });
     assert.equal(code, 7);
+    const arrayCode = await run([], {
+      ...fixture,
+      platform: "linux",
+      arch: "x64",
+      stdio: ["pipe", "pipe", "pipe"],
+      spawn: (_path, _args, options) =>
+        spawn(process.execPath, ["-e", script], { ...options, timeout: 15000 }),
+    });
+    assert.equal(arrayCode, 7);
   });
 });
 
