@@ -19,7 +19,10 @@ use bamts_compiler::project::effective::ProjectOptionOverrides;
 use bamts_compiler::project::effective::compile_project;
 use bamts_compiler::project::effective::compile_project_references;
 use bamts_compiler::project::effective::load_reference_closure;
+use bamts_compiler::project::references::ReferenceError;
 use bamts_compiler::project::references::resolve_config_file_name;
+use bamts_compiler::project::tsconfig::TsConfigDiagnostic;
+use bamts_compiler::project::tsconfig::TsConfigError;
 use bamts_compiler::service::filesystem::OsFileSystem;
 use serde::Serialize;
 use serde::ser::SerializeMap;
@@ -69,6 +72,12 @@ pub(super) fn execute_tsc_project(
     };
     if !result.up_to_date {
         publish_project_result(&result)?;
+        if result.emitted
+            && result.build_info.is_none()
+            && let Some(info_path) = project.build_info_path()
+        {
+            let _ = fs::remove_file(info_path);
+        }
     }
     Ok(project_result_outcome(command, &result))
 }
@@ -100,11 +109,17 @@ pub(super) fn execute_tsc_build(
     if command.flag("clean") {
         let (_, graph) = match load_reference_closure(&root, &configs, &filesystem) {
             Ok(closure) => closure,
-            Err(error) => return Ok(project_error_outcome(error.to_string())),
+            Err(error) => return Ok(project_compile_error_outcome(error, command, cwd)),
         };
         let mut order = match graph.topological_order() {
             Ok(order) => order,
-            Err(error) => return Ok(project_error_outcome(error.to_string())),
+            Err(error) => {
+                return Ok(project_compile_error_outcome(
+                    ProjectCompileError::Reference(Arc::from([error])),
+                    command,
+                    cwd,
+                ));
+            }
         };
         order.reverse();
         for path in order {
@@ -153,7 +168,7 @@ pub(super) fn execute_tsc_build(
         &filesystem,
     ) {
         Ok(report) => report,
-        Err(error) => return Ok(project_error_outcome(error.to_string())),
+        Err(error) => return Ok(project_compile_error_outcome(error, command, cwd)),
     };
     let mut stdout = Vec::new();
     let mut has_errors = false;
@@ -360,6 +375,31 @@ pub(super) fn project_result_outcome(
     }
 }
 
+fn is_extends_cycle(error: &TsConfigError) -> bool {
+    error
+        .iter()
+        .any(|diagnostic| matches!(diagnostic, TsConfigDiagnostic::ExtendsCycle { .. }))
+}
+
+fn is_reference_cycle(errors: &[ReferenceError]) -> bool {
+    errors
+        .iter()
+        .any(|error| matches!(error, ReferenceError::Cycle { .. }))
+}
+
+fn is_invalid_reference_project(errors: &[ReferenceError]) -> bool {
+    errors.iter().any(|error| {
+        matches!(
+            error,
+            ReferenceError::BuildInfoCollision { .. }
+                | ReferenceError::CompositeNeedsDeclaration { .. }
+                | ReferenceError::CompositeNeedsIncremental { .. }
+                | ReferenceError::ReferencedNotComposite { .. }
+                | ReferenceError::ReferencedNoEmit { .. }
+        )
+    })
+}
+
 pub(super) fn project_compile_error_outcome(
     error: ProjectCompileError,
     command: &ParsedTscCommand,
@@ -376,6 +416,16 @@ pub(super) fn project_compile_error_outcome(
             materialize @ (MaterializeError::FilesListEmpty { .. }
             | MaterializeError::NoInputs { .. }),
         ) => project_diagnostic_outcome(materialize.to_string()),
+        ProjectCompileError::Output(output) => invalid_project_outcome(output.to_string()),
+        ProjectCompileError::Config(ref config) if is_extends_cycle(config) => {
+            reference_cycle_outcome(error.to_string())
+        }
+        ProjectCompileError::Reference(ref errors) if is_reference_cycle(errors) => {
+            reference_cycle_outcome(error.to_string())
+        }
+        ProjectCompileError::Reference(ref errors) if is_invalid_reference_project(errors) => {
+            invalid_project_outcome(error.to_string())
+        }
         other => project_error_outcome(other.to_string()),
     }
 }
@@ -385,6 +435,12 @@ pub(super) fn config_not_found_outcome(
     cwd: &Path,
     config_path: &Path,
 ) -> CommandOutcome {
+    if command.is_build {
+        return tsc_error_outcome(
+            "TS5083",
+            format!("Cannot read file '{}'.", slash_text(config_path)),
+        );
+    }
     let Some(project) = command.project() else {
         return tsc_error_outcome(
             "TS5081",
@@ -423,6 +479,22 @@ pub(super) fn project_diagnostic_outcome(message: String) -> CommandOutcome {
     CommandOutcome {
         stdout: format!("error {message}\n").into_bytes(),
         exit_code: TscExitStatus::DiagnosticsPresentOutputsSkipped.code(),
+        ..CommandOutcome::default()
+    }
+}
+
+pub(super) fn invalid_project_outcome(message: String) -> CommandOutcome {
+    CommandOutcome {
+        stdout: format!("error {message}\n").into_bytes(),
+        exit_code: TscExitStatus::InvalidProjectOutputsSkipped.code(),
+        ..CommandOutcome::default()
+    }
+}
+
+pub(super) fn reference_cycle_outcome(message: String) -> CommandOutcome {
+    CommandOutcome {
+        stdout: format!("error {message}\n").into_bytes(),
+        exit_code: TscExitStatus::ProjectReferenceCycleOutputsSkipped.code(),
         ..CommandOutcome::default()
     }
 }
