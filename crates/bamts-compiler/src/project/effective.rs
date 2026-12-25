@@ -339,6 +339,17 @@ pub fn compile_project<F: FileSystem + Clone>(
             option: "inlineSources without sourceMap or inlineSourceMap",
         });
     }
+    if project.source_files().is_empty() {
+        return Ok(ProjectCompileResult {
+            diagnostics: option_diagnostics,
+            sources: Arc::from([]),
+            tsconfig_source,
+            outputs: BuildOutputs::default(),
+            emitted: false,
+            up_to_date: false,
+            build_info: None,
+        });
+    }
 
     let loader =
         ProgramLoader::with_file_system(project.root(), project.options(), Arc::new(fs.clone()))
@@ -413,7 +424,32 @@ pub fn compile_project<F: FileSystem + Clone>(
         .transpose()
         .map_err(ProjectCompileError::Output)?;
 
-    let build_state = build_state(project, &program, output_plan.as_ref(), options)?;
+    let node_formats: HashMap<PathBuf, ModuleKind> = if project
+        .options()
+        .module()
+        .and_then(emitter::parse_module)
+        == Some(ModuleKind::Node)
+    {
+        program
+            .modules()
+            .iter()
+            .map(|module| {
+                let path = module.path().to_path_buf();
+                let format = node_module_format(project, &path, fs);
+                (path, format)
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let build_state = build_state(
+        project,
+        &program,
+        output_plan.as_ref(),
+        options,
+        &node_formats,
+    )?;
     if option_diagnostics.is_empty()
         && !options.force
         && should_emit
@@ -510,7 +546,12 @@ pub fn compile_project<F: FileSystem + Clone>(
         emit_options.declaration = selection.declaration;
         emit_options.emit_declaration_only = selection.declaration && !selection.javascript;
         if emit_options.module == Some(ModuleKind::Node) {
-            emit_options.module = Some(node_module_format(project, source_path, fs));
+            emit_options.module = Some(
+                node_formats
+                    .get(source_path)
+                    .copied()
+                    .unwrap_or_else(|| node_module_format(project, source_path, fs)),
+            );
         }
         diagnostics.extend(option_diagnostics);
         match jsx_route {
@@ -555,11 +596,10 @@ pub fn compile_project<F: FileSystem + Clone>(
     }
     diagnostics.sort();
     diagnostics.dedup();
-    if project.options().no_emit_on_error()
-        && diagnostics
-            .iter()
-            .any(|diagnostic| !diagnostic.is_warning())
-    {
+    let has_errors = diagnostics
+        .iter()
+        .any(|diagnostic| !diagnostic.is_warning());
+    if project.options().no_emit_on_error() && has_errors {
         outputs.files.clear();
     }
     let emitted = !outputs.files.is_empty();
@@ -570,7 +610,7 @@ pub fn compile_project<F: FileSystem + Clone>(
         outputs,
         emitted,
         up_to_date: false,
-        build_info: emitted.then_some(build_state).flatten(),
+        build_info: (emitted && !has_errors).then_some(build_state).flatten(),
     })
 }
 
@@ -1110,6 +1150,7 @@ fn build_state(
     program: &crate::program::ResolvedProgram,
     output_plan: Option<&super::output::OutputPlan>,
     options: &ProjectCompileOptions,
+    node_formats: &HashMap<PathBuf, ModuleKind>,
 ) -> Result<Option<(PathBuf, BuildInfo)>, ProjectCompileError> {
     let Some(path) = project.build_info_path() else {
         return Ok(None);
@@ -1123,10 +1164,16 @@ fn build_state(
         .modules()
         .iter()
         .map(|module| {
-            (
-                module.path().to_path_buf(),
-                source_signature(module.source().as_str()),
-            )
+            let digest = match node_formats.get(module.path()) {
+                Some(ModuleKind::EsNext) => {
+                    source_signature(&format!("node-module:esm\0{}", module.source().as_str()))
+                }
+                Some(_) => {
+                    source_signature(&format!("node-module:cjs\0{}", module.source().as_str()))
+                }
+                None => source_signature(module.source().as_str()),
+            };
+            (module.path().to_path_buf(), digest)
         })
         .collect();
     let outputs = output_plan
@@ -1442,14 +1489,14 @@ fn merge_config_layers(
 ) -> Result<(JsonObject, ConfigPathOrigins), ProjectCompileError> {
     let mut merged = JsonObject::from_entries(Vec::new());
     let mut patterns = ConfigPathOrigins::default();
-    for layer in chain.iter().rev() {
+    for layer in chain {
         let raw = parse_object(layer.source()).map_err(ProjectCompileError::Config)?;
         patterns.capture(&raw, layer.path());
-        let rewritten = rewrite_layer_paths(root, layer.path(), &raw)?;
+        let rewritten = rewrite_layer_paths(root, layer.path(), &raw, false)?;
         merged = merge_objects(&merged, &rewritten);
     }
     patterns.capture(derived_raw, derived_path);
-    let rewritten = rewrite_layer_paths(root, derived_path, derived_raw)?;
+    let rewritten = rewrite_layer_paths(root, derived_path, derived_raw, true)?;
     Ok((merge_objects(&merged, &rewritten), patterns))
 }
 
@@ -1479,6 +1526,7 @@ fn rewrite_layer_paths(
     root: &ProjectRoot,
     config_path: &Path,
     raw: &JsonObject,
+    keep_references: bool,
 ) -> Result<JsonObject, ProjectCompileError> {
     let directory = config_path.parent().ok_or_else(|| {
         ProjectCompileError::Path(PathError::PathHasNoParent {
@@ -1495,12 +1543,18 @@ fn rewrite_layer_paths(
             );
         }
     }
-    if let Some(value) = raw.get("references") {
-        set_named_entry(
-            &mut entries,
-            "references",
-            rewrite_references(root, directory, value)?,
-        );
+    match (keep_references, raw.get("references")) {
+        (true, Some(value)) => {
+            set_named_entry(
+                &mut entries,
+                "references",
+                rewrite_references(root, directory, value)?,
+            );
+        }
+        (true, None) => {}
+        (false, _) => {
+            entries.retain(|(key, _)| key.as_ref() != "references");
+        }
     }
     if let Some(value) = raw.get("compilerOptions") {
         let compiler = value.as_object().ok_or_else(|| {
@@ -1823,11 +1877,19 @@ fn materialize_sources(
 ) -> Result<Arc<[PathBuf]>, MaterializeError> {
     let project = config.config();
     let raw = project.raw();
+    let has_non_empty_include = raw
+        .get("include")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|items| !items.is_empty());
     if raw
         .get("files")
         .and_then(JsonValue::as_array)
         .is_some_and(<[JsonValue]>::is_empty)
+        && !has_non_empty_include
     {
+        if !config.references().is_empty() {
+            return Ok(Arc::from([]));
+        }
         return Err(MaterializeError::FilesListEmpty {
             config_path: project.path().to_path_buf(),
         });
@@ -2062,10 +2124,34 @@ fn excluded(path: &Path, patterns: &[Arc<str>]) -> bool {
 }
 
 fn excluded_directory(path: &Path, patterns: &[Arc<str>]) -> bool {
-    patterns.iter().any(|pattern| {
-        let prefix = wildcard_prefix(Path::new(pattern.as_ref()));
-        prefix == path || glob_matches(pattern, path)
-    })
+    patterns
+        .iter()
+        .any(|pattern| pattern_excludes_directory(pattern, path))
+}
+
+fn pattern_excludes_directory(pattern: &str, directory: &Path) -> bool {
+    if glob_matches(pattern, directory) {
+        return true;
+    }
+    let components: Vec<String> = Path::new(pattern)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let dir_prefix = match components.as_slice() {
+        [prefix @ .., last] if last == "**" => Some(prefix),
+        [prefix @ .., prev, last] if prev == "**" && last == "*" => Some(prefix),
+        _ => None,
+    };
+    let Some(dir_prefix) = dir_prefix else {
+        return false;
+    };
+    let path: Vec<String> = directory
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let mut tree_pattern = dir_prefix.to_vec();
+    tree_pattern.push(String::from("**"));
+    glob_segments(&tree_pattern, &path)
 }
 
 fn glob_matches(pattern: &str, path: &Path) -> bool {

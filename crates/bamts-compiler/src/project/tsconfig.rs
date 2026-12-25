@@ -538,17 +538,17 @@ fn resolve_extends_one(
         }
         let value = parse_jsonc(&source).map_err(TsConfigError::from)?;
         let raw = value.as_object().ok_or(TsConfigDiagnostic::RootNotObject)?;
-        chain.push(ResolvedExtends {
-            specifier: Arc::from(specifier),
-            path: resolved.clone(),
-            source,
-        });
         let next_dir = resolved
             .parent()
             .ok_or_else(|| TsConfigDiagnostic::PathHasNoParent {
                 path: resolved.clone(),
             })?;
         resolve_extends_one(root, next_dir, raw, load, visited, chain, remaining - 1)?;
+        chain.push(ResolvedExtends {
+            specifier: Arc::from(specifier),
+            path: resolved.clone(),
+            source,
+        });
         visited.remove(&resolved);
     }
     Ok(())
