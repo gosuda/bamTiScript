@@ -1,12 +1,11 @@
 use crate::{
     diagnostic::Diagnostic,
-    lint::{LintLevel, LintProfile, LintTable, RULES},
+    lint::{LintLevel, LintProfile, LintTable, RULES, SourceDialect},
     rules,
     source::{ScriptKind, SourceId, SourceText},
     syntax::SourceFile,
 };
 
-const MAX_RECOGNIZER_TOKENS: usize = 4_096;
 const MAX_PATTERN_TOKENS: usize = 128;
 
 /// Analyzes one parsed source using the default lint profile.
@@ -22,7 +21,7 @@ pub fn analyze_warnings(source_file: &SourceFile, levels: &LintTable) -> Vec<Dia
         source_file.script_kind(),
         ScriptKind::TypeScript | ScriptKind::TypeScriptReact
     ) {
-        analyze_source_text(source_file.source_id(), source_file.source_text())
+        analyze_source_text_with_levels(source_file.source_id(), source_file.source_text(), levels)
     } else {
         Vec::new()
     };
@@ -81,18 +80,67 @@ struct TupleBinding<'source> {
     declared_at: usize,
 }
 
+#[cfg(test)]
 fn analyze_source_text(source_id: SourceId, source: &SourceText) -> Vec<Diagnostic> {
+    analyze_source_text_with_levels(source_id, source, &LintTable::new(LintProfile::Default))
+}
+
+fn analyze_source_text_with_levels(
+    source_id: SourceId,
+    source: &SourceText,
+    levels: &LintTable,
+) -> Vec<Diagnostic> {
+    let active: [LintLevel; 7] = std::array::from_fn(|idx| {
+        levels.level_for_source(RULES[idx].id(), SourceDialect::TypeScript)
+    });
+    if active.iter().all(|level| *level == LintLevel::Allow) {
+        return Vec::new();
+    }
     let lexemes = lex(source.as_str());
-    let mut diagnostics = Vec::new();
+    let mut raw = Vec::new();
 
-    recognize_method_parameter_bivariance(&lexemes, source_id, source, &mut diagnostics);
-    recognize_mutable_array_covariance(&lexemes, source_id, source, &mut diagnostics);
-    recognize_non_fresh_excess_property_bypass(&lexemes, source_id, source, &mut diagnostics);
-    recognize_delete_required_property(&lexemes, source_id, source, &mut diagnostics);
-    recognize_unchecked_catch_property_access(&lexemes, source_id, source, &mut diagnostics);
-    recognize_generic_any_downcast(&lexemes, source_id, source, &mut diagnostics);
-    recognize_dynamic_tuple_index(&lexemes, source_id, source, &mut diagnostics);
+    if active[0] != LintLevel::Allow {
+        recognize_method_parameter_bivariance(&lexemes, source_id, source, &mut raw);
+    }
+    if active[1] != LintLevel::Allow {
+        recognize_mutable_array_covariance(&lexemes, source_id, source, &mut raw);
+    }
+    if active[2] != LintLevel::Allow {
+        recognize_non_fresh_excess_property_bypass(&lexemes, source_id, source, &mut raw);
+    }
+    if active[3] != LintLevel::Allow {
+        recognize_delete_required_property(&lexemes, source_id, source, &mut raw);
+    }
+    if active[4] != LintLevel::Allow {
+        recognize_unchecked_catch_property_access(&lexemes, source_id, source, &mut raw);
+    }
+    if active[5] != LintLevel::Allow {
+        recognize_generic_any_downcast(&lexemes, source_id, source, &mut raw);
+    }
+    if active[6] != LintLevel::Allow {
+        recognize_dynamic_tuple_index(&lexemes, source_id, source, &mut raw);
+    }
 
+    let mut diagnostics: Vec<Diagnostic> = raw
+        .into_iter()
+        .filter_map(|diag| {
+            let rule_idx = RULES
+                .iter()
+                .position(|r| r.id().code() == diag.code().as_str())?;
+            let rule_id = RULES[rule_idx].id();
+            let level = active[rule_idx];
+            if rules::is_suppressed_by_comment(source, diag.range().start(), rule_id, level) {
+                return None;
+            }
+            Diagnostic::lint(
+                level,
+                rule_id,
+                source_id,
+                diag.range(),
+                diag.message().to_owned(),
+            )
+        })
+        .collect();
     diagnostics.sort();
     diagnostics
 }
@@ -102,7 +150,7 @@ fn lex(source: &str) -> Vec<Lexeme<'_>> {
     let mut lexemes = Vec::new();
     let mut cursor = 0;
 
-    while cursor < bytes.len() && lexemes.len() < MAX_RECOGNIZER_TOKENS {
+    while cursor < bytes.len() {
         let byte = bytes[cursor];
         if byte.is_ascii_whitespace() {
             cursor += 1;
