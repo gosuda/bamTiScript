@@ -223,6 +223,8 @@ impl Session {
         })?;
         let root = filesystem.root().to_path_buf();
         let sync = SyncService::new(filesystem.clone());
+        sync.set_resolution_root(root.clone())
+            .map_err(|error| service_error(&error))?;
         let in_flight = NonZeroUsize::new(MAX_IN_FLIGHT)
             .ok_or_else(|| ApiError::Internal("async bound is zero".to_owned()))?;
         let r#async = AsyncService::from_sync(sync.clone(), in_flight);
@@ -647,6 +649,7 @@ impl Session {
         let position = require_position(object)?;
         let (snapshot, path) = self.ast_document(object)?;
         let document = snapshot.document(&path).expect("validated document");
+        validate_document_position(document, position)?;
         let nodes = collect_nodes(NodeRef::SourceFile(document.source()), cancellation)?;
         Ok(public_ast::utils::narrowest_containing(nodes, position)
             .map_or(Value::Null, node_projection))
@@ -924,6 +927,7 @@ fn resolve_node<'a>(
     }
     if object.contains_key("position") {
         let position = require_position(object)?;
+        validate_document_position(document, position)?;
         let nodes = collect_nodes(NodeRef::SourceFile(document.source()), cancellation)?;
         return public_ast::utils::narrowest_containing(nodes, position).ok_or_else(|| {
             ApiError::InvalidParams(format!(
@@ -934,6 +938,18 @@ fn resolve_node<'a>(
     }
     cancellation.check().map_err(|_| ApiError::Cancelled)?;
     Ok(NodeRef::SourceFile(document.source()))
+}
+
+fn validate_document_position(
+    document: &DocumentSnapshot,
+    position: Utf16Pos,
+) -> Result<(), ApiError> {
+    document
+        .source()
+        .source_text()
+        .utf16_to_byte(position)
+        .map(|_| ())
+        .map_err(|error| ApiError::InvalidParams(error.to_string()))
 }
 
 fn node_projection(node: NodeRef<'_>) -> Value {

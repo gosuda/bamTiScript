@@ -14,7 +14,7 @@ mod test_support;
 use bamts_cancel::CancellationToken;
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -133,6 +133,7 @@ pub struct DocumentSnapshot {
     open: bool,
     parsed: Arc<Recovered<SourceFile>>,
     semantic: Arc<Recovered<SemanticModel>>,
+    base_diagnostics: Arc<[Diagnostic]>,
     diagnostics: Arc<[Diagnostic]>,
     disk_metadata: Option<FileMetadata>,
 }
@@ -188,6 +189,8 @@ pub struct ServiceState<F: FileSystem> {
     next_source_id: u32,
     resolution_root: Option<PathBuf>,
     resolution_config: Option<ResolutionConfig>,
+    lint_table: LintTable,
+    dirty_importers: BTreeSet<PathBuf>,
 }
 
 impl<F: FileSystem> ServiceState<F> {
@@ -199,15 +202,33 @@ impl<F: FileSystem> ServiceState<F> {
             next_source_id: 0,
             resolution_root: None,
             resolution_config: None,
+            lint_table: LintTable::new(LintProfile::Default),
+            dirty_importers: BTreeSet::new(),
         }
     }
 
     /// Configures the workspace root used to surface unresolvable relative
-    /// imports as `TS2307` diagnostics. Loads `tsconfig.json` under `root`
-    /// when present; otherwise falls back to `Bundler` / `Import` defaults.
+    /// imports as `TS2307` diagnostics and loads `bamts.toml` lint policy.
     pub fn set_resolution_root(&mut self, root: PathBuf) {
         self.resolution_config = load_resolution_config(&self.filesystem, &root);
+        self.lint_table = load_lint_table(&self.filesystem, &root);
         self.resolution_root = Some(root);
+    }
+
+    /// Reloads `tsconfig.json` and `bamts.toml` from the configured root.
+    pub fn reload_workspace_configs(&mut self) {
+        if let Some(root) = self.resolution_root.clone() {
+            self.resolution_config = load_resolution_config(&self.filesystem, &root);
+            self.lint_table = load_lint_table(&self.filesystem, &root);
+            self.refresh_open_importers(None);
+        }
+    }
+
+    /// Drains open importer paths whose diagnostics changed due to dependency mutations.
+    pub fn take_dirty_importers(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.dirty_importers)
+            .into_iter()
+            .collect()
     }
 
     pub fn open(
@@ -248,10 +269,16 @@ impl<F: FileSystem> ServiceState<F> {
                 disk_metadata: None,
             },
             cancel,
-            self.resolution_config.as_ref(),
-            &self.filesystem,
+            SnapshotBuildContext {
+                resolution: self.resolution_config.as_ref(),
+                lint_table: &self.lint_table,
+                filesystem: &self.filesystem,
+                documents: &self.documents,
+            },
         )?);
-        self.commit_new_document(path, snapshot, cancel)
+        let committed = self.commit_new_document(path.clone(), snapshot, cancel)?;
+        self.refresh_open_importers(Some(&path));
+        Ok(committed)
     }
 
     pub fn update(
@@ -295,10 +322,16 @@ impl<F: FileSystem> ServiceState<F> {
                 disk_metadata: None,
             },
             cancel,
-            self.resolution_config.as_ref(),
-            &self.filesystem,
+            SnapshotBuildContext {
+                resolution: self.resolution_config.as_ref(),
+                lint_table: &self.lint_table,
+                filesystem: &self.filesystem,
+                documents: &self.documents,
+            },
         )?);
-        self.commit_replacement_document(path, snapshot, cancel)
+        let committed = self.commit_replacement_document(path.clone(), snapshot, cancel)?;
+        self.refresh_open_importers(Some(&path));
+        Ok(committed)
     }
 
     pub fn close(&mut self, path: impl AsRef<Path>) -> Result<(), ServiceError> {
@@ -331,10 +364,14 @@ impl<F: FileSystem> ServiceState<F> {
                         disk_metadata: metadata,
                     },
                     cancel,
-                    self.resolution_config.as_ref(),
-                    &self.filesystem,
+                    SnapshotBuildContext {
+                        resolution: self.resolution_config.as_ref(),
+                        lint_table: &self.lint_table,
+                        filesystem: &self.filesystem,
+                        documents: &self.documents,
+                    },
                 )?;
-                self.commit_replacement_document(path, Arc::new(snapshot), cancel)?;
+                self.commit_replacement_document(path.clone(), Arc::new(snapshot), cancel)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 cancel.check().map_err(|_| ServiceError::Cancelled)?;
@@ -342,6 +379,7 @@ impl<F: FileSystem> ServiceState<F> {
             }
             Err(error) => return Err(error.into()),
         }
+        self.refresh_open_importers(Some(&path));
         Ok(())
     }
 
@@ -366,8 +404,17 @@ impl<F: FileSystem> ServiceState<F> {
     ) -> Result<Arc<DocumentSnapshot>, ServiceError> {
         cancel.check().map_err(|_| ServiceError::Cancelled)?;
         let path = self.filesystem.normalize(path)?;
-        if let Some(document) = self.documents.get(&path).filter(|document| document.open) {
-            return Ok(Arc::clone(document));
+        if let Some(document) = self
+            .documents
+            .get(&path)
+            .filter(|document| document.open)
+            .cloned()
+        {
+            if let Some(refreshed) = self.refresh_document_resolution(&document) {
+                self.documents.insert(path.clone(), Arc::clone(&refreshed));
+                return Ok(refreshed);
+            }
+            return Ok(document);
         }
 
         let metadata = self.filesystem.metadata(&path).map_err(|error| {
@@ -395,8 +442,12 @@ impl<F: FileSystem> ServiceState<F> {
                 disk_metadata: Some(metadata),
             },
             cancel,
-            self.resolution_config.as_ref(),
-            &self.filesystem,
+            SnapshotBuildContext {
+                resolution: self.resolution_config.as_ref(),
+                lint_table: &self.lint_table,
+                filesystem: &self.filesystem,
+                documents: &self.documents,
+            },
         )?);
         self.commit_new_document(path, snapshot, cancel)
     }
@@ -524,14 +575,89 @@ struct SnapshotContent {
     disk_metadata: Option<FileMetadata>,
 }
 
+impl<F: FileSystem> ServiceState<F> {
+    fn refresh_document_resolution(
+        &self,
+        document: &DocumentSnapshot,
+    ) -> Option<Arc<DocumentSnapshot>> {
+        let config = self.resolution_config.as_ref()?;
+        let host = ServiceResolutionHost {
+            filesystem: &self.filesystem,
+            documents: &self.documents,
+        };
+        let mut combined = document.base_diagnostics.to_vec();
+        combined.extend(collect_resolution_diagnostics(
+            document.source(),
+            document.source().source_id(),
+            document.path(),
+            config,
+            &host,
+        ));
+        if combined.as_slice() == document.diagnostics() {
+            return None;
+        }
+        Some(Arc::new(DocumentSnapshot {
+            path: document.path.clone(),
+            version: document.version,
+            open: document.open,
+            parsed: Arc::clone(&document.parsed),
+            semantic: Arc::clone(&document.semantic),
+            base_diagnostics: Arc::clone(&document.base_diagnostics),
+            diagnostics: Arc::from(combined),
+            disk_metadata: document.disk_metadata,
+        }))
+    }
+
+    fn refresh_open_importers(&mut self, skip: Option<&Path>) {
+        let open_paths: Vec<PathBuf> = self
+            .documents
+            .iter()
+            .filter(|(p, doc)| doc.open && skip.is_none_or(|s| s != p.as_path()))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for importer_path in open_paths {
+            let Some(current) = self.documents.get(&importer_path).cloned() else {
+                continue;
+            };
+            if let Some(updated) = self.refresh_document_resolution(&current) {
+                self.documents.insert(importer_path.clone(), updated);
+                self.dirty_importers.insert(importer_path);
+            }
+        }
+    }
+}
+
+fn load_lint_table<F: FileSystem>(filesystem: &F, root: &Path) -> LintTable {
+    let mut table = LintTable::new(LintProfile::Default);
+    let config_path = root.join("bamts.toml");
+    if let Ok(source) = filesystem.read(&config_path)
+        && let Ok(parsed) = crate::project::parse_bamts_toml(&source)
+    {
+        let _ = table.apply_config(&parsed);
+    }
+    table
+}
+
+struct SnapshotBuildContext<'a, F: FileSystem> {
+    resolution: Option<&'a ResolutionConfig>,
+    lint_table: &'a LintTable,
+    filesystem: &'a F,
+    documents: &'a BTreeMap<PathBuf, Arc<DocumentSnapshot>>,
+}
+
 fn build_snapshot_with_cancel<F: FileSystem>(
     path: PathBuf,
     source_id: SourceId,
     content: SnapshotContent,
     cancel: &CancellationToken,
-    resolution: Option<&ResolutionConfig>,
-    filesystem: &F,
+    ctx: SnapshotBuildContext<'_, F>,
 ) -> Result<DocumentSnapshot, ServiceError> {
+    let SnapshotBuildContext {
+        resolution,
+        lint_table,
+        filesystem,
+        documents,
+    } = ctx;
     cancel.check().map_err(|_| ServiceError::Cancelled)?;
     let SnapshotContent {
         text,
@@ -545,19 +671,20 @@ fn build_snapshot_with_cancel<F: FileSystem>(
         .map_err(|_| ServiceError::Cancelled)?;
     let parsed =
         parser::parse_with_cancel(scanned, cancel.clone()).map_err(|_| ServiceError::Cancelled)?;
-    let semantic = checker::check_source_with_lints_with_cancel(
-        parsed.product(),
-        &LintTable::new(LintProfile::Default),
-        cancel.clone(),
-    )
-    .map_err(|_| ServiceError::Cancelled)?;
-    let mut diagnostics = parsed.diagnostics().to_vec();
-    diagnostics.extend_from_slice(semantic.diagnostics());
-    diagnostics.sort();
-    diagnostics.dedup();
+    let semantic =
+        checker::check_source_with_lints_with_cancel(parsed.product(), lint_table, cancel.clone())
+            .map_err(|_| ServiceError::Cancelled)?;
+    let mut base = parsed.diagnostics().to_vec();
+    base.extend_from_slice(semantic.diagnostics());
+    base.sort();
+    base.dedup();
+    let base_diagnostics: Arc<[Diagnostic]> = Arc::from(base.clone());
     if let Some(config) = resolution {
-        let host = ServiceResolutionHost { filesystem };
-        diagnostics.extend(collect_resolution_diagnostics(
+        let host = ServiceResolutionHost {
+            filesystem,
+            documents,
+        };
+        base.extend(collect_resolution_diagnostics(
             parsed.product(),
             source_id,
             &path,
@@ -565,13 +692,14 @@ fn build_snapshot_with_cancel<F: FileSystem>(
             &host,
         ));
     }
-    let diagnostics = Arc::from(diagnostics);
+    let diagnostics = Arc::from(base);
     Ok(DocumentSnapshot {
         path,
         version,
         open,
         parsed: Arc::new(parsed),
         semantic: Arc::new(semantic),
+        base_diagnostics,
         diagnostics,
         disk_metadata,
     })
@@ -646,18 +774,40 @@ fn ambient_resolution_mode(options: &CompilerOptions) -> ResolutionMode {
 /// Adapts the service's [`FileSystem`] to the resolver's [`ResolutionHost`].
 struct ServiceResolutionHost<'a, F: FileSystem> {
     filesystem: &'a F,
+    documents: &'a BTreeMap<PathBuf, Arc<DocumentSnapshot>>,
+}
+
+impl<F: FileSystem> ServiceResolutionHost<'_, F> {
+    fn open_document(&self, path: &Path) -> Option<&Arc<DocumentSnapshot>> {
+        if let Some(doc) = self.documents.get(path).filter(|doc| doc.open) {
+            return Some(doc);
+        }
+        let normalized = self.filesystem.normalize(path).ok()?;
+        self.documents.get(&normalized).filter(|doc| doc.open)
+    }
 }
 
 impl<F: FileSystem> ResolutionHost for ServiceResolutionHost<'_, F> {
     fn file_exists(&self, path: &Path) -> bool {
-        self.filesystem.metadata(path).is_ok()
+        self.open_document(path).is_some() || self.filesystem.metadata(path).is_ok()
     }
 
     fn directory_exists(&self, path: &Path) -> bool {
-        self.filesystem.read_dir(path).is_ok()
+        if self.filesystem.read_dir(path).is_ok() {
+            return true;
+        }
+        let Ok(normalized) = self.filesystem.normalize(path) else {
+            return false;
+        };
+        self.documents.iter().any(|(doc_path, doc)| {
+            doc.open && doc_path != &normalized && doc_path.starts_with(&normalized)
+        })
     }
 
     fn read_file(&self, path: &Path) -> Option<Arc<str>> {
+        if let Some(doc) = self.open_document(path) {
+            return Some(Arc::<str>::from(doc.source().source_text().as_str()));
+        }
         self.filesystem.read(path).ok().map(Arc::<str>::from)
     }
 }
@@ -819,7 +969,8 @@ mod tests {
     use std::{fs, path::Path, sync::Arc};
 
     use super::{
-        CancellationToken, ServiceError, ServiceState, SnapshotContent, build_snapshot_with_cancel,
+        BTreeMap, CancellationToken, LintProfile, LintTable, ServiceError, ServiceState,
+        SnapshotBuildContext, SnapshotContent, build_snapshot_with_cancel,
     };
     use crate::{service::filesystem::OsFileSystem, source::SourceId};
 
@@ -973,8 +1124,12 @@ mod tests {
                     disk_metadata: None,
                 },
                 &cancel,
-                None,
-                &OsFileSystem::new(std::env::temp_dir()).expect("temp filesystem"),
+                SnapshotBuildContext {
+                    resolution: None,
+                    lint_table: &LintTable::new(LintProfile::Default),
+                    filesystem: &OsFileSystem::new(std::env::temp_dir()).expect("temp filesystem"),
+                    documents: &BTreeMap::new(),
+                },
             ),
             Err(ServiceError::Cancelled)
         ));
@@ -1134,5 +1289,42 @@ mod tests {
         );
         fs::remove_dir_all(root).expect("remove root");
         fs::remove_dir_all(plain_root).expect("remove plain root");
+    }
+
+    #[test]
+    fn open_buffer_overlay_clears_and_restores_importer_ts2307_without_disk_write() {
+        let (root, mut state) = resolution_state();
+        let initial = state
+            .open(
+                "main.ts",
+                Arc::<str>::from("import { dep } from \"./dep.js\";\n"),
+                1,
+            )
+            .expect("open importer");
+        assert!(has_2307(&initial), "missing ./dep.ts should surface TS2307");
+
+        // Opening unsaved buffer `dep.ts` in memory resolves `./dep.js` and marks `main.ts` dirty
+        state
+            .open("dep.ts", Arc::<str>::from("export const dep = 1;\n"), 1)
+            .expect("open unsaved dependency");
+        let dirty = state.take_dirty_importers();
+        assert_eq!(dirty.len(), 1);
+        let refreshed = state.diagnostics("main.ts").expect("refreshed diagnostics");
+        assert!(
+            !refreshed.iter().any(|d| d.code == "2307"),
+            "unsaved open buffer must satisfy relative import, got {refreshed:?}"
+        );
+        // Frozen snapshot captured before `dep.ts` opened keeps its original diagnostics
+        assert!(has_2307(&initial));
+
+        // Closing unsaved `dep.ts` (absent on disk) restores TS2307 on `main.ts`
+        state.close("dep.ts").expect("close unsaved dependency");
+        assert_eq!(state.take_dirty_importers().len(), 1);
+        let restored = state.diagnostics("main.ts").expect("restored diagnostics");
+        assert!(
+            restored.iter().any(|d| d.code == "2307"),
+            "closing unsaved dependency absent from disk must restore TS2307, got {restored:?}"
+        );
+        fs::remove_dir_all(root).expect("remove root");
     }
 }

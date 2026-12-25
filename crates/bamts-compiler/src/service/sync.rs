@@ -32,6 +32,14 @@ impl<F: FileSystem> SyncService<F> {
         }
     }
 
+    pub fn set_resolution_root(&self, root: std::path::PathBuf) -> Result<(), ServiceError> {
+        self.state
+            .write()
+            .map_err(|_| ServiceError::LockPoisoned)?
+            .set_resolution_root(root);
+        Ok(())
+    }
+
     pub fn open(
         &self,
         path: impl AsRef<Path>,
