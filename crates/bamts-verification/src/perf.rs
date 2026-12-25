@@ -1083,8 +1083,11 @@ pub fn check_baseline(host_path: &Path, baseline_path: &Path) -> Result<()> {
 }
 
 mod scorecard;
-#[cfg(test)]
+#[allow(unused_imports)]
 use self::scorecard::*;
+pub(crate) use self::scorecard::{
+    capture_compiler_scorecard, measured_millis, require_candidate_digest, scorecard_inputs,
+};
 pub use self::scorecard::{
     capture_scorecard, compare, evaluate_budgets, load_result, load_scorecard, validate_scorecard,
     validate_scorecard_on_machine,
