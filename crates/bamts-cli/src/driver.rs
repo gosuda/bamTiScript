@@ -898,7 +898,7 @@ mod tests {
                 outcome,
                 readiness.join().expect("readiness watcher completes"),
             )
-        });
+        })
     }
 
     #[cfg(unix)]
