@@ -203,6 +203,8 @@ test("release-capture and release-stage bind one verifier, attempt, and complete
   assert.ok(captureBody.includes('export BAMTS_SUITE_COMPILER_ADAPTER="$compiler_worker"'));
   assert.ok(captureBody.includes('export BAMTS_SUITE_INTERPRETER_ADAPTER="$runtime_worker"'));
   assert.ok(captureBody.includes('"$verifier" formal audit'));
+  assert.ok(captureBody.includes('rust_version="$(rustc --version)"'));
+  assert.ok(captureBody.includes('runtime_tag="node-v24.18.0;rust-${rust_version// /-}"'));
   assert.ok(captureBody.includes('"$verifier" ledger rebuild --write'));
   assert.ok(captureBody.includes('"$verifier" completion verify --root product'));
 });

@@ -196,7 +196,8 @@ release-capture shards="32" jobs="10":
     unset BAMTS_SUITE_LEAN_ADAPTER BAMTS_SUITE_QUINT_ADAPTER BAMTS_SUITE_REDEX_ADAPTER
     sha="$(git rev-parse HEAD)"
     host="{{host_triple}}"
-    runtime_tag="node-v24.18.0;rust-$(rustc --version)"
+    rust_version="$(rustc --version)"
+    runtime_tag="node-v24.18.0;rust-${rust_version// /-}"
     attempt_root="verification/evidence/attempts/${sha}/${BAMTS_RELEASE_RUN_ID}/${BAMTS_RELEASE_RUN_ATTEMPT}"
     "$verifier" source fetch typescript-7-compiler --dest target/authority/typescript-7.0.2
     "$verifier" source fetch typescript-primary-tests --dest target/authority/typescript-7.0.2-tests
