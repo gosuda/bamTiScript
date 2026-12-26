@@ -388,7 +388,7 @@ pub(crate) fn node_platform_name(rust_os: &str) -> &str {
     }
 }
 
-fn throw_coded_error<H: Host>(
+pub(crate) fn throw_coded_error<H: Host>(
     machine: &mut Machine<'_, H>,
     constructor: &str,
     code: &str,
@@ -498,7 +498,13 @@ fn encode_string_for_stream<H: Host>(
     let Some(enc_val) = encoding_arg else {
         return Ok(text_bytes_lossy(text));
     };
-    if enc_val == Value::UNDEFINED || machine.is_callable(enc_val)? {
+    let is_falsy_enc = match enc_val.decode() {
+        Some(Decoded::Undefined | Decoded::Null | Decoded::Boolean(false)) => true,
+        Some(Decoded::Int32(raw)) => raw == 0,
+        Some(Decoded::Number(num)) => num == 0.0 || num.is_nan(),
+        _ => false,
+    };
+    if is_falsy_enc || machine.is_callable(enc_val)? {
         return Ok(text_bytes_lossy(text));
     }
     let Some(enc_text) = machine.string_value(enc_val) else {
@@ -515,7 +521,7 @@ fn encode_string_for_stream<H: Host>(
     };
     let raw_enc = enc_text.to_utf8_lossy();
     match raw_enc.to_ascii_lowercase().as_str() {
-        "utf8" | "utf-8" => Ok(text_bytes_lossy(text)),
+        "" | "utf8" | "utf-8" => Ok(text_bytes_lossy(text)),
         "latin1" | "binary" | "ascii" => Ok(text
             .as_units()
             .iter()
@@ -638,6 +644,7 @@ fn process_exit<H: Host>(
     let code = match args.first().copied() {
         None => machine.host.exit_code().unwrap_or(0),
         Some(arg) if arg == Value::UNDEFINED => machine.host.exit_code().unwrap_or(0),
+        Some(arg) if matches!(arg.decode(), Some(Decoded::Null)) => 0,
         Some(arg) => {
             if let Some(raw) = arg.as_int32() {
                 raw as i32
@@ -702,17 +709,8 @@ fn process_next_tick<H: Host>(
         ));
     }
     machine
-        .ensure_microtask_capacity(1)
+        .enqueue_next_tick(callback, args.get(1..).unwrap_or(&[]))
         .map_err(EvalFailure::Runtime)?;
-    let tick_args = args.get(1..).unwrap_or(&[]).to_vec();
-    machine.next_tick_queue.try_reserve(1).map_err(|_| {
-        EvalFailure::Runtime(crate::RuntimeErrorKind::HeapByteLimitExceeded {
-            limit: machine.limits.max_heap_bytes,
-        })
-    })?;
-    machine
-        .next_tick_queue
-        .push_back((callback, tick_args, machine.context_global));
     Ok(BuiltinOutcome::Value(Value::UNDEFINED))
 }
 /// Node's `util.inspect` default `maxArrayLength` — show at most this many
@@ -1265,8 +1263,18 @@ mod tests {
                     extensible: true,
                 })
                 .unwrap();
+            let empty_excluded = machine_a
+                .allocate(HeapEntry::Array {
+                    kind: ArrayElementKind::for_elements(&[]),
+                    elements: Vec::new(),
+                    properties: PropertyMap::default(),
+                    prototype: Some(machine_a.intrinsics.array_prototype),
+                    extensible: true,
+                    length_writable: true,
+                })
+                .unwrap();
             machine_a
-                .copy_data_properties(spread_target, env, Value::UNDEFINED)
+                .copy_data_properties(spread_target, env, empty_excluded)
                 .unwrap();
             let copied = machine_a
                 .get_named_property(spread_target, "BAMTS_SYNTH_A")
@@ -1342,6 +1350,7 @@ mod tests {
             machine.host.stdout.is_empty(),
             "callback must not run synchronously"
         );
+        assert!(machine.machine_bytes > 0);
 
         // Allocate garbage and trigger GC before draining nextTick
         for i in 0..64 {
@@ -1353,6 +1362,7 @@ mod tests {
         let report = machine.drain_microtasks().unwrap();
         assert_eq!(report.executed, 1);
         assert!(report.uncaught.is_empty());
+        assert_eq!(machine.machine_bytes, 0);
         assert_eq!(host.stdout, b"tick-payload\n");
     }
 
@@ -1385,5 +1395,55 @@ mod tests {
             .expect("second invocation succeeds");
         assert_eq!(second.outcome.exit_code, 0);
         assert_eq!(host.stdout, b"before-exit");
+    }
+
+    #[test]
+    fn host_review_regressions_cover_null_exit_falsy_encoding_and_tick_budget() {
+        let program = blank_program();
+        let mut host = CapturingHost::new();
+        {
+            let mut machine = Machine::new(&program, &mut host, Limits::default());
+            let chunk = machine
+                .allocate(HeapEntry::String(EcmaString::encode("ok")))
+                .unwrap();
+            super::stdout_write(&mut machine, Value::UNDEFINED, &[chunk, Value::NULL], false)
+                .unwrap();
+            let empty_enc = machine
+                .allocate(HeapEntry::String(EcmaString::encode("")))
+                .unwrap();
+            super::stdout_write(&mut machine, Value::UNDEFINED, &[chunk, empty_enc], false)
+                .unwrap();
+
+            let exit_res =
+                super::process_exit(&mut machine, Value::UNDEFINED, &[Value::NULL], false);
+            assert!(matches!(
+                exit_res,
+                Err(crate::EvalFailure::Runtime(
+                    crate::RuntimeErrorKind::Cancelled
+                ))
+            ));
+        }
+        assert_eq!(host.stdout, b"okok");
+        assert_eq!(host.exit_code, Some(0));
+
+        let tight_limits = Limits {
+            max_heap_bytes: 256,
+            ..Limits::default()
+        };
+        let mut tight_host = CapturingHost::new();
+        let mut tight_machine = Machine::new(&program, &mut tight_host, tight_limits);
+        let print = tight_machine.intrinsics.global("print").unwrap();
+        let mut call_args = vec![print];
+        call_args.extend((0..64).map(Value::int32));
+        let budget_err =
+            super::process_next_tick(&mut tight_machine, Value::UNDEFINED, &call_args, false)
+                .unwrap_err();
+        assert!(matches!(
+            budget_err,
+            crate::EvalFailure::Runtime(crate::RuntimeErrorKind::HeapByteLimitExceeded {
+                limit: 256
+            })
+        ));
+        assert_eq!(tight_machine.machine_bytes, 0);
     }
 }

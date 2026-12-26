@@ -92,7 +92,23 @@ pub(super) fn run_in_context_with_cancel(
     limits: &Limits,
 ) -> Result<CommandOutcome, DriverError> {
     let entrypoint = required_entrypoint(args)?;
-    let warnings = require_runnable_frontend(args, frontend)?;
+    let mut warnings = require_runnable_frontend(args, frontend)?;
+    if !args.strict && !args.pedantic && args.lint_overrides.is_empty() {
+        let default_source = format!("{} profile", LintProfile::Default.as_str());
+        let diagnostics = frontend
+            .output
+            .modules()
+            .iter()
+            .flat_map(|module| module.diagnostics().iter().cloned())
+            .filter(|diagnostic| {
+                diagnostic.severity() != DiagnosticSeverity::Warning
+                    || diagnostic
+                        .rule()
+                        .is_none_or(|rule| frontend.levels.source(rule) != default_source.as_str())
+            })
+            .collect::<Vec<_>>();
+        warnings = render_diagnostics(args, frontend, &diagnostics);
+    }
     let executable = lower_program_with_cancel(
         &frontend.program,
         &frontend.output,

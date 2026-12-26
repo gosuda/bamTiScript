@@ -487,6 +487,7 @@ fn required_entrypoint(args: &CliArgs) -> Result<&Path, DriverError> {
 struct LoadedProgramFrontend {
     pub(super) program: ResolvedProgram,
     pub(super) output: ProgramFrontendOutput,
+    levels: LintTable,
     option_diagnostics: Vec<Diagnostic>,
 }
 
@@ -588,6 +589,7 @@ fn load_program_frontend_in_context(
     Ok(LoadedProgramFrontend {
         program,
         output,
+        levels,
         option_diagnostics,
     })
 }
@@ -1425,7 +1427,7 @@ exit 2
             TscExitStatus::DiagnosticsPresentOutputsGenerated.code()
         );
         assert!(outcome.stderr.is_empty());
-        assert_eq!(stdout.matches("BAMTS-C004").count(), 1);
+        assert_eq!(stdout.matches("TS2322").count(), 1);
         assert!(emitted.is_file(), "error-tolerant compilation emits output");
         let _ = std::fs::remove_file(emitted);
         let _ = std::fs::remove_file(path);

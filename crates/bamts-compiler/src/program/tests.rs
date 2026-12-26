@@ -2108,6 +2108,17 @@ fn decodes_escaped_module_specifiers() {
 }
 
 #[test]
+fn backslashes_separate_relative_module_specifier_paths() {
+    let fixture = Fixture::new();
+    fixture.write("main.ts", r#"import './a\\b.js';"#);
+    fixture.write("a/b.ts", "export const answer = 42;");
+
+    let program = fixture.loader().load("main.ts").unwrap();
+
+    assert_eq!(names(&program), ["b.ts", "main.ts"]);
+}
+
+#[test]
 fn rejects_ill_formed_utf16_module_specifiers() {
     for source in [
         r#"import type { T } from "\uD800";"#,

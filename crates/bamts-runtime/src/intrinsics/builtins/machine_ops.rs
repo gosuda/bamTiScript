@@ -84,10 +84,24 @@ impl<'a, H: Host> Machine<'a, H> {
                 proxy::define_own_property(machine, object, key, descriptor)
             });
         }
-        if let Some(index) = self.runtime_slot(object).map_err(EvalFailure::Runtime)?
-            && self.is_array_length_key(index, &key)
-        {
-            return self.array_define_length(index, descriptor);
+        if let Some(index) = self.runtime_slot(object).map_err(EvalFailure::Runtime)? {
+            if self.is_array_length_key(index, &key) {
+                return self.array_define_length(index, descriptor);
+            }
+            if matches!(self.heap[index], HeapEntry::ProcessEnv { .. })
+                && (descriptor.is_accessor()
+                    || descriptor.value.is_none()
+                    || descriptor.writable != Some(true)
+                    || descriptor.enumerable != Some(true)
+                    || descriptor.configurable != Some(true))
+            {
+                return Err(crate::host_objects::throw_coded_error(
+                    self,
+                    "TypeError",
+                    "ERR_INVALID_OBJECT_DEFINE_PROPERTY",
+                    "'process.env' only accepts a configurable, writable, and enumerable data descriptor",
+                ));
+            }
         }
         let current = self.own_descriptor(object, &key)?;
         let extensible = property_descriptor::is_extensible(self, object)?;
@@ -208,7 +222,6 @@ impl<'a, H: Host> Machine<'a, H> {
             | HeapEntry::FinalizationRegistry { extensible, .. }
             | HeapEntry::DisposableStack { extensible, .. }
             | HeapEntry::ProxyRevoker { extensible, .. }
-            | HeapEntry::ProcessEnv { extensible, .. }
             | HeapEntry::Timeout { extensible, .. } => extensible,
             HeapEntry::ModuleNamespace { .. }
             | HeapEntry::ExternalModuleNamespace { .. }

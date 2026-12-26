@@ -20503,6 +20503,14 @@ impl<'src> Binder<'src> {
         }
         let callee_type = self.legacy_type_of_expr(&new.callee, scope);
         let evaluation = self.evaluate_new(new, scope, callee_type);
+        let legacy_callable_constructor = !self.no_implicit_any
+            && evaluation
+                .mismatches
+                .iter()
+                .any(|mismatch| matches!(mismatch, CallMismatch::NotCallable))
+            && !self
+                .call_signature_groups(&new.callee, callee_type)
+                .is_empty();
         if evaluation.abstract_constructor {
             self.emit(
                 ABSTRACT_CONSTRUCTOR,
@@ -20511,6 +20519,9 @@ impl<'src> Binder<'src> {
             );
         }
         for mismatch in evaluation.mismatches {
+            if legacy_callable_constructor && matches!(mismatch, CallMismatch::NotCallable) {
+                continue;
+            }
             let (code, diagnostic_range, message) = match mismatch {
                 CallMismatch::NotCallable => (
                     EXPRESSION_NOT_CONSTRUCTABLE,
@@ -21747,16 +21758,18 @@ impl<'src> Binder<'src> {
             };
             let key_type = self.legacy_type_of_expr(expression, scope);
             let typescript = self.is_typescript();
-            let rejects_any_key = typescript
+            let unconstrained_key = typescript
                 && self.types.is_unconstrained_index_key(key_type)
                 && !self.types.accepts_any_index(rejection_object_type);
-            let type_id = if rejects_any_key {
+            let type_id = if unconstrained_key && self.no_implicit_any {
                 self.emit(
                     INVALID_INDEXED_ACCESS_KEY,
                     expression.range(),
                     INVALID_INDEXED_ACCESS_KEY_MESSAGE,
                 );
                 self.types.error_type()
+            } else if unconstrained_key {
+                self.types.any()
             } else if typescript {
                 self.resolve_indexed_access_by_type(lookup_type, key_type, expression.range())
             } else {

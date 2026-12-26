@@ -633,6 +633,7 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                     }))
             )
         {
+            self.machine.borrow_mut().cancel_pending_timers_on_exit();
             let exit_code = self
                 .machine
                 .borrow()

@@ -262,6 +262,7 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                 if self.machine.borrow().exiting
                     && matches!(error.kind, RuntimeErrorKind::Cancelled) =>
             {
+                self.machine.borrow_mut().cancel_pending_timers_on_exit();
                 let exit_code = self
                     .machine
                     .borrow()

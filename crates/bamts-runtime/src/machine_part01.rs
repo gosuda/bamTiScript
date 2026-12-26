@@ -1,5 +1,10 @@
 use super::*;
 
+const fn next_tick_entry_bytes(arg_count: usize) -> usize {
+    std::mem::size_of::<(Value, Vec<Value>, Option<Value>)>()
+        .saturating_add(arg_count.saturating_mul(std::mem::size_of::<Value>()))
+}
+
 impl<'a, H: Host> Machine<'a, H> {
     #[must_use]
     pub fn new(program: &'a Program<Verified>, host: &'a mut H, limits: Limits) -> Self {
@@ -228,6 +233,40 @@ impl<'a, H: Host> Machine<'a, H> {
         }
     }
 
+    pub(crate) fn enqueue_next_tick(
+        &mut self,
+        callback: Value,
+        arg_slice: &[Value],
+    ) -> Result<(), RuntimeErrorKind> {
+        self.ensure_microtask_capacity(1)?;
+        let retained_bytes = next_tick_entry_bytes(arg_slice.len());
+        self.charge_machine(retained_bytes)?;
+        let mut tick_args = Vec::new();
+        if tick_args.try_reserve_exact(arg_slice.len()).is_err()
+            || self.next_tick_queue.try_reserve(1).is_err()
+        {
+            self.refund_machine(retained_bytes);
+            return Err(RuntimeErrorKind::HeapByteLimitExceeded {
+                limit: self.limits.max_heap_bytes,
+            });
+        }
+        tick_args.extend_from_slice(arg_slice);
+        self.next_tick_queue
+            .push_back((callback, tick_args, self.context_global));
+        Ok(())
+    }
+
+    pub(crate) fn cancel_pending_timers_on_exit(&mut self) {
+        let timer_ids: Vec<u64> = self.timers.keys().copied().collect();
+        self.timers.clear();
+        self.ready_timers.clear();
+        if let Some(provider) = self.host.timers() {
+            for id in timer_ids {
+                let _ = provider.cancel(id);
+            }
+        }
+    }
+
     /// Evaluates the program, drives the automatic event loop to quiescence,
     /// and returns the synchronous [`Execution`] snapshot taken right after
     /// evaluation. Callbacks may mutate globals and append host output, but
@@ -249,6 +288,7 @@ impl<'a, H: Host> Machine<'a, H> {
         let execution = match self.evaluate() {
             Ok(execution) => execution,
             Err(error) if self.exiting && matches!(error.kind, RuntimeErrorKind::Cancelled) => {
+                self.cancel_pending_timers_on_exit();
                 return Ok(self.exited_execution());
             }
             Err(mut error) => {
@@ -257,6 +297,7 @@ impl<'a, H: Host> Machine<'a, H> {
             }
         };
         if self.exiting {
+            self.cancel_pending_timers_on_exit();
             return Ok(Execution {
                 outcome: ExecutionOutcome {
                     stdout: execution.outcome.stdout,
@@ -267,6 +308,7 @@ impl<'a, H: Host> Machine<'a, H> {
         }
         if let Err(mut error) = self.run_to_quiescence() {
             if self.exiting && matches!(error.kind, RuntimeErrorKind::Cancelled) {
+                self.cancel_pending_timers_on_exit();
                 return Ok(Execution {
                     outcome: ExecutionOutcome {
                         stdout: execution.outcome.stdout,
@@ -892,8 +934,8 @@ impl<'a, H: Host> Machine<'a, H> {
         self.microtask_drain_active = true;
         let result = (|| {
             let mut report = MicrotaskDrain::default();
-            loop {
-                if self.next_tick_queue.front().is_some() {
+            'checkpoint: loop {
+                while self.next_tick_queue.front().is_some() {
                     self.consume_fuel(1)
                         .map_err(|kind| self.checkpoint_error(kind))?;
                     self.collect_if_pending();
@@ -901,6 +943,7 @@ impl<'a, H: Host> Machine<'a, H> {
                         .next_tick_queue
                         .pop_front()
                         .expect("the queued nextTick callback remains present after fuel charging");
+                    self.refund_machine(next_tick_entry_bytes(arguments.len()));
                     report.executed = report.executed.saturating_add(1);
                     let mut roots = Vec::with_capacity(arguments.len().saturating_add(2));
                     roots.push(callback);
@@ -926,43 +969,47 @@ impl<'a, H: Host> Machine<'a, H> {
                     })?;
                     report.uncaught.push(exception);
                     if exception_policy == MicrotaskExceptionPolicy::StopAtFirst {
+                        break 'checkpoint;
+                    }
+                }
+                loop {
+                    self.schedule_finalization_cleanup_jobs()
+                        .map_err(|kind| self.checkpoint_error(kind))?;
+                    if self.microtasks.front().is_none() {
                         break;
                     }
-                    continue;
+                    self.consume_fuel(1)
+                        .map_err(|kind| self.checkpoint_error(kind))?;
+                    self.collect_if_pending();
+                    let queued = self
+                        .microtasks
+                        .pop_front()
+                        .expect("the queued microtask remains present after fuel charging");
+                    self.refund_machine(queued.retained_bytes);
+                    report.executed = report.executed.saturating_add(1);
+                    let is_finalization_cleanup =
+                        matches!(&queued.job, MicrotaskJob::FinalizationCleanup { .. });
+                    self.running_jobs.push(queued.job.clone());
+                    let job_result = self.execute_microtask_job(queued.job);
+                    self.running_jobs.pop();
+                    self.clear_kept_alive_for_job();
+                    let Some(exception) = job_result.map_err(|kind| self.checkpoint_error(kind))?
+                    else {
+                        continue;
+                    };
+                    report.uncaught.try_reserve(1).map_err(|_| {
+                        self.checkpoint_error(RuntimeErrorKind::HeapByteLimitExceeded {
+                            limit: self.limits.max_heap_bytes,
+                        })
+                    })?;
+                    report.uncaught.push(exception);
+                    if is_finalization_cleanup
+                        || exception_policy == MicrotaskExceptionPolicy::StopAtFirst
+                    {
+                        break 'checkpoint;
+                    }
                 }
-                self.schedule_finalization_cleanup_jobs()
-                    .map_err(|kind| self.checkpoint_error(kind))?;
-                if self.microtasks.front().is_none() {
-                    break;
-                }
-                self.consume_fuel(1)
-                    .map_err(|kind| self.checkpoint_error(kind))?;
-                self.collect_if_pending();
-                let queued = self
-                    .microtasks
-                    .pop_front()
-                    .expect("the queued microtask remains present after fuel charging");
-                self.refund_machine(queued.retained_bytes);
-                report.executed = report.executed.saturating_add(1);
-                let is_finalization_cleanup =
-                    matches!(&queued.job, MicrotaskJob::FinalizationCleanup { .. });
-                self.running_jobs.push(queued.job.clone());
-                let job_result = self.execute_microtask_job(queued.job);
-                self.running_jobs.pop();
-                self.clear_kept_alive_for_job();
-                let Some(exception) = job_result.map_err(|kind| self.checkpoint_error(kind))?
-                else {
-                    continue;
-                };
-                report.uncaught.try_reserve(1).map_err(|_| {
-                    self.checkpoint_error(RuntimeErrorKind::HeapByteLimitExceeded {
-                        limit: self.limits.max_heap_bytes,
-                    })
-                })?;
-                report.uncaught.push(exception);
-                if is_finalization_cleanup
-                    || exception_policy == MicrotaskExceptionPolicy::StopAtFirst
-                {
+                if self.next_tick_queue.is_empty() {
                     break;
                 }
             }
