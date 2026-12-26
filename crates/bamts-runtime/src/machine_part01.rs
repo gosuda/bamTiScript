@@ -908,11 +908,11 @@ impl<'a, H: Host> Machine<'a, H> {
                     if let Some(ctx) = context {
                         roots.push(ctx);
                     }
-                    let tick_result = self.with_native_roots(&roots, |machine| {
-                        machine.with_active_context(context, |machine| {
-                            machine.execute_next_tick_callback(callback, &arguments)
-                        })
+                    let mark = self.hold_temporaries(&roots);
+                    let tick_result = self.with_active_context(context, |machine| {
+                        machine.execute_next_tick_callback(callback, &arguments)
                     });
+                    self.release_temporaries(mark);
                     self.clear_kept_alive_for_job();
                     let Some(exception) =
                         tick_result.map_err(|kind| self.checkpoint_error(kind))?

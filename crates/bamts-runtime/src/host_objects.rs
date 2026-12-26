@@ -398,7 +398,8 @@ fn throw_coded_error<H: Host>(
     let EvalFailure::ThrowValue(error_obj) = failure else {
         return failure;
     };
-    match machine.with_native_roots(&[error_obj], |machine| {
+    let mark = machine.hold_temporaries(&[error_obj]);
+    let defined = (|| {
         let code_val = machine
             .allocate(HeapEntry::String(EcmaString::encode(code)))
             .map_err(EvalFailure::Runtime)?;
@@ -413,7 +414,9 @@ fn throw_coded_error<H: Host>(
                 configurable: true,
             },
         )
-    }) {
+    })();
+    machine.release_temporaries(mark);
+    match defined {
         Ok(()) => EvalFailure::ThrowValue(error_obj),
         Err(failure) => failure,
     }
@@ -1346,15 +1349,11 @@ mod tests {
                 "garbage-{i}"
             ))));
         }
-        machine.collect_if_pending();
+        machine.collect_garbage();
         let report = machine.drain_microtasks().unwrap();
         assert_eq!(report.executed, 1);
         assert!(report.uncaught.is_empty());
-        assert_eq!(
-            host.stdout,
-            b"tick-payload
-"
-        );
+        assert_eq!(host.stdout, b"tick-payload\n");
     }
 
     #[test]

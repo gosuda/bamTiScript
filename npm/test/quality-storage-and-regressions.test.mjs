@@ -43,6 +43,15 @@ export async function recordFailedQualityPhases(recorder, runnerTemp, env = proc
       logText = "";
     }
     const failure = classifyPhaseFailure(phase, logText, 1);
+    if (env.GITHUB_ACTIONS === "true" && logText) {
+      const hits = logText
+        .split(/\r?\n/)
+        .filter((line) => /^(?:test .* FAILED|thread '.*' panicked.*|error(?:\[E\d+\])?: .*)/.test(line))
+        .slice(0, 20);
+      if (hits.length > 0) {
+        console.error(`::error title=${failure.phase}::${hits.join("%0A")}`);
+      }
+    }
     execFileSync(recorder, [failure.phase, failure.status], { cwd: repoRoot, stdio: "inherit" });
   }
 }
@@ -197,7 +206,7 @@ test("Quality storage pruning preserves built CLI binary and publishes telemetry
   }
 });
 
-test("stabilization verification and explicit compiler regression suites pass", { timeout: 180000 }, async () => {
+test("stabilization verification and explicit compiler regression suites pass", { timeout: 300000 }, async () => {
   await execFileAsync(process.execPath, ["--test", join(repoRoot, "verification/regressions/verification.mjs")], {
     cwd: repoRoot,
     env: process.env,
@@ -211,9 +220,6 @@ test("stabilization verification and explicit compiler regression suites pass", 
 
   const versionOut = await execFileAsync(candidate, ["--run", "--version"], { cwd: repoRoot });
   assert.match(versionOut.stdout, /^bamts /);
-  if (process.env.BAMTS === undefined) {
-    return;
-  }
 
   for (const suite of ["project.mjs", "emit.mjs", "service.mjs"]) {
     await execFileAsync(process.execPath, [join(repoRoot, "verification/regressions", suite)], {
@@ -225,7 +231,7 @@ test("stabilization verification and explicit compiler regression suites pass", 
     for (const mode of ["jit", "aot"]) {
       await execFileAsync(
         process.execPath,
-        ["--test", join(repoRoot, "verification/regressions", suite), mode],
+        [join(repoRoot, "verification/regressions", suite), mode],
         {
           cwd: repoRoot,
           env: { ...process.env, BAMTS: candidate },
