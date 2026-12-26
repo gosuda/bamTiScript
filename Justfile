@@ -316,8 +316,17 @@ release-stage sha run_id run_attempt host="{{host_triple}}":
         mv verification/evidence/release "$backup"
     fi
     if [[ -f proof/completeness-ledger.json ]]; then
-        ledger_backup="proof/.completeness-ledger.backup.$$"
-        cp proof/completeness-ledger.json "$ledger_backup"
+        ledger_backup="verification/evidence/.completeness-ledger.backup.$$"
+        ledger_tmp="$ledger_backup.tmp"
+        rm -f "$ledger_tmp" "$ledger_backup"
+        if cp proof/completeness-ledger.json "$ledger_tmp" && mv "$ledger_tmp" "$ledger_backup"; then
+            :
+        else
+            rm -f "$ledger_tmp" "$ledger_backup"
+            ledger_backup=""
+            echo "could not back up proof/completeness-ledger.json" >&2
+            exit 1
+        fi
     else
         ledger_missing=1
     fi

@@ -229,6 +229,12 @@ exit 0
   assert.ok(stageBody.includes('"$verifier" completion verify --root product'));
   assert.ok(stageBody.indexOf('mv "$staging" verification/evidence/release') < stageBody.indexOf('"$verifier" completion verify --root product'));
   assert.ok(stageBody.indexOf('"$verifier" completion verify --root product') < stageBody.lastIndexOf('rm -rf "$backup"'));
+  assert.ok(stageBody.includes('ledger_backup="verification/evidence/.completeness-ledger.backup.$$"'));
+  assert.ok(stageBody.includes('ledger_tmp="$ledger_backup.tmp"'));
+  assert.ok(stageBody.includes('cp proof/completeness-ledger.json "$ledger_tmp"'));
+  assert.ok(stageBody.includes('mv "$ledger_tmp" "$ledger_backup"'));
+  assert.ok(stageBody.indexOf('cp proof/completeness-ledger.json "$ledger_tmp"') < stageBody.indexOf('mv "$ledger_tmp" "$ledger_backup"'));
+  assert.ok(!stageBody.includes('ledger_backup="proof/.completeness-ledger.backup'));
 
   const gateBody = justfile.match(/^release-gate [^\n]+:\n((?:    [^\n]*\n)+)/m)[1];
   assert.ok(gateBody.includes('export BAMTS_RELEASE_RUN_ID="local-'));
