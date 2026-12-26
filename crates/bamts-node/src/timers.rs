@@ -19,11 +19,12 @@ use std::future;
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender, TryRecvError};
 use std::task::Poll;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bamts_runtime::{CancellationToken, TimerError, TimerProvider, TimerWakeup};
 use tokio::runtime::Builder;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::Instant as TokioInstant;
 use tokio_util::time::{DelayQueue, delay_queue};
 
 /// A timer wakeup paired with its private arming identity.
@@ -34,13 +35,14 @@ struct ArmedWakeup {
 
 /// A command issued by the JS thread and consumed by the timer worker.
 enum Command {
-    /// Insert a timer that expires after `delay`, echoing `deadline_ms` back in
-    /// its wakeup so the Machine can order deliveries deterministically.
+    /// Insert a timer that expires at `when`, echoing `deadline_ms` back in
+    /// its wakeup so reported deadlines and queue wakeups share one monotonic
+    /// instant regardless of worker startup or channel lag.
     Schedule {
         id: u64,
         deadline_ms: u64,
         generation: u64,
-        delay: Duration,
+        when: TokioInstant,
     },
     /// Remove the timer with this ID if it is still armed.
     Cancel { id: u64 },
@@ -167,17 +169,17 @@ async fn worker_loop(
                 id,
                 deadline_ms,
                 generation,
-                delay,
+                when,
             })) => {
                 if let Some(previous) = keys.remove(&id) {
                     queue.try_remove(&previous);
                 }
-                let key = queue.insert(
+                let key = queue.insert_at(
                     ArmedWakeup {
                         wakeup: TimerWakeup { id, deadline_ms },
                         generation,
                     },
-                    delay,
+                    when,
                 );
                 keys.insert(id, key);
             }
@@ -208,9 +210,21 @@ async fn worker_loop(
 /// The worker thread is created lazily on the first successful
 /// [`schedule`](TimerProvider::schedule) so an unused capability costs nothing
 /// and [`NodeHost::new`](crate::NodeHost::new) stays infallible.
+/// Derives both the queue expiry instant and the reported provider-monotonic
+/// millisecond deadline from a single `(base, now, delay_ms)` observation.
+fn compute_deadline(base: TokioInstant, now: TokioInstant, delay_ms: u32) -> (TokioInstant, u64) {
+    let delay = Duration::from_millis(u64::from(delay_ms));
+    let clamped_now = if now < base { base } else { now };
+    let elapsed = clamped_now.duration_since(base);
+    let total = elapsed.saturating_add(delay);
+    let deadline_ms = u64::try_from(total.as_millis()).unwrap_or(u64::MAX);
+    let when = base.checked_add(total).unwrap_or(clamped_now);
+    (when, deadline_ms)
+}
+
 pub(crate) struct NodeTimers {
     /// Monotonic base for provider deadlines, captured at construction.
-    base: Instant,
+    base: TokioInstant,
     /// Generation assigned to the next successful arming.
     next_generation: u64,
     /// Armed IDs mapped to the private generation of their current arming.
@@ -221,17 +235,11 @@ pub(crate) struct NodeTimers {
 impl NodeTimers {
     pub(crate) fn new() -> Self {
         Self {
-            base: Instant::now(),
+            base: TokioInstant::now(),
             next_generation: 1,
             pending: BTreeMap::new(),
             worker: None,
         }
-    }
-
-    /// Absolute provider-monotonic millisecond deadline for `delay_ms`.
-    fn deadline_ms(&self, delay_ms: u32) -> u64 {
-        let elapsed = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
-        elapsed.saturating_add(u64::from(delay_ms))
     }
 
     /// Returns the running worker, spawning it on first use.
@@ -261,9 +269,10 @@ impl NodeTimers {
 
 impl TimerProvider for NodeTimers {
     fn schedule(&mut self, id: u64, delay_ms: u32) -> Result<u64, TimerError> {
-        // Compute the deadline before touching the worker so the returned value
-        // is stable even though the actual insert happens on the worker thread.
-        let deadline_ms = self.deadline_ms(delay_ms);
+        // Capture one absolute monotonic instant before touching the worker so
+        // startup or channel delay cannot shift the armed queue deadline away
+        // from the reported `deadline_ms`.
+        let (when, deadline_ms) = compute_deadline(self.base, TokioInstant::now(), delay_ms);
         let generation = self.next_generation;
         let next_generation = generation
             .checked_add(1)
@@ -273,7 +282,7 @@ impl TimerProvider for NodeTimers {
             id,
             deadline_ms,
             generation,
-            delay: Duration::from_millis(u64::from(delay_ms)),
+            when,
         })?;
         self.next_generation = next_generation;
         self.pending.insert(id, generation);
@@ -360,7 +369,7 @@ impl TimerProvider for NodeTimers {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArmedWakeup, Command, NodeTimers, worker_loop};
+    use super::{ArmedWakeup, Command, NodeTimers, TokioInstant, compute_deadline, worker_loop};
     use std::sync::mpsc::TryRecvError;
     use std::time::Duration;
 
@@ -374,27 +383,31 @@ mod tests {
             .enable_time()
             .build()
             .expect("test runtime builds");
-        let (command_tx, command_rx) = unbounded_channel();
-        let (expiry_tx, expiry_rx) = std::sync::mpsc::channel();
 
-        command_tx
-            .send(Command::Schedule {
-                id: 7,
-                deadline_ms: 10,
-                generation: 1,
-                delay: Duration::from_millis(10),
-            })
-            .expect("first timer command sends");
-        command_tx
-            .send(Command::Schedule {
-                id: 7,
-                deadline_ms: 500,
-                generation: 2,
-                delay: Duration::from_millis(500),
-            })
-            .expect("replacement timer command sends");
+        runtime.block_on(async {
+            let base = TokioInstant::now();
+            let (command_tx, command_rx) = unbounded_channel();
+            let (expiry_tx, expiry_rx) = std::sync::mpsc::channel();
 
-        runtime.block_on(async move {
+            let (when_first, deadline_first) = compute_deadline(base, base, 10);
+            let (when_second, deadline_second) = compute_deadline(base, base, 500);
+            command_tx
+                .send(Command::Schedule {
+                    id: 7,
+                    deadline_ms: deadline_first,
+                    generation: 1,
+                    when: when_first,
+                })
+                .expect("first timer command sends");
+            command_tx
+                .send(Command::Schedule {
+                    id: 7,
+                    deadline_ms: deadline_second,
+                    generation: 2,
+                    when: when_second,
+                })
+                .expect("replacement timer command sends");
+
             let worker = tokio::spawn(worker_loop(command_rx, expiry_tx));
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(matches!(expiry_rx.try_recv(), Err(TryRecvError::Empty)));
@@ -444,5 +457,146 @@ mod tests {
         assert_eq!(wakeup.id, 7);
         assert_eq!(wakeup.deadline_ms, 50);
         assert!(!timers.has_pending());
+    }
+
+    #[test]
+    fn controlled_deadlines_preserve_order_across_startup_lag_already_due_and_reversed_inserts() {
+        let runtime = Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime builds");
+
+        runtime.block_on(async {
+            // Simulate 100 ms of worker startup latency between `base` (t = 0)
+            // and the moment `worker_loop` begins polling commands (`now`, t = 100 ms):
+            // - Timer 1 scheduled at t = 0 with delay 120 ms -> deadline_ms = 120, due at now + 20 ms.
+            // - Timer 2 scheduled at t = 100 ms with delay 60 ms -> deadline_ms = 160, due at now + 60 ms.
+            // Under relative-delay insertion, timer 1 would have armed for now + 120 ms (t = 220 ms)
+            // and fired after timer 2. With a single monotonic deadline, timer 1 fires first.
+            let now = TokioInstant::now();
+            let base = now.checked_sub(Duration::from_millis(100)).unwrap();
+            let t0 = base;
+            let t_startup_done = now;
+
+            let (when_1, deadline_1) = compute_deadline(base, t0, 120);
+            let (when_2, deadline_2) = compute_deadline(base, t_startup_done, 60);
+            assert_eq!(deadline_1, 120);
+            assert_eq!(deadline_2, 160);
+
+            let (command_tx, command_rx) = unbounded_channel();
+            let (expiry_tx, expiry_rx) = std::sync::mpsc::channel();
+
+            command_tx
+                .send(Command::Schedule {
+                    id: 1,
+                    deadline_ms: deadline_1,
+                    generation: 1,
+                    when: when_1,
+                })
+                .unwrap();
+            command_tx
+                .send(Command::Schedule {
+                    id: 2,
+                    deadline_ms: deadline_2,
+                    generation: 2,
+                    when: when_2,
+                })
+                .unwrap();
+
+            let worker = tokio::spawn(worker_loop(command_rx, expiry_tx));
+            let first = tokio::task::spawn_blocking(move || {
+                let first = expiry_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("timer 1 fires");
+                let second = expiry_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("timer 2 fires");
+                (first, second, expiry_rx)
+            })
+            .await
+            .unwrap();
+            let (w1, w2, expiry_rx) = first;
+            assert_eq!((w1.wakeup.id, w1.wakeup.deadline_ms), (1, 120));
+            assert_eq!((w2.wakeup.id, w2.wakeup.deadline_ms), (2, 160));
+
+            // Queue lag / already-due work + reversed insertion order + delayed cancel & replace:
+            // Anchor `lag_base` 200 ms in the past so deadlines at +30 ms and +10 ms are already due,
+            // inserted in reverse order (30 ms before 10 ms), alongside a cancelled already-due timer
+            // and a replaced already-due timer.
+            let lag_now = TokioInstant::now();
+            let lag_base = lag_now.checked_sub(Duration::from_millis(200)).unwrap();
+            let (when_late_due, dl_late_due) = compute_deadline(lag_base, lag_base, 30);
+            let (when_early_due, dl_early_due) = compute_deadline(lag_base, lag_base, 10);
+            let (when_cancelled, dl_cancelled) = compute_deadline(lag_base, lag_base, 5);
+            let (when_replaced_old, dl_replaced_old) = compute_deadline(lag_base, lag_base, 8);
+            let (when_replaced_new, dl_replaced_new) = compute_deadline(lag_base, lag_now, 40);
+
+            command_tx
+                .send(Command::Schedule {
+                    id: 3,
+                    deadline_ms: dl_late_due,
+                    generation: 3,
+                    when: when_late_due,
+                })
+                .unwrap();
+            command_tx
+                .send(Command::Schedule {
+                    id: 4,
+                    deadline_ms: dl_early_due,
+                    generation: 4,
+                    when: when_early_due,
+                })
+                .unwrap();
+            command_tx
+                .send(Command::Schedule {
+                    id: 5,
+                    deadline_ms: dl_cancelled,
+                    generation: 5,
+                    when: when_cancelled,
+                })
+                .unwrap();
+            command_tx.send(Command::Cancel { id: 5 }).unwrap();
+            command_tx
+                .send(Command::Schedule {
+                    id: 6,
+                    deadline_ms: dl_replaced_old,
+                    generation: 6,
+                    when: when_replaced_old,
+                })
+                .unwrap();
+            command_tx
+                .send(Command::Schedule {
+                    id: 6,
+                    deadline_ms: dl_replaced_new,
+                    generation: 7,
+                    when: when_replaced_new,
+                })
+                .unwrap();
+
+            let (d1, d2, d3) = tokio::task::spawn_blocking(move || {
+                let a = expiry_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("first due timer");
+                let b = expiry_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("second due timer");
+                let c = expiry_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("replaced future timer");
+                (a, b, c)
+            })
+            .await
+            .unwrap();
+
+            assert_eq!((d1.wakeup.id, d1.wakeup.deadline_ms), (4, 10));
+            assert_eq!((d2.wakeup.id, d2.wakeup.deadline_ms), (3, 30));
+            assert_eq!(
+                (d3.wakeup.id, d3.generation, d3.wakeup.deadline_ms),
+                (6, 7, dl_replaced_new)
+            );
+
+            drop(command_tx);
+            worker.await.expect("worker exits cleanly");
+        });
     }
 }

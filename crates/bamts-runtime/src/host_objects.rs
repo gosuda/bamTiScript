@@ -73,7 +73,7 @@ pub(crate) fn install<H: Host>(
         shapes,
         process,
         "platform",
-        std::env::consts::OS,
+        node_platform_name(std::env::consts::OS),
     );
     put_text(heap, atoms, shapes, process, "version", "v24.18.0");
     put(heap, atoms, shapes, process, "versions", versions);
@@ -380,15 +380,241 @@ fn print_fn<H: Host>(
     Ok(BuiltinOutcome::Value(Value::UNDEFINED))
 }
 
+pub(crate) fn node_platform_name(rust_os: &str) -> &str {
+    match rust_os {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
+}
+
+fn throw_coded_error<H: Host>(
+    machine: &mut Machine<'_, H>,
+    constructor: &str,
+    code: &str,
+    message: &str,
+) -> EvalFailure {
+    let failure = machine.intrinsic_error(constructor, EcmaString::encode(message));
+    let EvalFailure::ThrowValue(error_obj) = failure else {
+        return failure;
+    };
+    match machine.with_native_roots(&[error_obj], |machine| {
+        let code_val = machine
+            .allocate(HeapEntry::String(EcmaString::encode(code)))
+            .map_err(EvalFailure::Runtime)?;
+        let key = PropertyKey::Named(machine.intern_str("code"));
+        machine.define_descriptor(
+            error_obj,
+            key,
+            Property::Data {
+                value: code_val,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            },
+        )
+    }) {
+        Ok(()) => EvalFailure::ThrowValue(error_obj),
+        Err(failure) => failure,
+    }
+}
+
+fn hex_nibble(unit: u16) -> Option<u8> {
+    match unit {
+        0x30..=0x39 => Some((unit - 0x30) as u8),
+        0x41..=0x46 => Some((unit - 0x41 + 10) as u8),
+        0x61..=0x66 => Some((unit - 0x61 + 10) as u8),
+        _ => None,
+    }
+}
+
+fn decode_hex_units(units: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(units.len() / 2);
+    let mut iter = units.chunks_exact(2);
+    for pair in &mut iter {
+        let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
+            break;
+        };
+        out.push((hi << 4) | lo);
+    }
+    out
+}
+
+fn base64_sextet(unit: u16) -> Option<u8> {
+    match unit {
+        0x41..=0x5a => Some((unit - 0x41) as u8),
+        0x61..=0x7a => Some((unit - 0x61 + 26) as u8),
+        0x30..=0x39 => Some((unit - 0x30 + 52) as u8),
+        0x2b | 0x2d => Some(62),
+        0x2f | 0x5f => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_units(units: &[u16]) -> Vec<u8> {
+    let mut sextets = Vec::with_capacity(units.len());
+    for &unit in units {
+        if unit == 0x3d {
+            break;
+        }
+        if let Some(val) = base64_sextet(unit) {
+            sextets.push(val);
+        }
+    }
+    let mut out = Vec::with_capacity(sextets.len() * 3 / 4);
+    let mut idx = 0;
+    while idx + 4 <= sextets.len() {
+        let (a, b, c, d) = (
+            sextets[idx],
+            sextets[idx + 1],
+            sextets[idx + 2],
+            sextets[idx + 3],
+        );
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+        idx += 4;
+    }
+    let rem = sextets.len() - idx;
+    if rem == 2 {
+        let (a, b) = (sextets[idx], sextets[idx + 1]);
+        out.push((a << 2) | (b >> 4));
+    } else if rem == 3 {
+        let (a, b, c) = (sextets[idx], sextets[idx + 1], sextets[idx + 2]);
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+    }
+    out
+}
+
+fn encode_string_for_stream<H: Host>(
+    machine: &mut Machine<'_, H>,
+    text: &EcmaString,
+    encoding_arg: Option<Value>,
+) -> Result<Vec<u8>, EvalFailure> {
+    let Some(enc_val) = encoding_arg else {
+        return Ok(text_bytes_lossy(text));
+    };
+    if enc_val == Value::UNDEFINED || machine.is_callable(enc_val)? {
+        return Ok(text_bytes_lossy(text));
+    }
+    let Some(enc_text) = machine.string_value(enc_val) else {
+        let rendered = machine
+            .to_string(enc_val)
+            .map(|s| s.to_utf8_lossy())
+            .unwrap_or_else(|_| "unknown".to_owned());
+        return Err(throw_coded_error(
+            machine,
+            "TypeError",
+            "ERR_UNKNOWN_ENCODING",
+            &format!("Unknown encoding: {rendered}"),
+        ));
+    };
+    let raw_enc = enc_text.to_utf8_lossy();
+    match raw_enc.to_ascii_lowercase().as_str() {
+        "utf8" | "utf-8" => Ok(text_bytes_lossy(text)),
+        "latin1" | "binary" | "ascii" => Ok(text
+            .as_units()
+            .iter()
+            .map(|&unit| (unit & 0xff) as u8)
+            .collect()),
+        "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => Ok(text
+            .as_units()
+            .iter()
+            .flat_map(|&unit| unit.to_le_bytes())
+            .collect()),
+        "hex" => Ok(decode_hex_units(text.as_units())),
+        "base64" | "base64url" => Ok(decode_base64_units(text.as_units())),
+        _ => Err(throw_coded_error(
+            machine,
+            "TypeError",
+            "ERR_UNKNOWN_ENCODING",
+            &format!("Unknown encoding: {raw_enc}"),
+        )),
+    }
+}
+
+fn stream_write<H: Host>(
+    machine: &mut Machine<'_, H>,
+    args: &[Value],
+    stderr: bool,
+) -> Result<BuiltinOutcome, EvalFailure> {
+    let chunk = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let bytes = if let Some(text) = machine.string_value(chunk) {
+        encode_string_for_stream(machine, &text, args.get(1).copied())?
+    } else if let Some(index) = machine.runtime_slot(chunk).map_err(EvalFailure::Runtime)? {
+        match &machine.heap[index] {
+            HeapEntry::TypedArray { .. } => {
+                let snap =
+                    crate::intrinsics::builtins::typedarray::typed_array_snapshot(machine, chunk)?;
+                if snap.bounds.detached || snap.bounds.out_of_bounds {
+                    return Err(throw_coded_error(
+                        machine,
+                        "TypeError",
+                        "ERR_INVALID_ARG_TYPE",
+                        "Cannot write a detached or out-of-bounds TypedArray",
+                    ));
+                }
+                let end = snap.byte_offset + snap.bounds.byte_length;
+                snap.buffer
+                    .with_bytes(machine, |raw| raw[snap.byte_offset..end].to_vec())?
+            }
+            HeapEntry::DataView {
+                buffer,
+                byte_offset,
+                ..
+            } => {
+                let buffer_val = *buffer;
+                let start = *byte_offset;
+                let bounds =
+                    crate::intrinsics::builtins::dataview::dataview_bounds(machine, chunk)?;
+                if bounds.detached || bounds.out_of_bounds {
+                    return Err(throw_coded_error(
+                        machine,
+                        "TypeError",
+                        "ERR_INVALID_ARG_TYPE",
+                        "Cannot write a detached or out-of-bounds DataView",
+                    ));
+                }
+                let view_buf = crate::intrinsics::builtins::typedarray::ViewBuffer::from_value(
+                    machine, buffer_val,
+                )?;
+                let end = start + bounds.byte_length;
+                view_buf.with_bytes(machine, |raw| raw[start..end].to_vec())?
+            }
+            _ => {
+                return Err(throw_coded_error(
+                    machine,
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    "The 'chunk' argument must be of type string or an instance of TypedArray or DataView",
+                ));
+            }
+        }
+    } else {
+        return Err(throw_coded_error(
+            machine,
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            "The 'chunk' argument must be of type string or an instance of TypedArray or DataView",
+        ));
+    };
+
+    if stderr {
+        machine.host.write_stderr(&bytes);
+    } else {
+        machine.host.write_stdout(&bytes);
+    }
+    Ok(BuiltinOutcome::Value(Value::TRUE))
+}
+
 fn stdout_write<H: Host>(
     machine: &mut Machine<'_, H>,
     _this: Value,
     args: &[Value],
     _constructing: bool,
 ) -> Result<BuiltinOutcome, EvalFailure> {
-    let text = machine.to_string(args.first().copied().unwrap_or(Value::UNDEFINED))?;
-    machine.host.write_stdout(&text_bytes_lossy(&text));
-    Ok(BuiltinOutcome::Value(Value::TRUE))
+    stream_write(machine, args, false)
 }
 
 fn stderr_write<H: Host>(
@@ -397,9 +623,7 @@ fn stderr_write<H: Host>(
     args: &[Value],
     _constructing: bool,
 ) -> Result<BuiltinOutcome, EvalFailure> {
-    let text = machine.to_string(args.first().copied().unwrap_or(Value::UNDEFINED))?;
-    machine.host.write_stderr(&text_bytes_lossy(&text));
-    Ok(BuiltinOutcome::Value(Value::TRUE))
+    stream_write(machine, args, true)
 }
 
 fn process_exit<H: Host>(
@@ -408,13 +632,55 @@ fn process_exit<H: Host>(
     args: &[Value],
     _constructing: bool,
 ) -> Result<BuiltinOutcome, EvalFailure> {
-    let code = args
-        .first()
-        .copied()
-        .and_then(Value::as_int32)
-        .map_or_else(|| machine.host.exit_code().unwrap_or(0), |raw| raw as i32);
+    let code = match args.first().copied() {
+        None => machine.host.exit_code().unwrap_or(0),
+        Some(arg) if arg == Value::UNDEFINED => machine.host.exit_code().unwrap_or(0),
+        Some(arg) => {
+            if let Some(raw) = arg.as_int32() {
+                raw as i32
+            } else if let Some(Decoded::Number(number)) = arg.decode() {
+                if !number.is_finite() || number.fract() != 0.0 {
+                    return Err(throw_coded_error(
+                        machine,
+                        "RangeError",
+                        "ERR_OUT_OF_RANGE",
+                        "The value of 'code' is out of range",
+                    ));
+                }
+                crate::to_int32(number)
+            } else if let Some(text) = machine.string_value(arg) {
+                let utf8 = text.to_utf8_lossy();
+                if utf8.trim().is_empty() {
+                    return Err(throw_coded_error(
+                        machine,
+                        "TypeError",
+                        "ERR_INVALID_ARG_TYPE",
+                        "The 'code' argument must be of type number",
+                    ));
+                }
+                let parsed = crate::parse_number(&text);
+                if !parsed.is_finite() || parsed.fract() != 0.0 {
+                    return Err(throw_coded_error(
+                        machine,
+                        "TypeError",
+                        "ERR_INVALID_ARG_TYPE",
+                        "The 'code' argument must be of type number",
+                    ));
+                }
+                crate::to_int32(parsed)
+            } else {
+                return Err(throw_coded_error(
+                    machine,
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    "The 'code' argument must be of type number",
+                ));
+            }
+        }
+    };
     machine.host.set_exit_code(code);
-    Ok(BuiltinOutcome::Value(Value::UNDEFINED))
+    machine.exiting = true;
+    Err(EvalFailure::Runtime(crate::RuntimeErrorKind::Cancelled))
 }
 
 fn process_next_tick<H: Host>(
@@ -423,12 +689,28 @@ fn process_next_tick<H: Host>(
     args: &[Value],
     _constructing: bool,
 ) -> Result<BuiltinOutcome, EvalFailure> {
-    let Some((&callback, rest)) = args.split_first() else {
-        return Ok(BuiltinOutcome::Value(Value::UNDEFINED));
-    };
+    let callback = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !machine.is_callable(callback)? {
+        return Err(throw_coded_error(
+            machine,
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            "The 'callback' argument must be of type function",
+        ));
+    }
     machine
-        .call_value(callback, Value::UNDEFINED, rest)
-        .map(BuiltinOutcome::Value)
+        .ensure_microtask_capacity(1)
+        .map_err(EvalFailure::Runtime)?;
+    let tick_args = args.get(1..).unwrap_or(&[]).to_vec();
+    machine.next_tick_queue.try_reserve(1).map_err(|_| {
+        EvalFailure::Runtime(crate::RuntimeErrorKind::HeapByteLimitExceeded {
+            limit: machine.limits.max_heap_bytes,
+        })
+    })?;
+    machine
+        .next_tick_queue
+        .push_back((callback, tick_args, machine.context_global));
+    Ok(BuiltinOutcome::Value(Value::UNDEFINED))
 }
 /// Node's `util.inspect` default `maxArrayLength` — show at most this many
 /// elements of an Array or typed array, then append `... N more items`.
@@ -818,5 +1100,291 @@ mod tests {
         let formatted = machine.console_format(value, true, 0).unwrap();
         assert!(!formatted.contains("more items"));
         assert!(formatted.starts_with("Uint8Array(100) [ "));
+    }
+
+    struct CapturingHost {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        exit_code: Option<i32>,
+        env: std::collections::BTreeMap<String, String>,
+    }
+
+    impl CapturingHost {
+        fn new() -> Self {
+            Self {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                exit_code: None,
+                env: std::collections::BTreeMap::new(),
+            }
+        }
+    }
+
+    impl Host for CapturingHost {
+        fn write_stdout(&mut self, bytes: &[u8]) {
+            self.stdout.extend_from_slice(bytes);
+        }
+        fn write_stderr(&mut self, bytes: &[u8]) {
+            self.stderr.extend_from_slice(bytes);
+        }
+        fn exit_code(&self) -> Option<i32> {
+            self.exit_code
+        }
+        fn set_exit_code(&mut self, code: i32) {
+            self.exit_code = Some(code);
+        }
+        fn env(&self, name: &str) -> Option<&str> {
+            self.env.get(name).map(String::as_str)
+        }
+        fn env_keys(&self) -> Vec<String> {
+            self.env.keys().cloned().collect()
+        }
+        fn set_env(&mut self, name: &str, value: &str) {
+            self.env.insert(name.to_owned(), value.to_owned());
+        }
+        fn delete_env(&mut self, name: &str) -> bool {
+            self.env.remove(name).is_some()
+        }
+    }
+
+    #[test]
+    fn node_platform_mapping_covers_macos_windows_and_linux() {
+        assert_eq!(super::node_platform_name("macos"), "darwin");
+        assert_eq!(super::node_platform_name("windows"), "win32");
+        assert_eq!(super::node_platform_name("linux"), "linux");
+    }
+
+    #[test]
+    fn stream_write_handles_binary_views_encodings_and_rejects_bad_inputs_before_writing() {
+        let program = blank_program();
+        let mut host = CapturingHost::new();
+        let mut machine = Machine::new(&program, &mut host, Limits::default());
+
+        let buffer_handle = crate::intrinsics::builtins::arraybuffer::ArrayBufferHandle::allocate(
+            &mut machine,
+            4,
+            None,
+        )
+        .unwrap();
+        buffer_handle
+            .with_bytes_mut(&mut machine, |dst| dst.copy_from_slice(&[9, 255, 0, 8]))
+            .unwrap();
+        let subview = machine
+            .allocate(HeapEntry::TypedArray {
+                kind: crate::intrinsics::builtins::typedarray::ElementKind::Uint8,
+                buffer: buffer_handle.value(),
+                byte_offset: 1,
+                byte_length: crate::intrinsics::builtins::typedarray::LengthSlot::Fixed(2),
+                array_length: crate::intrinsics::builtins::typedarray::LengthSlot::Fixed(2),
+                properties: PropertyMap::default(),
+                prototype: Some(machine.intrinsics.builtins.typed_array_prototype(
+                    crate::intrinsics::builtins::typedarray::ElementKind::Uint8,
+                )),
+                extensible: true,
+            })
+            .unwrap();
+        super::stdout_write(&mut machine, Value::UNDEFINED, &[subview], false).unwrap();
+
+        let hex_chunk = machine
+            .allocate(HeapEntry::String(EcmaString::encode("41")))
+            .unwrap();
+        let hex_enc = machine
+            .allocate(HeapEntry::String(EcmaString::encode("hex")))
+            .unwrap();
+        super::stderr_write(&mut machine, Value::UNDEFINED, &[hex_chunk, hex_enc], false).unwrap();
+
+        let bad_chunk_err =
+            super::stdout_write(&mut machine, Value::UNDEFINED, &[Value::int32(42)], false)
+                .unwrap_err();
+        let crate::EvalFailure::ThrowValue(err_obj) = bad_chunk_err else {
+            panic!("expected ThrowValue for invalid chunk");
+        };
+        let code_val = machine.get_named_property(err_obj, "code").unwrap();
+        assert_eq!(
+            machine.string_value(code_val).unwrap().to_utf8_lossy(),
+            "ERR_INVALID_ARG_TYPE"
+        );
+
+        let bad_enc = machine
+            .allocate(HeapEntry::String(EcmaString::encode("x-bad-encoding")))
+            .unwrap();
+        let bad_enc_err =
+            super::stderr_write(&mut machine, Value::UNDEFINED, &[hex_chunk, bad_enc], false)
+                .unwrap_err();
+        let crate::EvalFailure::ThrowValue(err_obj) = bad_enc_err else {
+            panic!("expected ThrowValue for invalid encoding");
+        };
+        let code_val = machine.get_named_property(err_obj, "code").unwrap();
+        assert_eq!(
+            machine.string_value(code_val).unwrap().to_utf8_lossy(),
+            "ERR_UNKNOWN_ENCODING"
+        );
+
+        assert_eq!(host.stdout, vec![255, 0]);
+        assert_eq!(host.stderr, b"A");
+    }
+
+    #[test]
+    fn process_env_enumeration_descriptors_and_spread_stay_isolated_and_coherent() {
+        let program = blank_program();
+        let mut host_a = CapturingHost::new();
+        host_a.set_env("BAMTS_SYNTH_A", "initial");
+        let mut host_b = CapturingHost::new();
+        host_b.set_env("BAMTS_SYNTH_B", "other");
+
+        {
+            let mut machine_a = Machine::new(&program, &mut host_a, Limits::default());
+            let process = machine_a.intrinsics.global("process").unwrap();
+            let env = machine_a.get_named_property(process, "env").unwrap();
+            let key = crate::PropertyKey::Named(machine_a.intern_str("BAMTS_SYNTH_A"));
+
+            assert_eq!(machine_a.internal_own_property_keys(env).unwrap().len(), 1);
+            let desc = machine_a
+                .internal_get_own_property(env, &key)
+                .unwrap()
+                .expect("descriptor exists");
+            assert_eq!(desc.writable, Some(true));
+            assert_eq!(desc.enumerable, Some(true));
+            assert_eq!(desc.configurable, Some(true));
+            assert_eq!(
+                machine_a
+                    .string_value(desc.value.unwrap())
+                    .unwrap()
+                    .to_utf8_lossy(),
+                "initial"
+            );
+
+            let spread_target = machine_a
+                .allocate(HeapEntry::Object {
+                    properties: PropertyMap::default(),
+                    prototype: Some(machine_a.intrinsics.object_prototype),
+                    boxed_primitive: None,
+                    extensible: true,
+                })
+                .unwrap();
+            machine_a
+                .copy_data_properties(spread_target, env, Value::UNDEFINED)
+                .unwrap();
+            let copied = machine_a
+                .get_named_property(spread_target, "BAMTS_SYNTH_A")
+                .unwrap();
+            assert_eq!(
+                machine_a.string_value(copied).unwrap().to_utf8_lossy(),
+                "initial"
+            );
+
+            assert!(machine_a.internal_delete(env, &key).unwrap());
+            assert!(
+                machine_a
+                    .internal_get_own_property(env, &key)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                machine_a
+                    .internal_own_property_keys(env)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        {
+            let mut machine_b = Machine::new(&program, &mut host_b, Limits::default());
+            let process = machine_b.intrinsics.global("process").unwrap();
+            let env = machine_b.get_named_property(process, "env").unwrap();
+            let key_a = crate::PropertyKey::Named(machine_b.intern_str("BAMTS_SYNTH_A"));
+            let key_b = crate::PropertyKey::Named(machine_b.intern_str("BAMTS_SYNTH_B"));
+            assert!(
+                machine_b
+                    .internal_get_own_property(env, &key_a)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                machine_b
+                    .internal_get_own_property(env, &key_b)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn process_next_tick_validates_synchronously_and_survives_forced_gc() {
+        let program = blank_program();
+        let mut host = CapturingHost::new();
+        let mut machine = Machine::new(&program, &mut host, Limits::default());
+
+        let err = super::process_next_tick(&mut machine, Value::UNDEFINED, &[], false).unwrap_err();
+        let crate::EvalFailure::ThrowValue(err_obj) = err else {
+            panic!("expected ThrowValue for missing callback");
+        };
+        let code_val = machine.get_named_property(err_obj, "code").unwrap();
+        assert_eq!(
+            machine.string_value(code_val).unwrap().to_utf8_lossy(),
+            "ERR_INVALID_ARG_TYPE"
+        );
+
+        let print = machine.intrinsics.global("print").unwrap();
+        let arg = machine
+            .allocate(HeapEntry::String(EcmaString::encode("tick-payload")))
+            .unwrap();
+        let ret =
+            super::process_next_tick(&mut machine, Value::UNDEFINED, &[print, arg], false).unwrap();
+        assert!(matches!(
+            ret,
+            crate::intrinsics::BuiltinOutcome::Value(v) if v == Value::UNDEFINED
+        ));
+        assert!(
+            machine.host.stdout.is_empty(),
+            "callback must not run synchronously"
+        );
+
+        // Allocate garbage and trigger GC before draining nextTick
+        for i in 0..64 {
+            let _ = machine.allocate(HeapEntry::String(EcmaString::encode(&format!(
+                "garbage-{i}"
+            ))));
+        }
+        machine.collect_if_pending();
+        let report = machine.drain_microtasks().unwrap();
+        assert_eq!(report.executed, 1);
+        assert!(report.uncaught.is_empty());
+        assert_eq!(
+            host.stdout,
+            b"tick-payload
+"
+        );
+    }
+
+    #[test]
+    fn process_exit_sets_exiting_flag_and_allows_second_embedded_invocation() {
+        let program = blank_program();
+        let mut host = CapturingHost::new();
+        {
+            let mut machine = Machine::new(&program, &mut host, Limits::default());
+            let chunk = machine
+                .allocate(HeapEntry::String(EcmaString::encode("before-exit")))
+                .unwrap();
+            super::stdout_write(&mut machine, Value::UNDEFINED, &[chunk], false).unwrap();
+            let outcome =
+                super::process_exit(&mut machine, Value::UNDEFINED, &[Value::int32(23)], false);
+            assert!(matches!(
+                outcome,
+                Err(crate::EvalFailure::Runtime(
+                    crate::RuntimeErrorKind::Cancelled
+                ))
+            ));
+            assert!(machine.exiting);
+        }
+        assert_eq!(host.exit_code, Some(23));
+        assert_eq!(host.stdout, b"before-exit");
+
+        // Second embedded invocation on the same host runs cleanly without stale exiting state.
+        let second = Machine::new(&program, &mut host, Limits::default())
+            .run()
+            .expect("second invocation succeeds");
+        assert_eq!(second.outcome.exit_code, 0);
+        assert_eq!(host.stdout, b"before-exit");
     }
 }

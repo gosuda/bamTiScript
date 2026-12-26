@@ -198,6 +198,10 @@ impl Host for NodeHost {
         self.env.get(name).map(String::as_str)
     }
 
+    fn env_keys(&self) -> Vec<String> {
+        self.env.keys().cloned().collect()
+    }
+
     fn set_env(&mut self, name: &str, value: &str) {
         self.env.insert(name.to_owned(), value.to_owned());
     }
@@ -587,20 +591,30 @@ fn write_aot_completion(
     stdout: &mut impl std::io::Write,
     stderr: &mut impl std::io::Write,
 ) -> std::io::Result<i32> {
-    stdout.write_all(host.stdout())?;
-    let (exit_code, failure) = match completion {
-        AotCompletion::Success(outcome) => {
-            stdout.write_all(&outcome.stdout)?;
-            (host.completion_exit_code(outcome.exit_code), None)
-        }
-        AotCompletion::Failure(error) => (1, Some(error)),
+    let (exit_code, runtime_stdout, failure) = match completion {
+        AotCompletion::Success(outcome) => (
+            host.completion_exit_code(outcome.exit_code),
+            Some(outcome.stdout.as_slice()),
+            None,
+        ),
+        AotCompletion::Failure(error) => (1, None, Some(error)),
     };
-    stdout.flush()?;
-    stderr.write_all(host.stderr())?;
-    if let Some(error) = failure {
-        writeln!(stderr, "bamts: {error}")?;
-    }
-    stderr.flush()?;
+    let stdout_result = (|| -> std::io::Result<()> {
+        stdout.write_all(host.stdout())?;
+        if let Some(extra) = runtime_stdout {
+            stdout.write_all(extra)?;
+        }
+        stdout.flush()
+    })();
+    let stderr_result = (|| -> std::io::Result<()> {
+        stderr.write_all(host.stderr())?;
+        if let Some(error) = failure {
+            writeln!(stderr, "bamts: {error}")?;
+        }
+        stderr.flush()
+    })();
+    stdout_result?;
+    stderr_result?;
     Ok(exit_code)
 }
 
@@ -1095,6 +1109,157 @@ mod tests {
         assert_eq!(stdout.flushes, 1);
     }
 
+    struct IoProbe {
+        bytes: Vec<u8>,
+        writes: usize,
+        flushes: usize,
+        write_error: Option<std::io::ErrorKind>,
+        flush_error: Option<std::io::ErrorKind>,
+    }
+
+    impl IoProbe {
+        fn healthy() -> Self {
+            Self {
+                bytes: Vec::new(),
+                writes: 0,
+                flushes: 0,
+                write_error: None,
+                flush_error: None,
+            }
+        }
+    }
+
+    impl std::io::Write for IoProbe {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            if let Some(kind) = self.write_error {
+                return Err(std::io::Error::from(kind));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            if let Some(kind) = self.flush_error {
+                return Err(std::io::Error::from(kind));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn aot_stdout_flush_failure_still_emits_and_flushes_stderr_diagnostics_once() {
+        let mut host = NodeHost::new();
+        Host::write_stdout(&mut host, b"before failure");
+        Host::write_stderr(&mut host, b"host diagnostic\n");
+        let mut stdout = IoProbe {
+            flush_error: Some(std::io::ErrorKind::BrokenPipe),
+            ..IoProbe::healthy()
+        };
+        let mut stderr = IoProbe::healthy();
+
+        let error = write_aot_completion(
+            &host,
+            AotCompletion::Failure(AotMainFailure::Runtime(
+                "uncaught TypeError: boom".to_owned(),
+            )),
+            &mut stdout,
+            &mut stderr,
+        )
+        .expect_err("broken stdout flush surfaces error");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(stdout.bytes, b"before failure");
+        assert_eq!(stdout.flushes, 1);
+        assert_eq!(
+            stderr.bytes,
+            b"host diagnostic\nbamts: aot runtime: uncaught TypeError: boom\n"
+        );
+        assert_eq!(stderr.flushes, 1);
+    }
+
+    #[test]
+    fn aot_stdout_write_failure_still_emits_and_flushes_stderr_diagnostics_once() {
+        let mut host = NodeHost::new();
+        Host::write_stdout(&mut host, b"before failure");
+        Host::write_stderr(&mut host, b"host diagnostic\n");
+        let mut stdout = IoProbe {
+            write_error: Some(std::io::ErrorKind::BrokenPipe),
+            ..IoProbe::healthy()
+        };
+        let mut stderr = IoProbe::healthy();
+
+        let error = write_aot_completion(
+            &host,
+            AotCompletion::Failure(AotMainFailure::Runtime(
+                "uncaught ReferenceError: x".to_owned(),
+            )),
+            &mut stdout,
+            &mut stderr,
+        )
+        .expect_err("broken stdout write surfaces error");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(stdout.bytes.is_empty());
+        assert_eq!(stdout.flushes, 0);
+        assert_eq!(
+            stderr.bytes,
+            b"host diagnostic\nbamts: aot runtime: uncaught ReferenceError: x\n"
+        );
+        assert_eq!(stderr.flushes, 1);
+    }
+
+    #[test]
+    fn aot_stderr_only_and_simultaneous_stream_failures_are_deterministic() {
+        let mut host = NodeHost::new();
+        Host::write_stdout(&mut host, b"out");
+        Host::write_stderr(&mut host, b"err");
+        let outcome = bamts_runtime::ExecutionOutcome {
+            stdout: b"!".to_vec(),
+            exit_code: 0,
+        };
+
+        // stderr-only flush failure
+        let mut stdout = IoProbe::healthy();
+        let mut stderr = IoProbe {
+            flush_error: Some(std::io::ErrorKind::PermissionDenied),
+            ..IoProbe::healthy()
+        };
+        let err = write_aot_completion(
+            &host,
+            AotCompletion::Success(&outcome),
+            &mut stdout,
+            &mut stderr,
+        )
+        .expect_err("stderr flush failure surfaces");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(stdout.bytes, b"out!");
+        assert_eq!(stdout.flushes, 1);
+        assert_eq!(stderr.bytes, b"err");
+        assert_eq!(stderr.flushes, 1);
+
+        // simultaneous stdout and stderr failures retain deterministic first (stdout) error
+        let mut stdout = IoProbe {
+            write_error: Some(std::io::ErrorKind::BrokenPipe),
+            ..IoProbe::healthy()
+        };
+        let mut stderr = IoProbe {
+            write_error: Some(std::io::ErrorKind::PermissionDenied),
+            ..IoProbe::healthy()
+        };
+        let err = write_aot_completion(
+            &host,
+            AotCompletion::Failure(AotMainFailure::Link("bad".to_owned())),
+            &mut stdout,
+            &mut stderr,
+        )
+        .expect_err("simultaneous failures surface stdout error first");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(stdout.writes, 1);
+        assert_eq!(stderr.writes, 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn aot_process_context_rejects_non_unicode_without_mutating_host() {
@@ -1215,11 +1380,11 @@ mod timer_tests {
         let mut host = NodeHost::new();
         let timers = Host::timers(&mut host).expect("timer capability is always present");
 
-        // The later-deadline timer is scheduled first to prove ordering comes
-        // from the deadline, not insertion order.
-        let late = timers.schedule(1, 12).expect("schedule id 1");
-        let early = timers.schedule(2, 4).expect("schedule id 2");
-        assert!(early <= late, "smaller delay yields an earlier deadline");
+        // Cold startup has no upper-bound assumption: whichever reported
+        // monotonic deadline is earlier (depending on OS thread-spawn latency)
+        // must fire first, and equal deadlines both deliver cleanly.
+        let first_scheduled = timers.schedule(1, 20).expect("schedule id 1");
+        let second_scheduled = timers.schedule(2, 4).expect("schedule id 2");
         assert!(timers.has_pending());
 
         let first = timers
@@ -1230,10 +1395,20 @@ mod timer_tests {
             .wait_expired(&bamts_runtime::CancellationToken::new())
             .expect("wait")
             .expect("a wakeup");
-        assert_eq!(first.id, 2, "the earlier deadline fires first");
-        assert_eq!(second.id, 1);
-        assert_eq!(first.deadline_ms, early);
-        assert_eq!(second.deadline_ms, late);
+        assert!(
+            first.deadline_ms <= second.deadline_ms,
+            "real worker delivers wakeups in monotonic reported deadline order ({first:?} vs {second:?})"
+        );
+        let mut delivered = [
+            (first.id, first.deadline_ms),
+            (second.id, second.deadline_ms),
+        ];
+        delivered.sort_unstable_by_key(|(id, _)| *id);
+        assert_eq!(
+            delivered,
+            [(1, first_scheduled), (2, second_scheduled)],
+            "reported deadlines match scheduled timers"
+        );
 
         assert!(!timers.has_pending());
         assert!(
