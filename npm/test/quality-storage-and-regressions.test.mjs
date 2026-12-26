@@ -211,14 +211,21 @@ test("stabilization verification and explicit compiler regression suites pass", 
 
   const versionOut = await execFileAsync(candidate, ["--run", "--version"], { cwd: repoRoot });
   assert.match(versionOut.stdout, /^bamts /);
-  if (process.env.BAMTS === undefined) {
-    return;
-  }
 
   for (const suite of ["project.mjs", "emit.mjs", "service.mjs"]) {
     await execFileAsync(process.execPath, [join(repoRoot, "verification/regressions", suite)], {
       cwd: repoRoot,
       env: { ...process.env, BAMTS: candidate },
     });
+  }
+  for (const mode of ["jit", "aot"]) {
+    await execFileAsync(
+      process.execPath,
+      ["--test", join(repoRoot, "verification/regressions/runtime.mjs"), mode],
+      {
+        cwd: repoRoot,
+        env: { ...process.env, BAMTS: candidate },
+      },
+    );
   }
 });
