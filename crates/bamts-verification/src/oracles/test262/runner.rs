@@ -370,7 +370,7 @@ fn resolution_load_outcome(error: &ProgramLoadError) -> Option<RunOutcome> {
         }),
     })
 }
-fn resolution_lower_outcome(error: &ProgramLowerError) -> Option<RunOutcome> {
+pub(crate) fn resolution_lower_outcome(error: &ProgramLowerError) -> Option<RunOutcome> {
     let link = matches!(
         error.kind,
         ProgramLowerErrorKind::InvalidModuleName
@@ -496,7 +496,7 @@ fn interpreter_fuel(deadline: Duration) -> bamts_runtime::Limits {
 /// The stringified argument of the first failure marker is captured on the
 /// trace so `judge_run` can match it against a negative expectation.
 #[must_use]
-fn observed_done_trace(
+pub(crate) fn observed_done_trace(
     stdout: &[u8],
     stderr: &[u8],
     elapsed: Duration,

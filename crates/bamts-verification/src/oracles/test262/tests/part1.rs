@@ -62,27 +62,6 @@ fn interpreter_runner_passes_positive_same_value_fixture() {
     }
 }
 
-/// Runs every variant of `source` against the small fixture harness.
-fn run_fixture(label: &str, source: &str) -> Result<(), OracleError> {
-    run_fixture_in(ExecutionMode::Interpreter, label, source)
-}
-
-fn run_fixture_in(mode: ExecutionMode, label: &str, source: &str) -> Result<(), OracleError> {
-    let harness = runner_scratch(&format!("{label}-harness"));
-    let scratch = runner_scratch(&format!("{label}-scratch"));
-    write_harness(&harness, "assert.js", ASSERT_JS);
-    write_harness(&harness, "sta.js", STA_JS);
-    write_harness(&harness, "doneprintHandle.js", DONEPRINT_JS);
-    let parsed = parse_test(source).unwrap();
-    let plan = plan_execution(&parsed.frontmatter, &harness).unwrap();
-    let sources = load_harness_sources(&plan, &FileHarnessLoader).unwrap();
-    let runner = backend_runner(mode, &scratch).unwrap();
-    for variant in &plan.variants {
-        run_variant_in(mode, &runner, &parsed, &plan, &sources, variant)?;
-    }
-    Ok(())
-}
-
 #[test]
 fn can_block_is_false_runs_on_an_agent_that_cannot_suspend() {
     let body = "var view = new Int32Array(new SharedArrayBuffer(8));\n\
