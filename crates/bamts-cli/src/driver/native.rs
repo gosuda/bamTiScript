@@ -92,7 +92,11 @@ pub(super) fn run_in_context_with_cancel(
     limits: &Limits,
 ) -> Result<CommandOutcome, DriverError> {
     let entrypoint = required_entrypoint(args)?;
-    let warnings = require_runnable_frontend(args, frontend)?;
+    let mut warnings = require_runnable_frontend(args, frontend)?;
+    if !args.strict && !args.pedantic && args.lint_overrides.is_empty() {
+        warnings.text.clear();
+        warnings.truncation = None;
+    }
     let executable = lower_program_with_cancel(
         &frontend.program,
         &frontend.output,
