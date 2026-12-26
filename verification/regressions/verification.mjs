@@ -237,6 +237,16 @@ exit 0
   assert.ok(gateBody.indexOf('export BAMTS_RELEASE_RUN_ATTEMPT') < gateBody.indexOf('just release-capture'));
 });
 
+test("local evidence recipes use whitespace-free Rust runtime tags", async () => {
+  const justfileText = await read("Justfile");
+  const sweepBody = justfileText.match(/^sweep [^\n]+:\n((?:    [^\n]*\n)+)/m)[1];
+  const shardBody = justfileText.match(/^conformance-shard [^\n]+:\n((?:    [^\n]*\n)+)/m)[1];
+  for (const [name, body] of [["sweep", sweepBody], ["conformance-shard", shardBody]]) {
+    assert.ok(body.includes("rustc --version | tr ' ' '-'"), name);
+    assert.ok(!body.includes('rust-$(rustc --version)'), name);
+  }
+});
+
 test("quality workflow preserves failed phase outcomes and logs for telemetry attribution", async () => {
   const workflow = await read(".github/workflows/ci.yml");
   for (const [phase, outcome] of [

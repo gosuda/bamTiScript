@@ -93,7 +93,7 @@ sweep catalog runner shards="32" jobs="10":
       --runner {{runner}} --platform {{host_triple}} \
       --workflow Justfile --run-id "$run" --run-attempt 1 --source-sha "$sha" \
       --job sweep --host "$(uname -sm | tr ' ' '-')" \
-      --runtime "node-v24.18.0;rust-$(rustc --version)"
+      --runtime "node-v24.18.0;rust-$(rustc --version | tr ' ' '-')"
     merged="target/evidence-local/merged/{{catalog}}-{{runner}}-{{host_triple}}.jsonl"
     target/release/bamts-verification suite merge --catalog {{catalog}} --receipts "$out" --out "$attempt/result.jsonl"
     target/release/bamts-verification suite merge --catalog {{catalog}} --receipts "$out" --out "$attempt/result.jsonl" --check
@@ -339,7 +339,7 @@ release-stage sha run_id run_attempt host="{{host_triple}}":
 # "no registered adapter" and the receipt measures nothing at all.
 conformance-shard index count="4" catalog="typescript-7.0.2":
     cargo build --locked --release -p bamts-verification --bin ts_lane_worker
-    receipt="target/evidence-local/{{catalog}}/{{index}}.jsonl" && mkdir -p "$(dirname "$receipt")" && BAMTS_SUITE_COMPILER_ADAPTER=target/release/ts_lane_worker cargo run --locked --release -p bamts-verification --bin bamts-verification -- suite run --catalog {{catalog}} --shard "{{index}}/{{count}}" --receipt "$receipt" --runner compiler --platform {{host_triple}} --workflow local --run-id local --run-attempt 1 --source-sha "$(git rev-parse HEAD)" --job conformance-shard --host "$(uname -sm | tr ' ' '-')" --runtime "node-v24.18.0;rust-$(rustc --version)" && printf 'SHARD %s/%s RECEIPT %s\n' "{{index}}" "{{count}}" "$receipt"
+    receipt="target/evidence-local/{{catalog}}/{{index}}.jsonl" && mkdir -p "$(dirname "$receipt")" && BAMTS_SUITE_COMPILER_ADAPTER=target/release/ts_lane_worker cargo run --locked --release -p bamts-verification --bin bamts-verification -- suite run --catalog {{catalog}} --shard "{{index}}/{{count}}" --receipt "$receipt" --runner compiler --platform {{host_triple}} --workflow local --run-id local --run-attempt 1 --source-sha "$(git rev-parse HEAD)" --job conformance-shard --host "$(uname -sm | tr ' ' '-')" --runtime "node-v24.18.0;rust-$(rustc --version | tr ' ' '-')" && printf 'SHARD %s/%s RECEIPT %s\n' "{{index}}" "{{count}}" "$receipt"
 
 # Check that the whole workspace, tests included, still builds for every host
 # the product targets. This proves only that it compiles.
