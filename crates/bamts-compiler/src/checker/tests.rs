@@ -13345,3 +13345,20 @@ fn recursive_union_accepts_completed_coinductive_branch() {
         );
     }
 }
+
+#[test]
+fn legacy_function_new_requires_no_implicit_any_for_diagnostic() {
+    let source = "function C() {}\nnew C();";
+    assert!(checker_codes_of(&check_text_with(source, ProgramCheckOptions::standard())).is_empty());
+    assert_eq!(
+        checker_codes_of(&check_text_no_implicit_any(source)),
+        [super::EXPRESSION_NOT_CONSTRUCTABLE.as_str()]
+    );
+    assert_eq!(
+        checker_codes_of(&check_text_with(
+            "const value = 1; new value();",
+            ProgramCheckOptions::standard(),
+        )),
+        [super::EXPRESSION_NOT_CONSTRUCTABLE.as_str()]
+    );
+}

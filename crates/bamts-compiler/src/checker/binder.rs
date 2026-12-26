@@ -20503,6 +20503,14 @@ impl<'src> Binder<'src> {
         }
         let callee_type = self.legacy_type_of_expr(&new.callee, scope);
         let evaluation = self.evaluate_new(new, scope, callee_type);
+        let legacy_callable_constructor = !self.no_implicit_any
+            && evaluation
+                .mismatches
+                .iter()
+                .any(|mismatch| matches!(mismatch, CallMismatch::NotCallable))
+            && !self
+                .call_signature_groups(&new.callee, callee_type)
+                .is_empty();
         if evaluation.abstract_constructor {
             self.emit(
                 ABSTRACT_CONSTRUCTOR,
@@ -20511,6 +20519,9 @@ impl<'src> Binder<'src> {
             );
         }
         for mismatch in evaluation.mismatches {
+            if legacy_callable_constructor && matches!(mismatch, CallMismatch::NotCallable) {
+                continue;
+            }
             let (code, diagnostic_range, message) = match mismatch {
                 CallMismatch::NotCallable => (
                     EXPRESSION_NOT_CONSTRUCTABLE,
