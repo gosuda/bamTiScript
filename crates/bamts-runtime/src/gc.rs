@@ -362,6 +362,13 @@ impl GcState {
             mark_value(&machine.heap, &mut self.marks, &mut self.work, *awaited);
             trace_activation(activation, &machine.heap, &mut self.marks, &mut self.work);
         }
+        for (callback, arguments, context) in &machine.next_tick_queue {
+            self.mark_value(&machine.heap, *callback);
+            self.mark_values(&machine.heap, arguments);
+            if let Some(context) = context {
+                self.mark_value(&machine.heap, *context);
+            }
+        }
         for job in &machine.microtasks {
             trace_microtask(&job.job, &machine.heap, &mut self.marks, &mut self.work);
         }
@@ -676,6 +683,13 @@ impl GcState {
         if let Some((awaited, activation)) = &machine.pending_async_suspend {
             check_value(*awaited, heap);
             check_activation(activation, heap);
+        }
+        for (callback, arguments, context) in &machine.next_tick_queue {
+            check_value(*callback, heap);
+            check_values(arguments, heap);
+            if let Some(context) = context {
+                check_value(*context, heap);
+            }
         }
         for job in &machine.microtasks {
             check_microtask(&job.job, heap);

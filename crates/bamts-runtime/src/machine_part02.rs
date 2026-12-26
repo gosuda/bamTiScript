@@ -338,13 +338,14 @@ impl<'a, H: Host> Machine<'a, H> {
         Ok(())
     }
 
-    pub(super) fn ensure_microtask_capacity(
+    pub(crate) fn ensure_microtask_capacity(
         &mut self,
         additional: usize,
     ) -> Result<(), RuntimeErrorKind> {
         if self
             .microtasks
             .len()
+            .saturating_add(self.next_tick_queue.len())
             .checked_add(additional)
             .is_none_or(|length| length > self.limits.max_microtasks)
         {
