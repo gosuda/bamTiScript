@@ -232,9 +232,6 @@ release-capture shards="32" jobs="10":
         "$verifier" suite merge --catalog "$catalog" --receipts "$shard_dir" --out "$merged_out" --check
     done
     just release-stage "$sha" "$BAMTS_RELEASE_RUN_ID" "$BAMTS_RELEASE_RUN_ATTEMPT" "$host"
-    "$verifier" completion regenerate --check
-    "$verifier" ledger rebuild --write
-    "$verifier" completion verify --root product
     printf '%s\n' 'RELEASE GATE PASS'
 
 release-stage sha run_id run_attempt host="{{host_triple}}":
@@ -246,10 +243,24 @@ release-stage sha run_id run_attempt host="{{host_triple}}":
     mkdir -p verification/evidence
     staging="$(mktemp -d verification/evidence/.release-staging.XXXXXXXXXX)"
     backup=""
+    ledger_backup=""
+    ledger_missing=0
+    published=0
     cleanup() {
+        status=$?
         rm -rf "$staging"
-        if [[ -n "$backup" && -d "$backup" && ! -d verification/evidence/release ]]; then
-            mv "$backup" verification/evidence/release
+        if [[ $status -ne 0 ]]; then
+            if [[ "$published" == "1" ]]; then
+                rm -rf verification/evidence/release
+            fi
+            if [[ -n "$backup" && -d "$backup" ]]; then
+                mv "$backup" verification/evidence/release
+            fi
+            if [[ -n "$ledger_backup" && -f "$ledger_backup" ]]; then
+                mv "$ledger_backup" proof/completeness-ledger.json
+            elif [[ "$ledger_missing" == "1" ]]; then
+                rm -f proof/completeness-ledger.json
+            fi
         fi
     }
     trap cleanup EXIT
@@ -304,9 +315,23 @@ release-stage sha run_id run_attempt host="{{host_triple}}":
         rm -rf "$backup"
         mv verification/evidence/release "$backup"
     fi
+    if [[ -f proof/completeness-ledger.json ]]; then
+        ledger_backup="proof/.completeness-ledger.backup.$$"
+        cp proof/completeness-ledger.json "$ledger_backup"
+    else
+        ledger_missing=1
+    fi
     mv "$staging" verification/evidence/release
+    published=1
+    verifier="target/release/bamts-verification"
+    test -x "$verifier" || { echo "missing release verifier: $verifier" >&2; exit 1; }
+    "$verifier" completion regenerate --check
+    "$verifier" ledger rebuild --write
+    "$verifier" completion verify --root product
     rm -rf "$backup"
     backup=""
+    rm -f "$ledger_backup"
+    ledger_backup=""
 
 # Run one compiler conformance shard locally with the lane worker wired.
 # The compiler runner ships no built-in adapter, so without

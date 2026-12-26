@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -109,6 +109,20 @@ test("release-capture and release-stage bind one verifier, attempt, and complete
   const priorDir = join(cwd, "verification/evidence/release");
   await mkdir(priorDir, { recursive: true });
   await writeFile(join(priorDir, "prior.jsonl"), "keep-on-failure\n");
+  await mkdir(join(cwd, "proof"), { recursive: true });
+  await writeFile(join(cwd, "proof/completeness-ledger.json"), "prior-ledger\n");
+  await mkdir(join(cwd, "target/release"), { recursive: true });
+  const verifier = join(cwd, "target/release/bamts-verification");
+  await writeFile(verifier, `#!/usr/bin/env bash
+if [[ "\${1:-}" == "ledger" && "\${2:-}" == "rebuild" ]]; then
+  printf 'validated-ledger\\n' > proof/completeness-ledger.json
+fi
+if [[ "\${BAMTS_STAGE_VALIDATE_FAIL:-}" == "1" && "\${1:-}" == "completion" && "\${2:-}" == "verify" ]]; then
+  exit 42
+fi
+exit 0
+`);
+  await chmod(verifier, 0o755);
 
   const stageBody = justfile.match(/^release-stage [^\n]+:\n((?:    [^\n]*\n)+)/m)[1];
   function runStage(runId, attempt, extraEnv = {}) {
@@ -184,6 +198,12 @@ test("release-capture and release-stage bind one verifier, attempt, and complete
   await assert.rejects(runStage("rel-1", 2, { BAMTS_STAGE_INTERRUPT_TEST: "1" }), { code: 9 });
   assert.equal(await readFile(join(priorDir, "prior.jsonl"), "utf8"), "keep-on-failure\n");
 
+  // Validation after publication restores the previous release set and ledger on failure.
+  await seedAttempt("rel-1", 2);
+  await assert.rejects(runStage("rel-1", 2, { BAMTS_STAGE_VALIDATE_FAIL: "1" }), { code: 42 });
+  assert.equal(await readFile(join(priorDir, "prior.jsonl"), "utf8"), "keep-on-failure\n");
+  assert.equal(await readFile(join(cwd, "proof/completeness-ledger.json"), "utf8"), "prior-ledger\n");
+
   // Valid attempt > 1 publishes exact 7 canonical streams and replaces prior set atomically.
   await runStage("rel-1", 2);
   const { stdout } = await run("bash", ["-c", "ls -1 verification/evidence/release | sort"], { cwd });
@@ -205,8 +225,12 @@ test("release-capture and release-stage bind one verifier, attempt, and complete
   assert.ok(captureBody.includes('"$verifier" formal audit'));
   assert.ok(captureBody.includes('rust_version="$(rustc --version)"'));
   assert.ok(captureBody.includes('runtime_tag="node-v24.18.0;rust-${rust_version// /-}"'));
-  assert.ok(captureBody.includes('"$verifier" ledger rebuild --write'));
-  assert.ok(captureBody.includes('"$verifier" completion verify --root product'));
+  assert.ok(!captureBody.includes('"$verifier" completion verify --root product'));
+  assert.ok(stageBody.includes('"$verifier" completion regenerate --check'));
+  assert.ok(stageBody.includes('"$verifier" ledger rebuild --write'));
+  assert.ok(stageBody.includes('"$verifier" completion verify --root product'));
+  assert.ok(stageBody.indexOf('mv "$staging" verification/evidence/release') < stageBody.indexOf('"$verifier" completion verify --root product'));
+  assert.ok(stageBody.indexOf('"$verifier" completion verify --root product') < stageBody.lastIndexOf('rm -rf "$backup"'));
 
   const gateBody = justfile.match(/^release-gate [^\n]+:\n((?:    [^\n]*\n)+)/m)[1];
   assert.ok(gateBody.includes('export BAMTS_RELEASE_RUN_ID="local-'));
