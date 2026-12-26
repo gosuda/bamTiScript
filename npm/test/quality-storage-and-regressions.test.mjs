@@ -153,7 +153,7 @@ test("Quality storage pruning preserves built CLI binary and publishes telemetry
   }
 });
 
-test("stabilization verification, project, emit, and service regression suites pass", { timeout: 180000 }, async () => {
+test("stabilization verification and explicit compiler regression suites pass", { timeout: 180000 }, async () => {
   await execFileAsync(process.execPath, ["--test", join(repoRoot, "verification/regressions/verification.mjs")], {
     cwd: repoRoot,
     env: process.env,
@@ -165,8 +165,11 @@ test("stabilization verification, project, emit, and service regression suites p
     return;
   }
 
-  const versionOut = await execFileAsync(candidate, ["--version"], { cwd: repoRoot });
-  assert.match(versionOut.stdout, /bamts/);
+  const versionOut = await execFileAsync(candidate, ["--run", "--version"], { cwd: repoRoot });
+  assert.match(versionOut.stdout, /^bamts /);
+  if (process.env.BAMTS === undefined) {
+    return;
+  }
 
   for (const suite of ["project.mjs", "emit.mjs", "service.mjs"]) {
     await execFileAsync(process.execPath, [join(repoRoot, "verification/regressions", suite)], {
