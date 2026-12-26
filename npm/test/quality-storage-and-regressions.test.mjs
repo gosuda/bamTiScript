@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
-import { appendFile, readFile } from "node:fs/promises";
+import { appendFile, chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -26,6 +27,24 @@ export function classifyPhaseFailure(phase, logText, exitCode) {
     status: "test-or-build-error",
     kind: "test-failure",
   };
+}
+
+export async function recordFailedQualityPhases(recorder, runnerTemp, env = process.env) {
+  for (const [phase, outcomeName] of [
+    ["cargo-test-workspace", "BAMTS_QUALITY_TEST_WORKSPACE_OUTCOME"],
+    ["pinned-node-oracles", "BAMTS_QUALITY_PINNED_NODE_ORACLES_OUTCOME"],
+    ["build-cli", "BAMTS_QUALITY_BUILD_CLI_OUTCOME"],
+  ]) {
+    if (env[outcomeName] !== "failure") continue;
+    let logText = "";
+    try {
+      logText = await readFile(join(runnerTemp, `quality-${phase}.log`), "utf8");
+    } catch {
+      logText = "";
+    }
+    const failure = classifyPhaseFailure(phase, logText, 1);
+    execFileSync(recorder, [failure.phase, failure.status], { cwd: repoRoot, stdio: "inherit" });
+  }
 }
 
 export function summarizeDiskTelemetry(tsvText) {
@@ -124,10 +143,35 @@ test("Quality storage telemetry distinguishes storage exhaustion from test failu
   assert.match(constrainedSummary.markdown, /pinned-node-oracles:enospc \(storage-error\)/);
 });
 
+
+test("failed Quality phases are recorded with their log-derived failure kind", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bamts-quality-phases-"));
+  const recorder = join(dir, "record");
+  const rowsPath = join(dir, "rows.tsv");
+  await writeFile(
+    recorder,
+    `#!/usr/bin/env node
+require("node:fs").appendFileSync(${JSON.stringify(rowsPath)}, process.argv.slice(2).join("\\t") + "\\n");
+`,
+  );
+  await chmod(recorder, 0o755);
+  await writeFile(join(dir, "quality-cargo-test-workspace.log"), "error: No space left on device (os error 28)\n");
+  await recordFailedQualityPhases(recorder, dir, {
+    BAMTS_QUALITY_TEST_WORKSPACE_OUTCOME: "failure",
+    BAMTS_QUALITY_PINNED_NODE_ORACLES_OUTCOME: "success",
+    BAMTS_QUALITY_BUILD_CLI_OUTCOME: "failure",
+  });
+  assert.equal(
+    await readFile(rowsPath, "utf8"),
+    "cargo-test-workspace:enospc\tstorage-error\nbuild-cli:failed\ttest-or-build-error\n",
+  );
+});
+
 test("Quality storage pruning preserves built CLI binary and publishes telemetry when active", async () => {
   const runnerTemp = process.env.RUNNER_TEMP;
   const recorder = runnerTemp ? join(runnerTemp, "quality-record-disk.sh") : "";
   if (recorder && existsSync(recorder)) {
+    await recordFailedQualityPhases(recorder, runnerTemp);
     execFileSync(recorder, ["post-pinned-oracles", "ok"], { cwd: repoRoot, stdio: "inherit" });
     const depsDir = join(repoRoot, "target/debug/deps");
     if (existsSync(depsDir)) {

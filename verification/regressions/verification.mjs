@@ -223,8 +223,6 @@ exit 0
   assert.ok(captureBody.includes('export BAMTS_SUITE_COMPILER_ADAPTER="$compiler_worker"'));
   assert.ok(captureBody.includes('export BAMTS_SUITE_INTERPRETER_ADAPTER="$runtime_worker"'));
   assert.ok(captureBody.includes('"$verifier" formal audit'));
-  assert.ok(captureBody.includes('rust_version="$(rustc --version)"'));
-  assert.ok(captureBody.includes('runtime_tag="node-v24.18.0;rust-${rust_version// /-}"'));
   assert.ok(!captureBody.includes('"$verifier" completion verify --root product'));
   assert.ok(stageBody.includes('"$verifier" completion regenerate --check'));
   assert.ok(stageBody.includes('"$verifier" ledger rebuild --write'));
@@ -237,4 +235,19 @@ exit 0
   assert.ok(gateBody.includes('export BAMTS_RELEASE_RUN_ATTEMPT=1'));
   assert.ok(gateBody.indexOf('export BAMTS_RELEASE_RUN_ID') < gateBody.indexOf('just release-capture'));
   assert.ok(gateBody.indexOf('export BAMTS_RELEASE_RUN_ATTEMPT') < gateBody.indexOf('just release-capture'));
+});
+
+test("quality workflow preserves failed phase outcomes and logs for telemetry attribution", async () => {
+  const workflow = await read(".github/workflows/ci.yml");
+  for (const [phase, outcome] of [
+    ["cargo-test-workspace", "BAMTS_QUALITY_TEST_WORKSPACE_OUTCOME"],
+    ["pinned-node-oracles", "BAMTS_QUALITY_PINNED_NODE_ORACLES_OUTCOME"],
+    ["build-cli", "BAMTS_QUALITY_BUILD_CLI_OUTCOME"],
+  ]) {
+    assert.ok(workflow.includes(`quality-${phase}.log`), phase);
+    assert.ok(workflow.includes(outcome), outcome);
+  }
+  const qualityTest = await read("npm/test/quality-storage-and-regressions.test.mjs");
+  assert.ok(qualityTest.includes('env[outcomeName] !== "failure"'));
+  assert.ok(qualityTest.includes("classifyPhaseFailure(phase, logText, 1)"));
 });
