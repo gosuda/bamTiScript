@@ -335,6 +335,13 @@ fn check_text_with(
     )
 }
 
+fn check_text_no_implicit_any(text: &str) -> Recovered<super::ProgramSemanticModel> {
+    check_text_with(
+        text,
+        ProgramCheckOptions::standard().with_no_implicit_any(true),
+    )
+}
+
 fn checker_codes_of(checked: &Recovered<super::ProgramSemanticModel>) -> Vec<String> {
     checked
         .diagnostics()
@@ -1854,19 +1861,36 @@ fn ts_ignore_never_reports_an_unused_directive() {
 }
 #[test]
 fn dynamic_index_access_requires_an_index_signature() {
-    let result = check_text(
+    let result = check_text_no_implicit_any(
         "const key: string = 'x';\n\
              globalThis[key];\n\
              class Container { read(name: string) { return this[name]; } }\n\
              const loose = JSON.parse('{}');\n\
              loose[key];",
     );
-    assert_eq!(checker_codes(&result), ["BAMTS-C064", "BAMTS-C064"]);
+    assert_eq!(checker_codes_of(&result), ["BAMTS-C064", "BAMTS-C064"]);
+}
+
+#[test]
+fn dynamic_index_access_is_permissive_without_no_implicit_any() {
+    let source = "function key() { return 'p'; }\n\
+             const object = { get p() { return 1; }, set p(value: any) {} };\n\
+             object[key()] ??= 2;";
+    assert!(
+        checker_codes_of(&check_text_with(source, ProgramCheckOptions::standard(),)).is_empty()
+    );
+    assert_eq!(
+        checker_codes_of(&check_text_with(
+            source,
+            ProgramCheckOptions::standard().with_no_implicit_any(true),
+        )),
+        [super::INVALID_INDEXED_ACCESS_KEY.as_str()]
+    );
 }
 
 #[test]
 fn expect_error_consumes_dynamic_index_diagnostics() {
-    let result = check_text(
+    let result = check_text_no_implicit_any(
         "const key: string = 'x';\n\
              // @ts-expect-error\n\
              globalThis[key];\n\
@@ -1877,12 +1901,12 @@ fn expect_error_consumes_dynamic_index_diagnostics() {
                  }\n\
              }",
     );
-    assert!(checker_codes(&result).is_empty());
+    assert!(checker_codes_of(&result).is_empty());
 }
 
 #[test]
 fn unconstrained_index_keys_require_an_index_signature() {
-    let result = check_text(
+    let result = check_text_no_implicit_any(
         "const key = JSON.parse('\"x\"');\n\
              const closed: { x: number } = { x: 1 };\n\
              const indexed: { [name: string]: number } = { x: 1 };\n\
@@ -1891,7 +1915,7 @@ fn unconstrained_index_keys_require_an_index_signature() {
              indexed[key];\n\
              if (key !== '' && indexed[key]) {}",
     );
-    assert_eq!(checker_codes(&result), ["BAMTS-C064", "BAMTS-C064"]);
+    assert_eq!(checker_codes_of(&result), ["BAMTS-C064", "BAMTS-C064"]);
 }
 
 #[test]
@@ -1921,12 +1945,12 @@ fn alias_named_literal_union_keys_use_string_index_signatures() {
 
 #[test]
 fn dynamic_index_access_rejects_partially_indexable_unions() {
-    let result = check_text(
+    let result = check_text_no_implicit_any(
         "declare const key: string;\n\
              declare const mixed: { x: number } | { [name: string]: number };\n\
              mixed[key];",
     );
-    assert_eq!(checker_codes(&result), ["BAMTS-C064"]);
+    assert_eq!(checker_codes_of(&result), ["BAMTS-C064"]);
 }
 
 #[test]
@@ -1975,11 +1999,16 @@ fn optional_chain_continuations_still_reject_unknown_keys() {
              box?.items[prop];\n\
              box?.record[prop];";
     assert_eq!(
-        checker_codes(&check_text(source)),
+        checker_codes_of(&check_text_no_implicit_any(source)),
         ["BAMTS-C064", "BAMTS-C064"]
     );
     assert_eq!(
-        checker_codes_strict_null(source),
+        checker_codes_of(&check_text_with(
+            source,
+            ProgramCheckOptions::standard()
+                .with_strict_null_checks(true)
+                .with_no_implicit_any(true),
+        )),
         ["BAMTS-C064", "BAMTS-C064"]
     );
 }
@@ -2006,12 +2035,12 @@ fn control_flow_expressions_are_type_checked() {
         "throw closed[key];",
     ];
     for statement in sources {
-        let result = check_text(&format!(
+        let result = check_text_no_implicit_any(&format!(
             "declare const key: string;\
                  declare const closed: {{ x: number }};\
                  {statement}"
         ));
-        assert_eq!(checker_codes(&result), ["BAMTS-C064"], "{statement}");
+        assert_eq!(checker_codes_of(&result), ["BAMTS-C064"], "{statement}");
     }
 }
 
@@ -8489,12 +8518,12 @@ fn for_in_key_indexes_the_correlated_generic_object() {
 
 #[test]
 fn arbitrary_string_does_not_index_a_generic_object() {
-    let result = check_text(
+    let result = check_text_no_implicit_any(
         "function value<T extends object>(obj: T, key: string) {\
                  return obj[key];\
              }",
     );
-    assert_eq!(checker_codes(&result), ["BAMTS-C064"]);
+    assert_eq!(checker_codes_of(&result), ["BAMTS-C064"]);
 }
 
 #[test]
@@ -8526,13 +8555,13 @@ fn logical_right_operand_uses_left_truthiness_facts() {
         valid.diagnostics()
     );
 
-    let invalid = check_text(
+    let invalid = check_text_no_implicit_any(
         "declare const node: { values?: { fixed: number } } | undefined;\
              declare const key: string;\
              if (node && node.values) { node.values[key]; }",
     );
     assert_eq!(
-        checker_codes(&invalid),
+        checker_codes_of(&invalid),
         [super::INVALID_INDEXED_ACCESS_KEY.as_str()]
     );
 }
@@ -8753,13 +8782,13 @@ fn constrained_generic_objects_use_their_index_signatures() {
         accepted.diagnostics()
     );
 
-    let rejected = check_text(
+    let rejected = check_text_no_implicit_any(
         "function read<Shape extends { x: number }>(shape: Shape, key: string): void {\
                shape[key];\
              }",
     );
     assert_eq!(
-        checker_codes(&rejected),
+        checker_codes_of(&rejected),
         [super::INVALID_INDEXED_ACCESS_KEY.as_str()]
     );
 }
@@ -8778,14 +8807,14 @@ fn generic_record_spread_retains_its_index_signature() {
         valid.diagnostics()
     );
 
-    let invalid = check_text(
+    let invalid = check_text_no_implicit_any(
         "function copy<T extends { fixed: number }>(value: T, key: string): void {\
                  const spread = { ...value };\
                  spread[key];\
              }",
     );
     assert_eq!(
-        checker_codes(&invalid),
+        checker_codes_of(&invalid),
         [super::INVALID_INDEXED_ACCESS_KEY.as_str()]
     );
 }
@@ -12091,13 +12120,13 @@ fn guarded_optional_record_property_narrows_in_truthy_branch() {
 
 #[test]
 fn unguarded_optional_record_indexed_access_is_rejected() {
-    let result = check_text(
+    let result = check_text_no_implicit_any(
         "declare const n: { methods?: Record<string, string[]> };\
              const m: string = '';\
              const arr: string[] = n.methods[m];",
     );
     assert_eq!(
-        checker_codes(&result),
+        checker_codes_of(&result),
         [super::INVALID_INDEXED_ACCESS_KEY.as_str()]
     );
 }
