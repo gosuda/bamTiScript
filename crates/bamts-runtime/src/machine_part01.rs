@@ -167,6 +167,8 @@ impl<'a, H: Host> Machine<'a, H> {
             pending_generator_resume: None,
             async_boundaries: Vec::new(),
             pending_async_suspend: None,
+            exiting: false,
+            next_tick_queue: VecDeque::new(),
             microtasks: VecDeque::new(),
             async_waiters: BTreeMap::new(),
             next_async_waiter: 0,
@@ -231,15 +233,48 @@ impl<'a, H: Host> Machine<'a, H> {
     /// evaluation. Callbacks may mutate globals and append host output, but
     /// the returned value and entry register snapshot stay those of the
     /// synchronous evaluation.
+    pub(crate) fn exited_execution(&self) -> Execution {
+        Execution {
+            outcome: ExecutionOutcome {
+                stdout: Vec::new(),
+                exit_code: self.host.exit_code().unwrap_or(0),
+            },
+            value: Value::UNDEFINED,
+            link: Value::UNDEFINED,
+            entry_registers: Vec::new(),
+        }
+    }
+
     pub fn run(mut self) -> Result<Execution, RuntimeError> {
         let execution = match self.evaluate() {
             Ok(execution) => execution,
+            Err(error) if self.exiting && matches!(error.kind, RuntimeErrorKind::Cancelled) => {
+                return Ok(self.exited_execution());
+            }
             Err(mut error) => {
                 self.enrich_uncaught_throw(&mut error);
                 return Err(error);
             }
         };
+        if self.exiting {
+            return Ok(Execution {
+                outcome: ExecutionOutcome {
+                    stdout: execution.outcome.stdout,
+                    exit_code: self.host.exit_code().unwrap_or(execution.outcome.exit_code),
+                },
+                ..execution
+            });
+        }
         if let Err(mut error) = self.run_to_quiescence() {
+            if self.exiting && matches!(error.kind, RuntimeErrorKind::Cancelled) {
+                return Ok(Execution {
+                    outcome: ExecutionOutcome {
+                        stdout: execution.outcome.stdout,
+                        exit_code: self.host.exit_code().unwrap_or(execution.outcome.exit_code),
+                    },
+                    ..execution
+                });
+            }
             self.enrich_uncaught_throw(&mut error);
             return Err(error);
         }
@@ -858,6 +893,43 @@ impl<'a, H: Host> Machine<'a, H> {
         let result = (|| {
             let mut report = MicrotaskDrain::default();
             loop {
+                if self.next_tick_queue.front().is_some() {
+                    self.consume_fuel(1)
+                        .map_err(|kind| self.checkpoint_error(kind))?;
+                    self.collect_if_pending();
+                    let (callback, arguments, context) = self
+                        .next_tick_queue
+                        .pop_front()
+                        .expect("the queued nextTick callback remains present after fuel charging");
+                    report.executed = report.executed.saturating_add(1);
+                    let mut roots = Vec::with_capacity(arguments.len().saturating_add(2));
+                    roots.push(callback);
+                    roots.extend_from_slice(&arguments);
+                    if let Some(ctx) = context {
+                        roots.push(ctx);
+                    }
+                    let mark = self.hold_temporaries(&roots);
+                    let tick_result = self.with_active_context(context, |machine| {
+                        machine.execute_next_tick_callback(callback, &arguments)
+                    });
+                    self.release_temporaries(mark);
+                    self.clear_kept_alive_for_job();
+                    let Some(exception) =
+                        tick_result.map_err(|kind| self.checkpoint_error(kind))?
+                    else {
+                        continue;
+                    };
+                    report.uncaught.try_reserve(1).map_err(|_| {
+                        self.checkpoint_error(RuntimeErrorKind::HeapByteLimitExceeded {
+                            limit: self.limits.max_heap_bytes,
+                        })
+                    })?;
+                    report.uncaught.push(exception);
+                    if exception_policy == MicrotaskExceptionPolicy::StopAtFirst {
+                        break;
+                    }
+                    continue;
+                }
                 self.schedule_finalization_cleanup_jobs()
                     .map_err(|kind| self.checkpoint_error(kind))?;
                 if self.microtasks.front().is_none() {
@@ -968,6 +1040,26 @@ impl<'a, H: Host> Machine<'a, H> {
         let result = operation(self);
         self.context_global = previous;
         result
+    }
+
+    pub(super) fn execute_next_tick_callback(
+        &mut self,
+        callback: Value,
+        arguments: &[Value],
+    ) -> Result<Option<CallbackException>, RuntimeErrorKind> {
+        match self.call_value(callback, Value::UNDEFINED, arguments) {
+            Ok(_) => Ok(None),
+            Err(EvalFailure::Runtime(kind)) => Err(kind),
+            Err(failure) => {
+                let (value, origin) =
+                    self.promise_rejection_value(failure)
+                        .map_err(|failure| match failure {
+                            EvalFailure::Runtime(kind) => kind,
+                            _ => RuntimeErrorKind::InvalidValue { value: callback },
+                        })?;
+                Ok(Some(CallbackException { value, origin }))
+            }
+        }
     }
 
     pub(super) fn execute_callback_microtask(

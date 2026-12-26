@@ -246,6 +246,10 @@ pub trait Host {
         None
     }
 
+    fn env_keys(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn set_env(&mut self, _name: &str, _value: &str) {}
 
     fn delete_env(&mut self, _name: &str) -> bool {
@@ -2486,6 +2490,8 @@ pub struct Machine<'a, H: Host> {
     pending_generator_resume: Option<GeneratorResume>,
     async_boundaries: Vec<usize>,
     pending_async_suspend: Option<(Value, SuspendedActivation)>,
+    pub(crate) exiting: bool,
+    pub(crate) next_tick_queue: VecDeque<(Value, Vec<Value>, Option<Value>)>,
     microtasks: VecDeque<QueuedMicrotask>,
     /// Every pending `Atomics.waitAsync`, by the id in its `Waiter::Async`.
     async_waiters: BTreeMap<u64, intrinsics::builtins::atomics::AsyncWaiter>,
