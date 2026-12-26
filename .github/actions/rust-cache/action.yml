@@ -16,3 +16,52 @@ runs:
         cache-bin: false
         cache-on-failure: true
         save-if: ${{ github.event_name != 'merge_group' }}
+
+    - name: Initialize Quality storage telemetry and debug budget
+      if: ${{ runner.os == 'Linux' && github.job == 'quality' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        {
+          echo "CARGO_INCREMENTAL=0"
+          echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only"
+          echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only"
+        } >> "$GITHUB_ENV"
+        cat <<'EOF' > "$RUNNER_TEMP/quality-record-disk.sh"
+        #!/usr/bin/env bash
+        set -euo pipefail
+        phase="$1"
+        status="${2:-ok}"
+        avail_bytes="$(df -PB1 . | awk 'NR==2 {print $4}')"
+        used_bytes="$(df -PB1 . | awk 'NR==2 {print $3}')"
+        avail_inodes="$(df -Pi . | awk 'NR==2 {print $4}')"
+        target_bytes=0
+        if [[ -d target ]]; then
+          target_bytes="$(du -sb target 2>/dev/null | awk '{print $1}' || echo 0)"
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$phase" "$status" "$used_bytes" "$avail_bytes" "$avail_inodes" "$target_bytes" >> "$RUNNER_TEMP/quality-disk.tsv"
+        printf '[disk:%s:%s] free_bytes=%s free_inodes=%s target_bytes=%s\n' "$phase" "$status" "$avail_bytes" "$avail_inodes" "$target_bytes"
+        EOF
+        chmod +x "$RUNNER_TEMP/quality-record-disk.sh"
+        cache_state="cold-cache"
+        if [[ -d target/debug || -d target/release ]]; then
+          cache_state="restored-cache"
+        fi
+        "$RUNNER_TEMP/quality-record-disk.sh" "post-rust-cache:${cache_state}" "ok"
+
+    - name: Provision AArch64 Test262 authority and canonical runtime worker
+      if: ${{ runner.os == 'Linux' && runner.arch == 'ARM64' && github.workflow == 'Nightly' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build --locked -p bamts-verification --bin bamts-verification --bin runtime_lane_worker
+        install -D -m 755 target/debug/bamts-verification target/receipt-tools/bamts-verification
+        install -D -m 755 target/debug/runtime_lane_worker target/receipt-tools/runtime_lane_worker
+        target/receipt-tools/bamts-verification source fetch test262 --dest target/authority/test262
+        test -x target/receipt-tools/runtime_lane_worker
+        test -f target/authority/test262/.bamti-source.json
+        {
+          echo "BAMTS_SUITE_INTERPRETER_ADAPTER=$GITHUB_WORKSPACE/target/receipt-tools/runtime_lane_worker"
+          echo "BAMTS_SUITE_JIT_ADAPTER=$GITHUB_WORKSPACE/target/receipt-tools/runtime_lane_worker"
+          echo "BAMTS_SUITE_AOT_ADAPTER=$GITHUB_WORKSPACE/target/receipt-tools/runtime_lane_worker"
+        } >> "$GITHUB_ENV"
