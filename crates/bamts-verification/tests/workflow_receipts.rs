@@ -281,12 +281,12 @@ fn test262_clean_runner_executes_merges_and_rejects_missing_authority_or_adapter
 
     let sources = b"[[source]]\n";
     let source_ledger = schema::sha256_hex(sources);
-    let case_id = "test262/test/language/smoke.js#default#completion";
+    let case_id = "test262/test262/test/language/smoke.js#default#runtime";
     let sorted = vec![case_id.to_owned()];
     let id_digest = schema::identifiers_sha256(&sorted);
     let hex3 = "3".repeat(64);
     let manifest = format!(
-        "{{\"schema\": \"bamti-verification-manifest/v1\", \"source_ledger_sha256\": \"{source_ledger}\",          \"catalogs\": [{{\"extractor\": {{}}, \"id\": \"test262\",          \"identifier_count\": 1, \"identifiers\": [\"{case_id}\"],          \"identifiers_sha256\": \"{id_digest}\",          \"source\": {{\"pin\": \"p\", \"url\": \"u\", \"digest_algorithm\": \"sha256\",          \"digest\": \"{hex3}\"}}}}]}}"
+        "{{\"schema\": \"bamti.verification-manifest/v1\", \"source_ledger_sha256\": \"{source_ledger}\",          \"catalogs\": [{{\"extractor\": {{\"exclude\": \"*_FIXTURE*.js\",          \"identity\": \"authority/runner/case#configuration#observable\",          \"include\": [\"test/built-ins/**/*.js\", \"test/intl402/**/*.js\", \"test/language/**/*.js\", \"test/staging/**/*.js\"],          \"kind\": \"test262-logical-cell/v1\", \"source_root\": \"target/authority/test262\"}},          \"id\": \"test262\", \"identifier_count\": 1, \"identifiers\": [\"{case_id}\"],          \"identifiers_sha256\": \"{id_digest}\",          \"source\": {{\"pin\": \"p\", \"url\": \"u\", \"digest_algorithm\": \"sha256\",          \"digest\": \"{hex3}\"}}}}]}}"
     );
     let write_rel = |rel: &str, bytes: &[u8]| {
         let target = ws.0.join(rel);
@@ -349,7 +349,7 @@ fn test262_clean_runner_executes_merges_and_rejects_missing_authority_or_adapter
             "--runner",
             "interpreter",
             "--platform",
-            platform,
+            &platform,
             "--workflow",
             ".github/workflows/nightly.yml",
             "--run-id",
@@ -420,7 +420,7 @@ fn test262_clean_runner_executes_merges_and_rejects_missing_authority_or_adapter
             "--runner",
             "interpreter",
             "--platform",
-            platform,
+            &platform,
             "--workflow",
             ".github/workflows/nightly.yml",
             "--run-id",
@@ -438,7 +438,11 @@ fn test262_clean_runner_executes_merges_and_rejects_missing_authority_or_adapter
         ])
         .output()
         .expect("run missing adapter");
-    assert!(missing_adapter.status.success());
+    assert!(
+        missing_adapter.status.success(),
+        "missing adapter run failed: {}",
+        String::from_utf8_lossy(&missing_adapter.stderr)
+    );
     let mut reader = EvidenceReader::open(&missing_adapter_receipt).expect("open receipt");
     let row = reader.next_row().expect("read row").expect("one row");
     assert_eq!(row.state(), TerminalState::BlockingFail);
@@ -474,7 +478,7 @@ fn test262_clean_runner_executes_merges_and_rejects_missing_authority_or_adapter
                 "--runner",
                 backend,
                 "--platform",
-                platform,
+                &platform,
                 "--workflow",
                 ".github/workflows/nightly.yml",
                 "--run-id",
