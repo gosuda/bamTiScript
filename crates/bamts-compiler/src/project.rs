@@ -1254,7 +1254,7 @@ impl CompilerOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectConfig {
     path: PathBuf,
-    extends: Option<Arc<str>>,
+    extends: Arc<[Arc<str>]>,
     files: Arc<[PathBuf]>,
     include: Arc<[Arc<str>]>,
     exclude: Arc<[Arc<str>]>,
@@ -1287,7 +1287,7 @@ impl ProjectConfig {
         let directory = path
             .parent()
             .ok_or_else(|| PathError::PathHasNoParent { path: path.clone() })?;
-        let extends = optional_string(&raw, "extends")?;
+        let extends = extends_list(&raw)?;
         let files = path_list(root, directory, &raw, "files")?;
         let include = string_list(&raw, "include")?;
         let exclude = string_list(&raw, "exclude")?;
@@ -1387,8 +1387,8 @@ impl ProjectConfig {
     }
 
     #[must_use]
-    pub fn extends(&self) -> Option<&str> {
-        self.extends.as_deref()
+    pub fn extends(&self) -> &[Arc<str>] {
+        &self.extends
     }
 
     #[must_use]
@@ -1552,16 +1552,34 @@ fn string_list(object: &JsonObject, key: &'static str) -> Result<Arc<[Arc<str>]>
     let Some(value) = object.get(key) else {
         return Ok(Arc::from([]));
     };
+    string_array_value(value, key, "an array of strings")
+}
+
+fn extends_list(object: &JsonObject) -> Result<Arc<[Arc<str>]>, ConfigError> {
+    let Some(value) = object.get("extends") else {
+        return Ok(Arc::from([]));
+    };
+    if let Some(specifier) = value.as_str() {
+        return Ok(Arc::from(vec![Arc::<str>::from(specifier)]));
+    }
+    string_array_value(value, "extends", "a string or an array of strings")
+}
+
+fn string_array_value(
+    value: &JsonValue,
+    key: &'static str,
+    expected: &'static str,
+) -> Result<Arc<[Arc<str>]>, ConfigError> {
     let values = value
         .as_array()
-        .ok_or_else(|| invalid_field(key, "an array of strings"))?;
+        .ok_or_else(|| invalid_field(key, expected))?;
     values
         .iter()
         .map(|value| {
             value
                 .as_str()
                 .map(Arc::from)
-                .ok_or_else(|| invalid_field(key, "an array of strings"))
+                .ok_or_else(|| invalid_field(key, expected))
         })
         .collect::<Result<Vec<_>, _>>()
         .map(Arc::from)
@@ -3135,6 +3153,23 @@ mod tests {
                 .expect("bare typings entry"),
             abs("/workspace/corpus/projects/mitt/index.d.ts")
         );
+    }
+
+    #[test]
+    fn extends_array_is_valid_project_metadata() {
+        let root = ProjectRoot::new(abs("/workspace")).expect("valid root");
+        let config = ProjectConfig::parse(
+            &root,
+            abs("/workspace/tsconfig.json"),
+            r#"{"extends":["./a.json","./b.json"]}"#,
+        )
+        .expect("extends arrays are valid tsconfig metadata");
+        let extends = config
+            .extends()
+            .iter()
+            .map(|value| &**value)
+            .collect::<Vec<_>>();
+        assert_eq!(extends, ["./a.json", "./b.json"]);
     }
 
     // ── F13: tsconfig field validation accepts TypeScript-coerced forms ──
