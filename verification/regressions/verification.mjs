@@ -207,4 +207,10 @@ test("release-capture and release-stage bind one verifier, attempt, and complete
   assert.ok(captureBody.includes('runtime_tag="node-v24.18.0;rust-${rust_version// /-}"'));
   assert.ok(captureBody.includes('"$verifier" ledger rebuild --write'));
   assert.ok(captureBody.includes('"$verifier" completion verify --root product'));
+
+  const gateBody = justfile.match(/^release-gate [^\n]+:\n((?:    [^\n]*\n)+)/m)[1];
+  assert.ok(gateBody.includes('export BAMTS_RELEASE_RUN_ID="local-'));
+  assert.ok(gateBody.includes('export BAMTS_RELEASE_RUN_ATTEMPT=1'));
+  assert.ok(gateBody.indexOf('export BAMTS_RELEASE_RUN_ID') < gateBody.indexOf('just release-capture'));
+  assert.ok(gateBody.indexOf('export BAMTS_RELEASE_RUN_ATTEMPT') < gateBody.indexOf('just release-capture'));
 });

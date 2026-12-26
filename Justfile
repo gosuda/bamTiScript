@@ -163,6 +163,14 @@ nightly: ci ci-accounting ci-formal
 # resolves the harness, the receipt names the worker, and every row is
 # rejected as a stale candidate binding.
 release-gate shards="32" jobs="10":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "${BAMTS_RELEASE_RUN_ID:-}" ]]; then
+        export BAMTS_RELEASE_RUN_ID="local-$(date +%Y%m%d%H%M%S)-$$"
+    fi
+    if [[ -z "${BAMTS_RELEASE_RUN_ATTEMPT:-}" ]]; then
+        export BAMTS_RELEASE_RUN_ATTEMPT=1
+    fi
     just ci
     just release-capture {{shards}} {{jobs}}
 
