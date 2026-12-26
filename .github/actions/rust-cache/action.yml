@@ -1,32 +1,39 @@
 name: Cache Rust dependencies
-description: Cache Cargo dependencies without authority snapshots or receipt artifacts.
+description: Restore and save Cargo registry and target build cache
 
 runs:
   using: composite
   steps:
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+    - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
       with:
-        prefix-key: v1-rust-${{ github.ref }}
-        # Cleanup removes workspace crates, but leaves empty authority directories.
-        # Cache only Cargo profiles so source fetch always sees a fresh destination.
-        cache-targets: false
-        cache-directories: |
-          target/debug
-          target/release
+        cache-all-crates: true
         cache-bin: false
         cache-on-failure: true
         save-if: ${{ github.event_name != 'merge_group' }}
+
+    - name: Reconcile restored cache across profile transitions
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ -d target && ! -f target/.debug-line-tables-v1 ]]; then
+          rm -rf \
+            target/debug/deps/libbamts_node-* \
+            target/debug/deps/libbamts_runtime-*.a \
+            target/debug/.fingerprint/bamts-node-* \
+            target/debug/.fingerprint/bamts-cli-* \
+            target/debug/build/bamts-cli-*
+          mkdir -p target
+          touch target/.debug-line-tables-v1
+        elif [[ -d target ]]; then
+          touch target/.debug-line-tables-v1
+        fi
 
     - name: Initialize Quality storage telemetry and debug budget
       if: ${{ runner.os == 'Linux' && github.job == 'quality' }}
       shell: bash
       run: |
         set -euo pipefail
-        {
-          echo "CARGO_INCREMENTAL=0"
-          echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only"
-          echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only"
-        } >> "$GITHUB_ENV"
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
         cat <<'EOF' > "$RUNNER_TEMP/quality-record-disk.sh"
         #!/usr/bin/env bash
         set -euo pipefail
