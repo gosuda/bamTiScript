@@ -728,7 +728,7 @@ mod tests {
         let no_microcode = "model name\t: Intel(R) Xeon(R)\ncpu cores\t: 4\n";
         assert_eq!(
             cpu_identity(no_microcode, unreached).unwrap(),
-            ("Intel(R) Xeon(R)".to_owned(), 1, 4, UNAVAILABLE.to_owned(),)
+            ("Intel(R) Xeon(R)".to_owned(), 1, 4, UNAVAILABLE.to_owned())
         );
         assert!(
             cpu_identity("", unreached)

@@ -26,3 +26,10 @@ runs:
         tar -xzf "$archive" -C "$evaluator_dir" quint_evaluator
         chmod +x "$evaluator_dir/quint_evaluator"
         printf 'QUINT_HOME=%s\n' "$quint_home" >> "$GITHUB_ENV"
+    - name: Record pre-workspace-test Quality storage
+      if: ${{ runner.os == 'Linux' && github.job == 'quality' }}
+      shell: bash
+      run: |
+        if [[ -x "${RUNNER_TEMP:-}/quality-record-disk.sh" ]]; then
+          "$RUNNER_TEMP/quality-record-disk.sh" "pre-workspace-tests" "ok"
+        fi

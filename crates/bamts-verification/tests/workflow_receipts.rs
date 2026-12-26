@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, path::PathBuf, process::Command};
+
+use bamts_verification::{
+    evidence::{EvidenceReader, TerminalState},
+    schema,
+};
 
 fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -15,6 +20,16 @@ fn workflow(name: &str) -> String {
 
 #[test]
 fn compiler_receipt_jobs_use_pinned_authority_and_shared_tools() {
+    if let Some(runner_temp) = std::env::var_os("RUNNER_TEMP") {
+        let recorder = PathBuf::from(runner_temp).join("quality-record-disk.sh");
+        if recorder.is_file() {
+            let _ = Command::new(recorder)
+                .args(["during-workspace-tests", "ok"])
+                .current_dir(repository_root())
+                .status();
+        }
+    }
+
     const TOOLS_ARTIFACT: &str =
         "compiler-receipt-tools-${{ github.run_id }}-${{ github.run_attempt }}";
     #[derive(serde::Deserialize)]
@@ -178,5 +193,351 @@ fn workers_cannot_mint_pass_or_upload_logs_as_receipts() {
                 assert!(!line.ends_with(".log"));
             }
         }
+    }
+}
+
+#[test]
+fn aarch64_runtime_receipt_jobs_provision_test262_and_runtime_adapters() {
+    #[derive(serde::Deserialize)]
+    struct Workflow {
+        jobs: BTreeMap<String, Job>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Job {
+        #[serde(default)]
+        steps: Vec<Step>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Step {
+        #[serde(default)]
+        run: String,
+        #[serde(default)]
+        uses: String,
+    }
+
+    let parsed: Workflow = serde_saphyr::from_str(&workflow("nightly.yml"))
+        .unwrap_or_else(|error| panic!("cannot parse nightly.yml: {error}"));
+    for job_name in ["report-aarch64", "report-aarch64-accounting"] {
+        let job = parsed.jobs.get(job_name).expect(job_name);
+        let execution = job
+            .steps
+            .iter()
+            .position(|step| {
+                step.run.contains("--catalog test262")
+                    && (step.run.contains("suite run") || step.run.contains("suite merge"))
+            })
+            .unwrap_or_else(|| panic!("nightly.yml:{job_name} missing test262 suite step"));
+        assert!(
+            job.steps[..execution]
+                .iter()
+                .any(|step| step.uses == "./.github/actions/rust-cache"),
+            "nightly.yml:{job_name} must invoke ./.github/actions/rust-cache before test262 execution"
+        );
+    }
+
+    let rust_cache_action =
+        fs::read_to_string(repository_root().join(".github/actions/rust-cache/action.yml"))
+            .expect("read .github/actions/rust-cache/action.yml");
+    for required in [
+        "runner.arch == 'ARM64' && github.workflow == 'Nightly'",
+        "--bin bamts-verification --bin runtime_lane_worker",
+        "source fetch test262 --dest target/authority/test262",
+        "test -x target/receipt-tools/runtime_lane_worker",
+        "test -f target/authority/test262/.bamti-source.json",
+        "BAMTS_SUITE_INTERPRETER_ADAPTER=$GITHUB_WORKSPACE/target/receipt-tools/runtime_lane_worker",
+        "BAMTS_SUITE_JIT_ADAPTER=$GITHUB_WORKSPACE/target/receipt-tools/runtime_lane_worker",
+        "BAMTS_SUITE_AOT_ADAPTER=$GITHUB_WORKSPACE/target/receipt-tools/runtime_lane_worker",
+    ] {
+        assert!(
+            rust_cache_action.contains(required),
+            "rust-cache composite action omits `{required}`"
+        );
+    }
+}
+
+struct TempWorkspace(PathBuf);
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn test262_clean_runner_executes_merges_and_rejects_missing_authority_or_adapter() {
+    let verifier = env!("CARGO_BIN_EXE_bamts-verification");
+    let worker = env!("CARGO_BIN_EXE_runtime_lane_worker");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let ws = TempWorkspace(std::env::temp_dir().join(format!(
+        "bamts-aarch64-test262-gate-{}-{nanos}",
+        std::process::id()
+    )));
+    fs::create_dir_all(&ws.0).expect("create scratch workspace");
+
+    let sources = b"[[source]]\n";
+    let source_ledger = schema::sha256_hex(sources);
+    let case_id = "test262/test262/test/language/smoke.js#default#runtime";
+    let sorted = vec![case_id.to_owned()];
+    let id_digest = schema::identifiers_sha256(&sorted);
+    let hex3 = "3".repeat(64);
+    let manifest = format!(
+        "{{\"schema\": \"bamti.verification-manifest/v1\", \"source_ledger_sha256\": \"{source_ledger}\",          \"catalogs\": [{{\"extractor\": {{\"exclude\": \"*_FIXTURE*.js\",          \"identity\": \"authority/runner/case#configuration#observable\",          \"include\": [\"test/built-ins/**/*.js\", \"test/intl402/**/*.js\", \"test/language/**/*.js\", \"test/staging/**/*.js\"],          \"kind\": \"test262-logical-cell/v1\", \"source_root\": \"target/authority/test262\"}},          \"id\": \"test262\", \"identifier_count\": 1, \"identifiers\": [\"{case_id}\"],          \"identifiers_sha256\": \"{id_digest}\",          \"source\": {{\"pin\": \"p\", \"url\": \"u\", \"digest_algorithm\": \"sha256\",          \"digest\": \"{hex3}\"}}}}]}}"
+    );
+    let write_rel = |rel: &str, bytes: &[u8]| {
+        let target = ws.0.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(&target, bytes).expect("write");
+    };
+    write_rel("vendor/sources.toml", sources);
+    write_rel("verification/manifest.lock.json", manifest.as_bytes());
+    write_rel(
+        "rust-toolchain.toml",
+        b"[toolchain]\nchannel = \"1.97.1\"\n",
+    );
+    write_rel(".gitignore", b"target/\nverification/evidence/\n*.jsonl\n");
+
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&ws.0)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=bamts-test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let sha_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&ws.0)
+        .output()
+        .expect("rev-parse");
+    let sha = String::from_utf8(sha_out.stdout).unwrap().trim().to_owned();
+    let platform = bamts_platform::host_triple();
+
+    // 1. Missing Test262 authority fails closed with ToolMissing and writes no receipt.
+    let missing_auth_receipt = ws.0.join("verification/evidence/missing-auth.jsonl");
+    let missing_auth = Command::new(verifier)
+        .current_dir(&ws.0)
+        .env("BAMTS_SUITE_INTERPRETER_ADAPTER", worker)
+        .env("BAMTS_SUITE_JIT_ADAPTER", worker)
+        .env("BAMTS_SUITE_AOT_ADAPTER", worker)
+        .args([
+            "suite",
+            "run",
+            "--catalog",
+            "test262",
+            "--shard",
+            "0/1",
+            "--receipt",
+            missing_auth_receipt.to_str().unwrap(),
+            "--runner",
+            "interpreter",
+            "--platform",
+            &platform,
+            "--workflow",
+            ".github/workflows/nightly.yml",
+            "--run-id",
+            "9001",
+            "--run-attempt",
+            "2",
+            "--source-sha",
+            &sha,
+            "--job",
+            "report-aarch64",
+            "--host",
+            "ubuntu-24.04-aarch64",
+            "--runtime",
+            "node-v24.18.0;rust-1.97.1",
+        ])
+        .output()
+        .expect("run missing authority");
+    assert!(
+        !missing_auth.status.success(),
+        "missing test262 authority must fail closed"
+    );
+    assert!(
+        !missing_auth_receipt.exists(),
+        "missing authority must not record guest test rows"
+    );
+
+    // Materialize minimal pinned Test262 authority marker, harness, and test case.
+    let auth = ws.0.join("target/authority/test262");
+    fs::create_dir_all(auth.join("harness")).expect("harness dir");
+    fs::create_dir_all(auth.join("test/language")).expect("test dir");
+    fs::write(
+        auth.join(".bamti-source.json"),
+        format!("{{\"name\":\"test262\",\"tree_digest\":\"{hex3}\"}}"),
+    )
+    .expect("marker");
+    fs::write(
+        auth.join("harness/assert.js"),
+        "var assert = { sameValue: function(a, b) { if (a !== b) throw new Test262Error('mismatch'); } };\n",
+    )
+    .expect("assert.js");
+    fs::write(
+        auth.join("harness/sta.js"),
+        "function Test262Error(m) { this.message = m; }\n",
+    )
+    .expect("sta.js");
+    fs::write(
+        auth.join("test/language/smoke.js"),
+        "/*---\ndescription: clean runner smoke case\nflags: [onlyStrict]\n---*/\nassert.sameValue(2 + 2, 4);\n",
+    )
+    .expect("smoke.js");
+
+    // 2. Missing runtime adapter records BlockingFail ("has no registered adapter"), never PASS.
+    let missing_adapter_receipt = ws.0.join("verification/evidence/missing-adapter/0.jsonl");
+    let missing_adapter = Command::new(verifier)
+        .current_dir(&ws.0)
+        .env_remove("BAMTS_SUITE_INTERPRETER_ADAPTER")
+        .env_remove("BAMTS_SUITE_JIT_ADAPTER")
+        .env_remove("BAMTS_SUITE_AOT_ADAPTER")
+        .args([
+            "suite",
+            "run",
+            "--catalog",
+            "test262",
+            "--shard",
+            "0/1",
+            "--receipt",
+            missing_adapter_receipt.to_str().unwrap(),
+            "--runner",
+            "interpreter",
+            "--platform",
+            &platform,
+            "--workflow",
+            ".github/workflows/nightly.yml",
+            "--run-id",
+            "9002",
+            "--run-attempt",
+            "2",
+            "--source-sha",
+            &sha,
+            "--job",
+            "report-aarch64",
+            "--host",
+            "ubuntu-24.04-aarch64",
+            "--runtime",
+            "node-v24.18.0;rust-1.97.1",
+        ])
+        .output()
+        .expect("run missing adapter");
+    assert!(
+        missing_adapter.status.success(),
+        "missing adapter run failed: {}",
+        String::from_utf8_lossy(&missing_adapter.stderr)
+    );
+    let mut reader = EvidenceReader::open(&missing_adapter_receipt).expect("open receipt");
+    let row = reader.next_row().expect("read row").expect("one row");
+    assert_eq!(row.state(), TerminalState::BlockingFail);
+    assert!(
+        row.detail().contains("has no registered adapter"),
+        "unexpected detail: {}",
+        row.detail()
+    );
+    assert!(reader.next_row().expect("eof").is_none());
+
+    // 3. Provisioned authority + shared runtime_lane_worker: run, merge, and merge --check per mode.
+    for backend in ["interpreter", "jit", "aot"] {
+        let shard_dir = ws.0.join(format!("verification/evidence/shards-{backend}"));
+        let shard_receipt = shard_dir.join("0.jsonl");
+        let merged_receipt =
+            ws.0.join(format!("verification/evidence/merged-{backend}.jsonl"));
+
+        let run_out = Command::new(verifier)
+            .current_dir(&ws.0)
+            .env("BAMTS_SUITE_INTERPRETER_ADAPTER", worker)
+            .env("BAMTS_SUITE_JIT_ADAPTER", worker)
+            .env("BAMTS_SUITE_AOT_ADAPTER", worker)
+            .args([
+                "suite",
+                "run",
+                "--catalog",
+                "test262",
+                "--shard",
+                "0/1",
+                "--receipt",
+                shard_receipt.to_str().unwrap(),
+                "--runner",
+                backend,
+                "--platform",
+                &platform,
+                "--workflow",
+                ".github/workflows/nightly.yml",
+                "--run-id",
+                "9003",
+                "--run-attempt",
+                "2",
+                "--source-sha",
+                &sha,
+                "--job",
+                "report-aarch64",
+                "--host",
+                "ubuntu-24.04-aarch64",
+                "--runtime",
+                "node-v24.18.0;rust-1.97.1",
+            ])
+            .output()
+            .expect("suite run");
+        assert!(
+            run_out.status.success(),
+            "suite run {backend} failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+
+        for extra in [Vec::<&str>::new(), vec!["--check"]] {
+            let mut cmd = Command::new(verifier);
+            cmd.current_dir(&ws.0)
+                .env("BAMTS_SUITE_INTERPRETER_ADAPTER", worker)
+                .env("BAMTS_SUITE_JIT_ADAPTER", worker)
+                .env("BAMTS_SUITE_AOT_ADAPTER", worker)
+                .args([
+                    "suite",
+                    "merge",
+                    "--catalog",
+                    "test262",
+                    "--receipts",
+                    shard_dir.to_str().unwrap(),
+                    "--out",
+                    merged_receipt.to_str().unwrap(),
+                ])
+                .args(&extra);
+            let merge_out = cmd.output().expect("suite merge");
+            assert!(
+                merge_out.status.success(),
+                "suite merge {backend} {extra:?} failed: {}",
+                String::from_utf8_lossy(&merge_out.stderr)
+            );
+        }
+
+        let mut merged_reader = EvidenceReader::open(&merged_receipt).expect("open merged receipt");
+        let merged_row = merged_reader
+            .next_row()
+            .expect("read merged row")
+            .expect("one merged row");
+        assert_eq!(
+            merged_row.state(),
+            TerminalState::Pass,
+            "{backend} row failed: {}",
+            merged_row.detail()
+        );
+        assert!(merged_reader.next_row().expect("eof").is_none());
+        assert_eq!(merged_reader.finish().expect("footer").row_count(), 1);
     }
 }

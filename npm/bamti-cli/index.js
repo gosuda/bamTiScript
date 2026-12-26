@@ -305,7 +305,11 @@ export function run(args = [], options = {}) {
         cwd: options.cwd,
         env: options.env,
         // run() returns only the exit code. No caller can drain pipes or end stdin.
-        stdio: options.stdio === "pipe" ? "ignore" : options.stdio ?? "inherit",
+        stdio: Array.isArray(options.stdio)
+          ? options.stdio.map((entry) => (entry === "pipe" ? "ignore" : entry))
+          : options.stdio === "pipe"
+            ? "ignore"
+            : options.stdio ?? "inherit",
       });
     } catch (error) {
       release();

@@ -96,19 +96,36 @@ jobs:
         uses: ./.github/actions/setup-quint
 
       - name: Test workspace
+        id: test-workspace
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.fixtures.outcome == 'success' && steps.npm.outcome == 'success' && steps.quint.outcome == 'success' }}
-        run: cargo test --workspace --locked --no-fail-fast
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/quality-cargo-test-workspace.log"
 
       - name: Test pinned Node oracle contracts
+        id: pinned-node-oracles
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.npm.outcome == 'success' }}
-        run: >-
-          cargo test --locked -p bamts-verification --lib -- --ignored --exact
-          corpus::tests::verify_node_version_accepts_pinned_and_rejects_missing
-          corpus::tests::oracle_runs_a_real_corpus_case
-          facets::tests::forged_unpinned_js_outcomes_are_not_a_public_proof_path
+        run: |
+          set -o pipefail
+          cargo test --locked -p bamts-verification --lib -- --ignored --exact \
+            corpus::tests::verify_node_version_accepts_pinned_and_rejects_missing \
+            corpus::tests::oracle_runs_a_real_corpus_case \
+            facets::tests::forged_unpinned_js_outcomes_are_not_a_public_proof_path \
+            2>&1 | tee "$RUNNER_TEMP/quality-pinned-node-oracles.log"
+
+      - name: Build CLI for npm interface tests
+        id: build-cli
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo build --locked --package bamts-cli --bin bamts 2>&1 | tee "$RUNNER_TEMP/quality-build-cli.log"
 
       - name: Test npm interfaces
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.npm.outcome == 'success' }}
+        env:
+          BAMTS_QUALITY_TEST_WORKSPACE_OUTCOME: ${{ steps.test-workspace.outcome }}
+          BAMTS_QUALITY_PINNED_NODE_ORACLES_OUTCOME: ${{ steps.pinned-node-oracles.outcome }}
+          BAMTS_QUALITY_BUILD_CLI_OUTCOME: ${{ steps.build-cli.outcome }}
         run: node --test --test-skip-pattern='staged cli-|clean consumer' npm/test/*.test.mjs
 
   preflight:
