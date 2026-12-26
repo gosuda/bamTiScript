@@ -457,9 +457,8 @@ fn test262_clean_runner_executes_merges_and_rejects_missing_authority_or_adapter
     for backend in ["interpreter", "jit", "aot"] {
         let shard_dir = ws.0.join(format!("verification/evidence/shards-{backend}"));
         let shard_receipt = shard_dir.join("0.jsonl");
-        let merged_receipt = ws
-            .0
-            .join(format!("verification/evidence/merged-{backend}.jsonl"));
+        let merged_receipt =
+            ws.0.join(format!("verification/evidence/merged-{backend}.jsonl"));
 
         let run_out = Command::new(verifier)
             .current_dir(&ws.0)
@@ -527,8 +526,7 @@ fn test262_clean_runner_executes_merges_and_rejects_missing_authority_or_adapter
             );
         }
 
-        let mut merged_reader =
-            EvidenceReader::open(&merged_receipt).expect("open merged receipt");
+        let mut merged_reader = EvidenceReader::open(&merged_receipt).expect("open merged receipt");
         let merged_row = merged_reader
             .next_row()
             .expect("read merged row")
