@@ -757,8 +757,12 @@ impl<'a, H: Host> Machine<'a, H> {
                 Some(Found::Value(*digest))
             }
             HeapEntry::HashState { .. } => None,
-            HeapEntry::ProcessEnv { .. }
-            | HeapEntry::String(_)
+            HeapEntry::ProcessEnv { .. } => self
+                .atoms
+                .utf8(atom)
+                .and_then(|name| self.host.env(name))
+                .map(|value| Found::Text(EcmaString::encode(value))),
+            HeapEntry::String(_)
             | HeapEntry::Rope { .. }
             | HeapEntry::BigInt(_)
             | HeapEntry::Symbol { .. }
@@ -943,8 +947,15 @@ impl<'a, H: Host> Machine<'a, H> {
             HeapEntry::String(_) | HeapEntry::Rope { .. } => direct_text
                 .as_ref()
                 .and_then(|text| string_own_get(text, &self.atoms, key)),
-            HeapEntry::ProcessEnv { .. }
-            | HeapEntry::BigInt(_)
+            HeapEntry::ProcessEnv { .. } => match key {
+                PropertyKey::Named(atom) => self
+                    .atoms
+                    .utf8(*atom)
+                    .and_then(|name| self.host.env(name))
+                    .map(|value| Found::Text(EcmaString::encode(value))),
+                _ => None,
+            },
+            HeapEntry::BigInt(_)
             | HeapEntry::Symbol { .. }
             | HeapEntry::PrivateName { .. }
             | HeapEntry::Iterator { .. }
