@@ -487,6 +487,7 @@ fn required_entrypoint(args: &CliArgs) -> Result<&Path, DriverError> {
 struct LoadedProgramFrontend {
     pub(super) program: ResolvedProgram,
     pub(super) output: ProgramFrontendOutput,
+    levels: LintTable,
     option_diagnostics: Vec<Diagnostic>,
 }
 
@@ -588,6 +589,7 @@ fn load_program_frontend_in_context(
     Ok(LoadedProgramFrontend {
         program,
         output,
+        levels,
         option_diagnostics,
     })
 }

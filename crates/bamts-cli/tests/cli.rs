@@ -1461,6 +1461,41 @@ process.stdout.write(String(dependency.value + 1) + "\n");
 }
 
 #[test]
+fn run_hides_unrequested_default_lint_warnings() {
+    let project = ScratchDirectory::new();
+    project.write(
+        "main.ts",
+        "export const value: any = 1;\nconsole.log(value);\n",
+    );
+
+    let output = project.execute("jit", "main.ts", &[]);
+    assert_execution_success(&output, "compiler/execute default lint warnings");
+    assert_eq!(output.stdout, b"1\n");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("BAMTS-W017"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn run_preserves_project_configured_lint_warnings() {
+    let project = ScratchDirectory::new();
+    project.write("bamts.toml", "[lints.rules]\nexplicit-any = \"warn\"\n");
+    project.write(
+        "main.ts",
+        "export const value: any = 1;\nconsole.log(value);\n",
+    );
+
+    let output = project.execute("jit", "main.ts", &[]);
+    assert_execution_success(&output, "compiler/execute configured lint warnings");
+    assert_eq!(output.stdout, b"1\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("BAMTS-W017"), "{stderr}");
+    assert!(stderr.contains("explicit-any"), "{stderr}");
+}
+
+#[test]
 fn check_reports_dependency_errors() {
     let project = ScratchDirectory::new();
     project.write("main.ts", "import './dependency.ts';\n");
