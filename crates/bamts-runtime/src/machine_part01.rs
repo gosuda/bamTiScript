@@ -939,10 +939,10 @@ impl<'a, H: Host> Machine<'a, H> {
                     self.consume_fuel(1)
                         .map_err(|kind| self.checkpoint_error(kind))?;
                     self.collect_if_pending();
-                    let (callback, arguments, context) =
-                        self.next_tick_queue.pop_front().expect(
-                            "the queued nextTick callback remains present after fuel charging",
-                        );
+                    let (callback, arguments, context) = self
+                        .next_tick_queue
+                        .pop_front()
+                        .expect("the queued nextTick callback remains present after fuel charging");
                     self.refund_machine(next_tick_entry_bytes(arguments.len()));
                     report.executed = report.executed.saturating_add(1);
                     let mut roots = Vec::with_capacity(arguments.len().saturating_add(2));
@@ -993,8 +993,7 @@ impl<'a, H: Host> Machine<'a, H> {
                     let job_result = self.execute_microtask_job(queued.job);
                     self.running_jobs.pop();
                     self.clear_kept_alive_for_job();
-                    let Some(exception) =
-                        job_result.map_err(|kind| self.checkpoint_error(kind))?
+                    let Some(exception) = job_result.map_err(|kind| self.checkpoint_error(kind))?
                     else {
                         continue;
                     };
