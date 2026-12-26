@@ -640,6 +640,25 @@ impl<'a, H: Host> Machine<'a, H> {
         key: PropertyKey,
         value: Value,
     ) -> Result<(), EvalFailure> {
+        if self.heap_entry_is_proxy_value(object) {
+            let defined = self.internal_define_own_property(
+                object,
+                key,
+                crate::intrinsics::builtins::property_descriptor::PropertyDescriptor {
+                    value: Some(value),
+                    writable: Some(true),
+                    enumerable: Some(true),
+                    configurable: Some(true),
+                    ..Default::default()
+                },
+            )?;
+            if !defined {
+                return Err(EvalFailure::Throw(ThrowOrigin::TypeError {
+                    operation: "Cannot create data property",
+                }));
+            }
+            return Ok(());
+        }
         self.define_descriptor(
             object,
             key,
