@@ -467,8 +467,28 @@ impl<'a, H: Host> Machine<'a, H> {
                     }
                     Ok(keys)
                 }
-                HeapEntry::ProcessEnv { .. }
-                | HeapEntry::BigInt(_)
+                HeapEntry::ProcessEnv { .. } => {
+                    let raw_keys = self.host.env_keys();
+                    let mut indexed: Vec<(u32, String)> = Vec::new();
+                    let mut named: Vec<String> = Vec::new();
+                    for name in raw_keys {
+                        if let Some(index) = array_index(&EcmaString::encode(&name)) {
+                            indexed.push((index, name));
+                        } else {
+                            named.push(name);
+                        }
+                    }
+                    indexed.sort_unstable_by_key(|(index, _)| *index);
+                    let mut keys = Vec::with_capacity(indexed.len().saturating_add(named.len()));
+                    for (_, name) in indexed {
+                        keys.push(PropertyKey::Named(self.intern_str(&name)));
+                    }
+                    for name in named {
+                        keys.push(PropertyKey::Named(self.intern_str(&name)));
+                    }
+                    Ok(keys)
+                }
+                HeapEntry::BigInt(_)
                 | HeapEntry::Symbol { .. }
                 | HeapEntry::PrivateName { .. }
                 | HeapEntry::HashState { .. }
@@ -564,6 +584,13 @@ impl<'a, H: Host> Machine<'a, H> {
             | HeapEntry::DataView { properties, .. } => properties
                 .get(&self.shapes, key)
                 .is_some_and(Property::enumerable),
+            HeapEntry::ProcessEnv { .. } => match key {
+                PropertyKey::Named(atom) => self
+                    .atoms
+                    .utf8(*atom)
+                    .is_some_and(|name| self.host.env(name).is_some()),
+                _ => false,
+            },
             _ => false,
         })
     }
