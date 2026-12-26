@@ -1803,7 +1803,11 @@ pub fn plan_relative_module(
         .ok_or_else(|| PathError::PathHasNoParent {
             path: importer.clone(),
         })?;
-    let requested = root.resolve_from(directory, specifier)?;
+    let normalized_specifier = specifier
+        .contains('\\')
+        .then(|| specifier.replace('\\', "/"));
+    let path_specifier = normalized_specifier.as_deref().unwrap_or(specifier);
+    let requested = root.resolve_from(directory, path_specifier)?;
     let mut candidates = Vec::new();
     append_file_candidates(&mut candidates, &requested, flavor, specifier)?;
     if requested.extension().is_none() {
