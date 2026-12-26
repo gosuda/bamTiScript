@@ -16,6 +16,7 @@ impl Binder<'_> {
             "toDateString",
             "toTimeString",
             "toUTCString",
+            "toGMTString",
             "toISOString",
         ] {
             let method = self.types.function(Vec::new(), string);
@@ -24,6 +25,7 @@ impl Binder<'_> {
         for name in [
             "valueOf",
             "getTime",
+            "getYear",
             "getFullYear",
             "getUTCFullYear",
             "getMonth",
@@ -47,6 +49,7 @@ impl Binder<'_> {
         }
         for (name, names) in [
             ("setTime", &["time"][..]),
+            ("setYear", &["year"]),
             ("setMilliseconds", &["ms"]),
             ("setUTCMilliseconds", &["ms"]),
             ("setSeconds", &["sec", "ms"]),

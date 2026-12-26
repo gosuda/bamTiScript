@@ -13362,3 +13362,19 @@ fn legacy_function_new_requires_no_implicit_any_for_diagnostic() {
         [super::EXPRESSION_NOT_CONSTRUCTABLE.as_str()]
     );
 }
+
+#[test]
+fn date_annex_b_methods_are_intrinsic() {
+    let checked = check_text_with(
+        "const legacy = new Date(0);\n\
+         legacy.setYear(2024);\n\
+         legacy.getYear();\n\
+         legacy.toGMTString();",
+        ProgramCheckOptions::standard(),
+    );
+    assert!(
+        checker_codes_of(&checked).is_empty(),
+        "{:?}",
+        checked.diagnostics()
+    );
+}
