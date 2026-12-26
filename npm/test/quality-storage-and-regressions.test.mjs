@@ -206,11 +206,30 @@ test("Quality storage pruning preserves built CLI binary and publishes telemetry
   }
 });
 
+async function runRegressionSuite(label, args, env) {
+  try {
+    await execFileAsync(process.execPath, args, {
+      cwd: repoRoot,
+      env,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+  } catch (error) {
+    if (process.env.GITHUB_ACTIONS === "true") {
+      const combined = `${error.stdout || ""}\n${error.stderr || ""}\n${error.message || ""}`;
+      const tail = combined.trim().split(/\r?\n/).slice(-25).join("%0A");
+      console.error(`::error title=regression:${label}::${tail}`);
+    }
+    throw error;
+  }
+}
+
 test("stabilization verification and explicit compiler regression suites pass", { timeout: 300000 }, async () => {
-  await execFileAsync(process.execPath, ["--test", join(repoRoot, "verification/regressions/verification.mjs")], {
-    cwd: repoRoot,
-    env: process.env,
-  });
+  const { NODE_TEST_CONTEXT: _ignored, ...cleanEnv } = process.env;
+  await runRegressionSuite(
+    "verification.mjs",
+    ["--test", join(repoRoot, "verification/regressions/verification.mjs")],
+    cleanEnv,
+  );
 
   const ext = process.platform === "win32" ? ".exe" : "";
   const candidate = process.env.BAMTS || join(repoRoot, "target/debug", `bamts${ext}`);
@@ -218,24 +237,19 @@ test("stabilization verification and explicit compiler regression suites pass", 
     return;
   }
 
-  const versionOut = await execFileAsync(candidate, ["--run", "--version"], { cwd: repoRoot });
+  const versionOut = await execFileAsync(candidate, ["--run", "--version"], { cwd: repoRoot, env: cleanEnv });
   assert.match(versionOut.stdout, /^bamts /);
 
+  const suiteEnv = { ...cleanEnv, BAMTS: candidate };
   for (const suite of ["project.mjs", "emit.mjs", "service.mjs"]) {
-    await execFileAsync(process.execPath, [join(repoRoot, "verification/regressions", suite)], {
-      cwd: repoRoot,
-      env: { ...process.env, BAMTS: candidate },
-    });
+    await runRegressionSuite(suite, [join(repoRoot, "verification/regressions", suite)], suiteEnv);
   }
   for (const suite of ["runtime.mjs", "host.mjs"]) {
     for (const mode of ["jit", "aot"]) {
-      await execFileAsync(
-        process.execPath,
+      await runRegressionSuite(
+        `${suite}:${mode}`,
         [join(repoRoot, "verification/regressions", suite), mode],
-        {
-          cwd: repoRoot,
-          env: { ...process.env, BAMTS: candidate },
-        },
+        suiteEnv,
       );
     }
   }

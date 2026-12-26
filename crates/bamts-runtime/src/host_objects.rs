@@ -498,7 +498,13 @@ fn encode_string_for_stream<H: Host>(
     let Some(enc_val) = encoding_arg else {
         return Ok(text_bytes_lossy(text));
     };
-    if enc_val == Value::UNDEFINED || machine.is_callable(enc_val)? {
+    let is_falsy_enc = match enc_val.decode() {
+        Some(Decoded::Undefined | Decoded::Null | Decoded::Boolean(false)) => true,
+        Some(Decoded::Int32(raw)) => raw == 0,
+        Some(Decoded::Number(num)) => num == 0.0 || num.is_nan(),
+        _ => false,
+    };
+    if is_falsy_enc || machine.is_callable(enc_val)? {
         return Ok(text_bytes_lossy(text));
     }
     let Some(enc_text) = machine.string_value(enc_val) else {
@@ -515,7 +521,7 @@ fn encode_string_for_stream<H: Host>(
     };
     let raw_enc = enc_text.to_utf8_lossy();
     match raw_enc.to_ascii_lowercase().as_str() {
-        "utf8" | "utf-8" => Ok(text_bytes_lossy(text)),
+        "" | "utf8" | "utf-8" => Ok(text_bytes_lossy(text)),
         "latin1" | "binary" | "ascii" => Ok(text
             .as_units()
             .iter()
@@ -638,6 +644,7 @@ fn process_exit<H: Host>(
     let code = match args.first().copied() {
         None => machine.host.exit_code().unwrap_or(0),
         Some(arg) if arg == Value::UNDEFINED => machine.host.exit_code().unwrap_or(0),
+        Some(arg) if matches!(arg.decode(), Some(Decoded::Null)) => 0,
         Some(arg) => {
             if let Some(raw) = arg.as_int32() {
                 raw as i32
@@ -1265,8 +1272,18 @@ mod tests {
                     extensible: true,
                 })
                 .unwrap();
+            let empty_excluded = machine_a
+                .allocate(HeapEntry::Array {
+                    kind: ArrayElementKind::for_elements(&[]),
+                    elements: Vec::new(),
+                    properties: PropertyMap::default(),
+                    prototype: Some(machine_a.intrinsics.array_prototype),
+                    extensible: true,
+                    length_writable: true,
+                })
+                .unwrap();
             machine_a
-                .copy_data_properties(spread_target, env, Value::UNDEFINED)
+                .copy_data_properties(spread_target, env, empty_excluded)
                 .unwrap();
             let copied = machine_a
                 .get_named_property(spread_target, "BAMTS_SYNTH_A")
