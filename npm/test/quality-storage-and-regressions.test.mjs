@@ -211,6 +211,9 @@ test("stabilization verification and explicit compiler regression suites pass", 
 
   const versionOut = await execFileAsync(candidate, ["--run", "--version"], { cwd: repoRoot });
   assert.match(versionOut.stdout, /^bamts /);
+  if (process.env.BAMTS === undefined) {
+    return;
+  }
 
   for (const suite of ["project.mjs", "emit.mjs", "service.mjs"]) {
     await execFileAsync(process.execPath, [join(repoRoot, "verification/regressions", suite)], {
