@@ -14,6 +14,8 @@ use crate::diagnostic::{Diagnostic, DiagnosticCode};
 const TS1002: DiagnosticCode = DiagnosticCode::new("TS1002");
 /// Identifier expected.
 const TS1003: DiagnosticCode = DiagnosticCode::new("TS1003");
+/// Type is not assignable to type.
+const TS2322: DiagnosticCode = DiagnosticCode::new("TS2322");
 /// Token expected.
 const TS1005: DiagnosticCode = DiagnosticCode::new("TS1005");
 /// Trailing comma not allowed.
@@ -114,6 +116,7 @@ pub fn typescript_parse_code(code: DiagnosticCode, message: &str) -> Option<Diag
         "BAMTS-P017" => TS1163,
         "BAMTS-P018" => TS1308,
         "BAMTS-P020" => TS1141,
+        "BAMTS-C004" if is_initializer_assignability(message) => TS2322,
         "BAMTS-C051" if is_export_modifier_on_class_element(message) => TS1031,
         _ => return None,
     })
@@ -135,6 +138,7 @@ pub fn typescript_parse_message(code: DiagnosticCode) -> Option<&'static str> {
         "TS1021" => "An index signature must have a type annotation.",
         "TS1031" => "'{0}' modifier cannot appear on class elements of this kind.",
         "TS1155" => "'{0}' declarations must be initialized.",
+        "TS2322" => "Type '{0}' is not assignable to type '{1}'.",
         "TS1206" => "Decorators are not valid here.",
         "TS17000" => "JSX attributes must only be assigned a non-empty 'expression'.",
         "TS17006" => {
@@ -238,6 +242,10 @@ fn fill_arguments(template: &'static str, native: &str) -> Option<Cow<'static, s
 fn is_export_modifier_on_class_element(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("`export` modifier") && lower.contains("class element")
+}
+
+fn is_initializer_assignability(message: &str) -> bool {
+    message == "Initializer type is not assignable to the annotated type."
 }
 
 fn map_expected_token(message: &str) -> DiagnosticCode {
@@ -599,6 +607,19 @@ mod tests {
         assert_eq!(mapped.code().as_str(), "BAMTS-P010");
         assert_eq!(mapped.range(), original.range());
         assert_eq!(mapped.message(), original.message());
+    }
+
+    #[test]
+    fn initializer_assignability_projects_to_ts2322() {
+        let original = native(
+            "BAMTS-C004",
+            0,
+            1,
+            "Initializer type is not assignable to the annotated type.",
+        );
+        let mapped = map_parse_diagnostic(&original);
+        assert_eq!(mapped.code(), TS2322);
+        assert_eq!(mapped.range(), original.range());
     }
 
     #[test]
