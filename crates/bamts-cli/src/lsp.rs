@@ -406,7 +406,7 @@ impl Session {
             return Some(vec![invalid_params_notification(
                 "didChange requires at least one content change".to_owned(),
             )]);
-        };
+        }
         let path = match self.document_path(uri) {
             Ok(path) => path,
             Err(message) => return Some(vec![invalid_params_notification(message)]),
@@ -1214,12 +1214,12 @@ fn resolve_signature_call_site(
     let mut open_idx = None;
     for (idx, tok) in significant.iter().enumerate().rev() {
         match tok.kind() {
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => depth += 1,
-            TokenKind::OpenParen if depth == 0 => {
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth += 1,
+            TokenKind::LParen if depth == 0 => {
                 open_idx = Some(idx);
                 break;
             }
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth -= 1,
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth -= 1,
             _ => {}
         }
     }
@@ -1230,7 +1230,7 @@ fn resolve_signature_call_site(
 
     let mut callee_idx = open_idx - 1;
     let closing_angles = match significant[callee_idx].kind() {
-        TokenKind::Greater => 1i32,
+        TokenKind::GreaterThan => 1i32,
         TokenKind::GreaterGreater => 2,
         TokenKind::GreaterGreaterGreater => 3,
         _ => 0,
@@ -1242,17 +1242,17 @@ fn resolve_signature_call_site(
         while cursor > 0 {
             cursor -= 1;
             match significant[cursor].kind() {
-                TokenKind::Greater => angle_depth += 1,
+                TokenKind::GreaterThan => angle_depth += 1,
                 TokenKind::GreaterGreater => angle_depth += 2,
                 TokenKind::GreaterGreaterGreater => angle_depth += 3,
-                TokenKind::Less => {
+                TokenKind::LessThan => {
                     angle_depth -= 1;
                     if angle_depth == 0 {
                         matched_less = Some(cursor);
                         break;
                     }
                 }
-                TokenKind::Semicolon | TokenKind::OpenBrace | TokenKind::CloseBrace => break,
+                TokenKind::Semicolon | TokenKind::LBrace | TokenKind::RBrace => break,
                 _ => {}
             }
         }
@@ -1271,24 +1271,21 @@ fn resolve_signature_call_site(
     let mut i = 0usize;
     while i < args_slice.len() {
         match args_slice[i].kind() {
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
+            TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::LBrace
+            | TokenKind::TemplateHead => {
                 group_depth += 1;
             }
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+            TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace
+            | TokenKind::TemplateTail => {
                 group_depth = (group_depth - 1).max(0);
             }
-            TokenKind::Less if group_depth == 0 => {
-                if let Some(close_offset) = find_balanced_angle_close(&args_slice[i..])
-                    && args_slice.get(i + close_offset + 1).is_some_and(|next| {
-                        matches!(
-                            next.kind(),
-                            TokenKind::OpenParen
-                                | TokenKind::NoSubstitutionTemplate
-                                | TokenKind::TemplateHead
-                        )
-                    })
-                {
-                    i += close_offset + 1;
+            TokenKind::LessThan if group_depth == 0 => {
+                if let Some(end) = type_argument_end(args_slice, i) {
+                    i = end;
                     continue;
                 }
             }
@@ -1301,44 +1298,194 @@ fn resolve_signature_call_site(
     Some((callee_utf16, commas))
 }
 
-fn find_balanced_angle_close(tokens: &[&bamts_compiler::syntax::Token]) -> Option<usize> {
+fn type_argument_end(tokens: &[&bamts_compiler::syntax::Token], start: usize) -> Option<usize> {
     use bamts_compiler::syntax::TokenKind;
 
+    if start > 0
+        && !matches!(
+            tokens[start - 1].kind(),
+            TokenKind::Identifier
+                | TokenKind::EscapedReservedWord
+                | TokenKind::PrivateIdentifier
+                | TokenKind::RBracket
+                | TokenKind::RParen
+                | TokenKind::GreaterThan
+                | TokenKind::GreaterGreater
+                | TokenKind::GreaterGreaterGreater
+                | TokenKind::Comma
+        )
+    {
+        return None;
+    }
     let mut angle = 0i32;
     let mut group = 0i32;
-    for (offset, tok) in tokens.iter().enumerate() {
-        match tok.kind() {
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => group += 1,
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+    let mut close = None;
+    for idx in start..tokens.len() {
+        match tokens[idx].kind() {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => group += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
                 if group == 0 {
                     return None;
                 }
                 group -= 1;
             }
-            TokenKind::Less if group == 0 => angle += 1,
-            TokenKind::Greater if group == 0 => {
-                angle -= 1;
-                if angle <= 0 {
-                    return Some(offset);
+            _ if group > 0 => {}
+            TokenKind::LessThan => angle += 1,
+            kind @ (TokenKind::GreaterThan
+            | TokenKind::GreaterGreater
+            | TokenKind::GreaterGreaterGreater) => {
+                angle -= match kind {
+                    TokenKind::GreaterThan => 1,
+                    TokenKind::GreaterGreater => 2,
+                    _ => 3,
+                };
+                if angle < 0 {
+                    return None;
+                }
+                if angle == 0 {
+                    close = Some(idx);
+                    break;
                 }
             }
-            TokenKind::GreaterGreater if group == 0 => {
-                angle -= 2;
-                if angle <= 0 {
-                    return Some(offset);
-                }
+            TokenKind::Semicolon
+            | TokenKind::Eq
+            | TokenKind::EqEq
+            | TokenKind::EqEqEq
+            | TokenKind::BangEq
+            | TokenKind::BangEqEq
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::StarStar
+            | TokenKind::StarStarEq
+            | TokenKind::Slash
+            | TokenKind::SlashEq
+            | TokenKind::Percent
+            | TokenKind::PercentEq
+            | TokenKind::Caret
+            | TokenKind::CaretEq
+            | TokenKind::AmpAmp
+            | TokenKind::AmpAmpEq
+            | TokenKind::PipePipe
+            | TokenKind::PipePipeEq
+            | TokenKind::QuestionQuestion
+            | TokenKind::QuestionQuestionEq
+            | TokenKind::QuestionDot
+            | TokenKind::Bang
+            | TokenKind::Tilde
+            | TokenKind::PlusPlus
+            | TokenKind::MinusMinus
+            | TokenKind::LessLess
+            | TokenKind::LessLessEq
+            | TokenKind::LessThanEq
+            | TokenKind::GreaterThanEq
+            | TokenKind::GreaterGreaterEq
+            | TokenKind::GreaterGreaterGreaterEq
+            | TokenKind::Star
+            | TokenKind::At => return None,
+            TokenKind::Plus | TokenKind::Minus
+                if idx > 0
+                    && matches!(
+                        tokens[idx - 1].kind(),
+                        TokenKind::Identifier
+                            | TokenKind::EscapedReservedWord
+                            | TokenKind::PrivateIdentifier
+                            | TokenKind::NumericLiteral
+                            | TokenKind::BigIntLiteral
+                            | TokenKind::StringLiteral
+                            | TokenKind::RegularExpressionLiteral
+                            | TokenKind::NoSubstitutionTemplate
+                            | TokenKind::TemplateTail
+                            | TokenKind::KwTrue
+                            | TokenKind::KwFalse
+                            | TokenKind::KwNull
+                            | TokenKind::GreaterThan
+                            | TokenKind::GreaterGreater
+                            | TokenKind::GreaterGreaterGreater
+                    ) =>
+            {
+                return None;
             }
-            TokenKind::GreaterGreaterGreater if group == 0 => {
-                angle -= 3;
-                if angle <= 0 {
-                    return Some(offset);
-                }
+            TokenKind::Comma
+                if idx > 0
+                    && matches!(
+                        tokens[idx - 1].kind(),
+                        TokenKind::LessThan | TokenKind::Comma
+                    ) =>
+            {
+                return None;
             }
-            TokenKind::Semicolon => return None,
             _ => {}
         }
     }
-    None
+    let close = close?;
+    if close == start + 1 {
+        return None;
+    }
+    if matches!(tokens[close - 1].kind(), TokenKind::Comma) {
+        return None;
+    }
+    let after = tokens.get(close + 1)?;
+    if !matches!(
+        after.kind(),
+        TokenKind::LParen
+            | TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace
+            | TokenKind::Dot
+            | TokenKind::QuestionDot
+            | TokenKind::Comma
+            | TokenKind::Semicolon
+            | TokenKind::Colon
+            | TokenKind::Question
+            | TokenKind::Arrow
+            | TokenKind::Star
+            | TokenKind::StarStar
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::LessThanEq
+            | TokenKind::GreaterThanEq
+            | TokenKind::LessLess
+            | TokenKind::GreaterGreater
+            | TokenKind::GreaterGreaterGreater
+            | TokenKind::Eq
+            | TokenKind::EqEq
+            | TokenKind::EqEqEq
+            | TokenKind::BangEq
+            | TokenKind::BangEqEq
+            | TokenKind::Amp
+            | TokenKind::AmpAmp
+            | TokenKind::Pipe
+            | TokenKind::PipePipe
+            | TokenKind::Caret
+            | TokenKind::QuestionQuestion
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::StarStarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
+            | TokenKind::LessLessEq
+            | TokenKind::GreaterGreaterEq
+            | TokenKind::GreaterGreaterGreaterEq
+            | TokenKind::AmpEq
+            | TokenKind::AmpAmpEq
+            | TokenKind::PipeEq
+            | TokenKind::PipePipeEq
+            | TokenKind::CaretEq
+            | TokenKind::QuestionQuestionEq
+            | TokenKind::NoSubstitutionTemplate
+            | TokenKind::TemplateHead
+            | TokenKind::KwAs
+            | TokenKind::KwSatisfies
+            | TokenKind::KwInstanceof
+            | TokenKind::KwIn
+            | TokenKind::KwExtends
+            | TokenKind::KwIs
+    ) {
+        return None;
+    }
+    Some(close + 1)
 }
 
 fn completion_kind(kind: SymbolKind) -> u32 {
