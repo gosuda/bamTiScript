@@ -2024,7 +2024,7 @@ fn incremental_surrogate_split_is_rejected_atomically_and_astral_overflow_clamps
             json!({
                 "jsonrpc": "2.0",
                 "id": 33,
-                        "method": "textDocument/documentSymbol",
+                "method": "textDocument/documentSymbol",
                 "params": { "textDocument": { "uri": uri } }
             }),
             json!({
@@ -2198,4 +2198,79 @@ fn signature_help_counts_only_separators_between_arguments() {
             response[0]
         );
     }
+}
+
+#[test]
+fn incremental_edit_treats_unicode_line_and_paragraph_separators_as_inline_columns() {
+    let root = tempfile::tempdir().expect("temp");
+    let file = root.path().join("separators.ts");
+    let initial = "const tag = `a\u{2028}b\u{2029}c`;\nfunction beforeEdit(): number { return 1; }\r\nfunction afterCrlf(): number { return 2; }\n";
+    std::fs::write(&file, initial).expect("seed");
+    let uri = path_to_uri(&file);
+    // Line 0 in LSP is `const tag = \`a\u{2028}b\u{2029}c\`;`:
+    //   `const tag = ` -> 12 UTF-16 units
+    //   `\`` -> col 12, `a` -> col 13, `\u{2028}` -> col 14, `b` -> col 15,
+    //   `\u{2029}` -> col 16, `c` -> col 17, `\`` -> col 18
+    // Line 1 in LSP is `function beforeEdit(): number { return 1; }`.
+    let updated = apply_incremental_changes(
+        Some(initial.to_owned()),
+        &[
+            json!({
+                "range": {
+                    "start": { "line": 0, "character": 15 },
+                    "end": { "line": 0, "character": 16 }
+                },
+                "text": "B"
+            }),
+            json!({
+                "range": {
+                    "start": { "line": 0, "character": 17 },
+                    "end": { "line": 0, "character": 18 }
+                },
+                "text": "C"
+            }),
+        ],
+    )
+    .expect("edits after U+2028 and U+2029 succeed");
+    assert_eq!(
+        updated,
+        "const tag = `a\u{2028}B\u{2029}C`;\nfunction beforeEdit(): number { return 1; }\r\nfunction afterCrlf(): number { return 2; }\n"
+    );
+
+    let (_, messages) = lifecycle_traffic(
+        root.path(),
+        &[
+            open_document(&uri, initial),
+            change_document(
+                &uri,
+                2,
+                json!([
+                    {
+                        "range": {
+                            "start": { "line": 0, "character": 15 },
+                            "end": { "line": 0, "character": 16 }
+                        },
+                        "text": "B"
+                    },
+                    {
+                        "range": {
+                            "start": { "line": 1, "character": 9 },
+                            "end": { "line": 1, "character": 19 }
+                        },
+                        "text": "afterLsPs"
+                    }
+                ]),
+            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+        ],
+    );
+    let names = symbol_names(&messages, 41);
+    assert!(names.iter().any(|name| name == "afterLsPs"), "{names:?}");
+    assert!(names.iter().any(|name| name == "afterCrlf"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "beforeEdit"), "{names:?}");
 }
