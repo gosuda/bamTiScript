@@ -258,3 +258,105 @@ fn many_conditional_aliases_recover_in_subquadratic_time() {
     );
     assert!(codes.is_empty(), "unexpected diagnostics: {codes:?}");
 }
+
+#[test]
+fn matching_interface_method_wrapper_preserves_method_bivariance_in_both_orders() {
+    let codes = checker_codes(
+        "interface Listener<T> { on(value: T): void; }
+         type Wrapped<T> = { listener: Listener<T> };
+         declare function choose<T>(a: Wrapped<T>, b: Wrapped<T>): T;
+         declare const w1: Wrapped<1>;
+         declare const w2: Wrapped<2>;
+         const accepted: 1 | 2 = choose(w1, w2);
+         const accepted_reversed: 1 | 2 = choose(w2, w1);
+         const rejected: 1 = choose(w1, w2);",
+    );
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn recursive_interface_cycle_inference_is_independent_of_seed_argument_order() {
+    let codes = checker_codes(
+        "interface Animal { kind: string; }
+         interface Dog extends Animal { bark: boolean; }
+         interface A<T> { take: (x: T) => void; link: (b: B<T>) => void; }
+         interface B<T> { link: (a: A<T>) => void; }
+         type Seed<T> = { a: A<T> };
+         type Compare<T> = (b: B<T>) => void;
+         declare function seedFirst<T>(seed: Seed<number>, a: Compare<T>, b: Compare<T>): T;
+         declare function seedLast<T>(a: Compare<T>, b: Compare<T>, seed: Seed<number>): T;
+         declare const seed: Seed<number>;
+         declare const animalCmp: Compare<Animal>;
+         declare const dogCmp: Compare<Dog>;
+         const r1: Dog = seedFirst(seed, animalCmp, dogCmp);
+         const r2: Dog = seedLast(animalCmp, dogCmp, seed);
+         const bad1: \"no\" = seedFirst(seed, animalCmp, dogCmp);
+         const bad2: \"no\" = seedLast(animalCmp, dogCmp, seed);",
+    );
+    assert_eq!(
+        codes,
+        vec![TYPE_NOT_ASSIGNABLE.as_str(), TYPE_NOT_ASSIGNABLE.as_str()]
+    );
+}
+
+#[test]
+fn generator_and_iterator_aliases_with_conditional_arguments_preserve_next_input_variance() {
+    let source = "type Feed<T> = { gen: Generator<T extends unknown ? string : never, void, T> };
+         type Probe<U> = [Feed<U>, Feed<number>, Feed<1>];";
+    let parsed = parse(scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(SourceText::new(source).expect("test source fits")),
+    ));
+    let checked = check_source(parsed.product());
+    let model = checked.product();
+    let probe_sym = model
+        .symbols()
+        .iter()
+        .enumerate()
+        .find_map(|(idx, sym)| {
+            (sym.name() == "Probe").then(|| super::SymbolId::new(u32::try_from(idx).unwrap()))
+        })
+        .expect("Probe exists");
+    let u_sym = model.types().alias_type_parameters(probe_sym)[0];
+    let probe_tpl = model
+        .types()
+        .alias_template_raw(probe_sym)
+        .expect("Probe template");
+    let super::Type::Tuple(shape) = model.types().get(probe_tpl).clone() else {
+        panic!("expected tuple template");
+    };
+    let (feed_u, feed_number, feed_one) = (shape.prefix[0], shape.prefix[1], shape.prefix[2]);
+    for args in [[feed_number, feed_one], [feed_one, feed_number]] {
+        let mut table = model.types().clone();
+        let params = [super::InferenceParameter::new(u_sym)];
+        let mut ctx = super::InferenceContext::new(&mut table, &params);
+        ctx.infer_from_argument(feed_u, args[0], 0);
+        ctx.infer_from_argument(feed_u, args[1], 1);
+        let inferred = ctx.resolve();
+        let picked = inferred.get(u_sym).expect("U inferred");
+        assert_eq!(table.get(picked), &super::Type::NumberLiteral("1".into()));
+    }
+
+    let codes = checker_codes(
+        "type AsyncFeed<T> = { gen: AsyncGenerator<T extends unknown ? string : never, void, T> };
+         declare function chooseAsync<T>(a: AsyncFeed<T>, b: AsyncFeed<T>): T;
+         declare const aMany: AsyncFeed<number>;
+         declare const aOne: AsyncFeed<1>;
+         const aAccepted: 1 = chooseAsync(aMany, aOne);
+         const aAcceptedRev: 1 = chooseAsync(aOne, aMany);
+         const aRejected: \"no\" = chooseAsync(aMany, aOne);
+
+         type IterFeed<T> = { it: Iterator<T extends unknown ? string : never, void, T> };
+         declare function chooseIter<T>(a: IterFeed<T>, b: IterFeed<T>): T;
+         declare const iMany: IterFeed<number>;
+         declare const iOne: IterFeed<1>;
+         const iAccepted: 1 = chooseIter(iMany, iOne);
+         const iAcceptedRev: 1 = chooseIter(iOne, iMany);
+         const iRejected: \"no\" = chooseIter(iMany, iOne);",
+    );
+    assert_eq!(
+        codes,
+        vec![TYPE_NOT_ASSIGNABLE.as_str(), TYPE_NOT_ASSIGNABLE.as_str()]
+    );
+}

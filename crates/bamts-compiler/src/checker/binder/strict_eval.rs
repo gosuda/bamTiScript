@@ -575,6 +575,93 @@ impl<'src> Binder<'src> {
                             .unwrap_or_else(|| self.types.any()),
                     );
                 }
+                if matches!(name.as_ref(), "Generator" | "AsyncGenerator") && is_intrinsic {
+                    let yield_type = explicit_arguments
+                        .as_deref()
+                        .and_then(|arguments| arguments.first().copied())
+                        .unwrap_or_else(|| self.types.unknown());
+                    let return_type = explicit_arguments
+                        .as_deref()
+                        .and_then(|arguments| arguments.get(1).copied())
+                        .unwrap_or_else(|| self.types.any());
+                    let next_type = explicit_arguments
+                        .as_deref()
+                        .and_then(|arguments| arguments.get(2).copied())
+                        .unwrap_or_else(|| self.types.any());
+                    let protocol = if name.as_ref() == "AsyncGenerator" {
+                        ForOfMode::Async
+                    } else {
+                        ForOfMode::Sync
+                    };
+                    return self.intrinsic_generator_type(
+                        yield_type,
+                        return_type,
+                        next_type,
+                        protocol,
+                    );
+                }
+                if matches!(
+                    name.as_ref(),
+                    "Iterable"
+                        | "Iterator"
+                        | "IterableIterator"
+                        | "AsyncIterable"
+                        | "AsyncIterableIterator"
+                        | "AsyncIterator"
+                ) && is_intrinsic
+                {
+                    let yield_type = explicit_arguments
+                        .as_deref()
+                        .and_then(|arguments| arguments.first().copied())
+                        .unwrap_or_else(|| self.types.any());
+                    let return_type = explicit_arguments
+                        .as_deref()
+                        .and_then(|arguments| arguments.get(1).copied())
+                        .unwrap_or_else(|| self.types.any());
+                    let next_type = explicit_arguments
+                        .as_deref()
+                        .and_then(|arguments| arguments.get(2).copied())
+                        .unwrap_or_else(|| self.types.any());
+                    return match name.as_ref() {
+                        "Iterable" => self.intrinsic_iterable_type(
+                            yield_type,
+                            return_type,
+                            next_type,
+                            ForOfMode::Sync,
+                        ),
+                        "Iterator" => self.intrinsic_iterator_type(
+                            yield_type,
+                            return_type,
+                            next_type,
+                            ForOfMode::Sync,
+                        ),
+                        "IterableIterator" => self.intrinsic_iterable_iterator_type(
+                            yield_type,
+                            return_type,
+                            next_type,
+                            ForOfMode::Sync,
+                        ),
+                        "AsyncIterable" => self.intrinsic_iterable_type(
+                            yield_type,
+                            return_type,
+                            next_type,
+                            ForOfMode::Async,
+                        ),
+                        "AsyncIterator" => self.intrinsic_iterator_type(
+                            yield_type,
+                            return_type,
+                            next_type,
+                            ForOfMode::Async,
+                        ),
+                        "AsyncIterableIterator" => self.intrinsic_iterable_iterator_type(
+                            yield_type,
+                            return_type,
+                            next_type,
+                            ForOfMode::Async,
+                        ),
+                        _ => unreachable!("matched intrinsic iterator name"),
+                    };
+                }
                 if self.types.is_record_symbol(symbol) {
                     return self.intrinsic_record_type(explicit_arguments.as_deref(), range);
                 }
@@ -594,9 +681,19 @@ impl<'src> Binder<'src> {
                     return self.types.error_type();
                 };
                 let name = self.identifier_text(right);
-                let Some(symbol) = self.scopes[member_scope.0 as usize].type_binding(&name) else {
+                let Some(symbol) = self.scopes[member_scope.0 as usize]
+                    .type_binding(&name)
+                    .or_else(|| {
+                        let value = self.scopes[member_scope.0 as usize].value(&name)?;
+                        (self.symbols[value.get() as usize].kind == SymbolKind::EnumMember)
+                            .then_some(value)
+                    })
+                else {
                     return self.types.error_type();
                 };
+                if self.symbols[symbol.get() as usize].kind == SymbolKind::EnumMember {
+                    return self.symbol_types[symbol.get() as usize];
+                }
                 let base = self.resolve_named_type_symbol(symbol);
                 self.instantiate_explicit_type_arguments(
                     symbol,
