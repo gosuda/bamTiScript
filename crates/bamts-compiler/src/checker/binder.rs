@@ -1615,6 +1615,7 @@ struct AliasMetadata {
     bounds_resolving: bool,
     bounds_ready: bool,
     template: Option<TypeId>,
+    variance_template: Option<TypeId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2592,6 +2593,7 @@ impl TypeTable {
             bounds_resolving: false,
             bounds_ready: false,
             template: None,
+            variance_template: None,
         });
     }
 
@@ -2609,6 +2611,17 @@ impl TypeTable {
 
     pub(crate) fn alias_template_raw(&self, symbol: SymbolId) -> Option<TypeId> {
         self.aliases.get(&symbol)?.template
+    }
+
+    pub(crate) fn alias_variance_template_raw(&self, symbol: SymbolId) -> Option<TypeId> {
+        let metadata = self.aliases.get(&symbol)?;
+        metadata.variance_template.or(metadata.template)
+    }
+
+    pub(crate) fn publish_alias_variance_template(&mut self, symbol: SymbolId, raw: TypeId) {
+        if let Some(metadata) = self.aliases.get_mut(&symbol) {
+            metadata.variance_template = Some(raw);
+        }
     }
 
     #[must_use]
@@ -5994,6 +6007,10 @@ impl TypeTable {
                     let raw = copy(target, source, raw, imported, next_symbol);
                     target.publish_alias_template(symbol, raw);
                 }
+                if let Some(variance_raw) = metadata.variance_template {
+                    let raw = copy(target, source, variance_raw, imported, next_symbol);
+                    target.publish_alias_variance_template(symbol, raw);
+                }
             }
             if let Some(structure) = source.interface_structures.get(&source_symbol).copied() {
                 let structure = copy(target, source, structure, imported, next_symbol);
@@ -7815,6 +7832,9 @@ pub(crate) struct Binder<'src> {
     reference_qualified_names: HashMap<SymbolId, String>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     probing_contextual_type: bool,
+    /// Set when `resolve_type` encounters a conditional type node, so
+    /// alias resolution knows to build a variance tally template.
+    saw_conditional_type_node: bool,
     pending_constraint_checks: Vec<PendingConstraintCheck>,
     type_parameter_defaults: HashMap<SymbolId, TypeParameterDefaultState<'src>>,
     alias_resolution_stack: Vec<SymbolId>,
@@ -8134,6 +8154,7 @@ impl<'src> Binder<'src> {
             signature_parameter_symbols: HashMap::new(),
             diagnostics: Vec::new(),
             probing_contextual_type: false,
+            saw_conditional_type_node: false,
             pending_constraint_checks: Vec::new(),
             type_parameter_defaults: HashMap::new(),
             alias_resolution_stack: Vec::new(),
@@ -23173,11 +23194,89 @@ impl<'src> Binder<'src> {
                     self.types.error_type()
                 }
             },
+            TypeNode::Conditional(_) => {
+                self.saw_conditional_type_node = true;
+                self.types.error_type()
+            }
             _ => self.types.error_type(),
         };
         self.type_resolution_depth -= 1;
         self.type_nodes.insert(node.id(), resolved);
         resolved
+    }
+
+    /// Resolves an alias body for variance tallying: conditional nodes
+    /// become the union of their branches and composite nodes are
+    /// rebuilt around them. Every other node reuses the type recorded
+    /// by the normal resolution pass, resolving only branch-internal
+    /// nodes that pass did not visit.
+    fn resolve_variance_type(&mut self, node: &'src Ty, scope: ScopeId) -> TypeId {
+        match node.data() {
+            TypeNode::Conditional(conditional) => {
+                let true_type = self.resolve_variance_type(&conditional.true_type, scope);
+                let false_type = self.resolve_variance_type(&conditional.false_type, scope);
+                self.types.union(&[true_type, false_type])
+            }
+            TypeNode::Union(members) => {
+                let resolved: Vec<TypeId> = members
+                    .iter()
+                    .map(|member| self.resolve_variance_type(member, scope))
+                    .collect();
+                self.types.union(&resolved)
+            }
+            TypeNode::Intersection(members) => {
+                let resolved: Vec<TypeId> = members
+                    .iter()
+                    .map(|member| self.resolve_variance_type(member, scope))
+                    .collect();
+                self.types.intersection(resolved)
+            }
+            TypeNode::Array(element) => {
+                let element = self.resolve_variance_type(element, scope);
+                self.types.array(element)
+            }
+            TypeNode::Parenthesized(inner) => self.resolve_variance_type(inner, scope),
+            TypeNode::Tuple(tuple) => {
+                let mut shape = TupleShape {
+                    prefix: Vec::with_capacity(tuple.elements.len()),
+                    required: 0,
+                    rest: None,
+                    suffix: Vec::new(),
+                };
+                for element in &tuple.elements {
+                    let resolved = self.resolve_variance_type(&element.type_node, scope);
+                    if element.rest {
+                        match self.types.get(resolved).clone() {
+                            Type::Array(rest) => shape.rest = Some(rest),
+                            Type::Tuple(inner) => {
+                                if shape.rest.is_none() {
+                                    shape.required = shape.required.saturating_add(inner.required);
+                                    shape.prefix.extend(inner.prefix);
+                                    shape.rest = inner.rest;
+                                    shape.suffix.extend(inner.suffix);
+                                } else {
+                                    shape.suffix.extend(inner.all_element_types());
+                                }
+                            }
+                            _ => shape.rest = Some(self.types.any()),
+                        }
+                    } else if shape.rest.is_some() {
+                        shape.suffix.push(resolved);
+                    } else {
+                        if !element.optional {
+                            shape.required = shape.required.saturating_add(1);
+                        }
+                        shape.prefix.push(resolved);
+                    }
+                }
+                self.types.tuple_shape(shape)
+            }
+            _ => self
+                .type_nodes
+                .get(&node.id())
+                .copied()
+                .unwrap_or_else(|| self.resolve_type(node, scope)),
+        }
     }
 
     fn resolve_indexed_access(
@@ -24521,7 +24620,21 @@ impl<'src> Binder<'src> {
                     let bounds = self.signature_type_parameters(type_parameters, scope).1;
                     self.types.finish_alias_bounds(symbol, bounds);
                 }
+                let outer_saw_conditional = self.saw_conditional_type_node;
+                self.saw_conditional_type_node = false;
                 let raw = self.resolve_type(node, scope);
+                let saw_conditional = self.saw_conditional_type_node;
+                self.saw_conditional_type_node = outer_saw_conditional || saw_conditional;
+                if saw_conditional {
+                    let diagnostic_count = self.diagnostics.len();
+                    let pending_count = self.pending_constraint_checks.len();
+                    let variance_template = self.resolve_variance_type(node, scope);
+                    self.saw_conditional_type_node = outer_saw_conditional || saw_conditional;
+                    self.diagnostics.truncate(diagnostic_count);
+                    self.pending_constraint_checks.truncate(pending_count);
+                    self.types
+                        .publish_alias_variance_template(symbol, variance_template);
+                }
                 self.types.publish_alias_template(symbol, raw);
                 let popped = self.alias_resolution_stack.pop();
                 debug_assert_eq!(popped, Some(symbol));

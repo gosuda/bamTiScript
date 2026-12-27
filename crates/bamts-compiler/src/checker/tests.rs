@@ -11796,6 +11796,261 @@ fn inference_decomposes_generic_alias_structurally() {
 }
 
 #[test]
+fn matching_contravariant_alias_inference_picks_common_subtype_in_either_order() {
+    let result = check_text(
+        "type Sink<T> = (x: T) => void;
+             declare function choose<T>(a: Sink<T>, b: Sink<T>): T;
+             declare const many: Sink<number>;
+             declare const one: Sink<1>;
+             const accepted: 1 = choose(many, one);
+             const accepted_reversed: 1 = choose(one, many);",
+    );
+
+    assert!(
+        checker_codes(&result).is_empty(),
+        "{:?}",
+        result.diagnostics()
+    );
+}
+
+#[test]
+fn matching_covariant_alias_inference_still_rejects_assignment_to_narrower_type() {
+    let result = check_text(
+        "type Box<T> = { value: T };
+             declare function choose<T>(a: Box<T>, b: Box<T>): T;
+             declare const many: Box<number>;
+             declare const one: Box<1>;
+             const rejected: 1 = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn contravariant_alias_inference_respects_type_parameter_constraint() {
+    let result = check_text(
+        "type Sink<T> = (x: T) => void;
+             declare function choose<T extends number>(a: Sink<T>, b: Sink<T>): T;
+             declare const many: Sink<number>;
+             declare const one: Sink<1>;
+             const accepted: 1 = choose(many, one);",
+    );
+
+    assert!(
+        checker_codes(&result).is_empty(),
+        "{:?}",
+        result.diagnostics()
+    );
+}
+
+#[test]
+fn nested_function_alias_inference_flips_variance_twice() {
+    let result = check_text(
+        "type CurrySink<T> = (f: (x: T) => void) => void;
+             declare function choose<T>(a: CurrySink<T>, b: CurrySink<T>): T;
+             declare const many: CurrySink<number>;
+             declare const one: CurrySink<1>;
+             const accepted: number = choose(many, one);
+             const rejected: 1 = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn nested_function_inference_flips_variance_twice() {
+    let result = check_text(
+        "declare function choose<T>(a: (f: (x: T) => void) => void, b: (f: (x: T) => void) => void): T;
+             declare const many: (f: (x: number) => void) => void;
+             declare const one: (f: (x: 1) => void) => void;
+             const accepted: number = choose(many, one);
+             const rejected: 1 = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn matching_alias_wrapping_a_contravariant_alias_keeps_negative_inference() {
+    let result = check_text(
+        "type Sink<T> = (x: T) => void;
+             type WrappedSink<T> = Sink<T>;
+             declare function choose<T>(a: WrappedSink<T>, b: WrappedSink<T>): T;
+             declare const many: WrappedSink<number>;
+             declare const one: WrappedSink<1>;
+             const accepted: 1 = choose(many, one);",
+    );
+
+    assert!(
+        checker_codes(&result).is_empty(),
+        "{:?}",
+        result.diagnostics()
+    );
+}
+
+#[test]
+fn mixed_alias_inference_distinguishes_input_and_output_positions() {
+    let accepted_source = "type Mapper<I, O> = (input: I) => O;
+             declare function choose<T, U>(a: Mapper<T, U>, b: Mapper<T, U>): [T, U];
+             declare const many: Mapper<number, number>;
+             declare const one: Mapper<1, 1>;
+             const pair = choose(many, one);
+             const accepted: [1, number] = pair;";
+    let accepted = check_text(accepted_source);
+    assert!(
+        checker_codes(&accepted).is_empty(),
+        "{:?}",
+        accepted.diagnostics()
+    );
+
+    let rejected_source = format!("{accepted_source}\n             const rejected: [1, 1] = pair;");
+    let rejected = check_text(&rejected_source);
+    assert_eq!(checker_codes(&rejected), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn invariant_alias_inference_rejects_the_narrow_callback() {
+    let result = check_text(
+        "type Both<T> = (x: T) => T;
+             declare function choose<T>(a: Both<T>, b: Both<T>): T;
+             declare const many: Both<number>;
+             declare const one: Both<1>;
+             choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [ARGUMENT_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn property_alias_inference_respects_callback_parameter_positions() {
+    let result = check_text(
+        "type Handler<T> = { run: (x: T) => void };
+             declare function choose<T>(a: Handler<T>, b: Handler<T>): T;
+             declare const many: Handler<number>;
+             declare const one: Handler<1>;
+             const accepted: 1 = choose(many, one);",
+    );
+
+    assert!(
+        checker_codes(&result).is_empty(),
+        "{:?}",
+        result.diagnostics()
+    );
+}
+
+#[test]
+fn matching_union_alias_inference_picks_common_subtype() {
+    let result = check_text(
+        "type Callback<T> = ((x: T) => void) | undefined;
+             declare function choose<T>(a: Callback<T>, b: Callback<T>): T;
+             declare const many: Callback<number>;
+             declare const one: Callback<1>;
+             const accepted: 1 = choose(many, one);
+             const rejected: \"no\" = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn matching_intersection_alias_inference_picks_common_subtype() {
+    let result = check_text(
+        "type Callback<T> = ((x: T) => void) & { name: string };
+             declare function choose<T>(a: Callback<T>, b: Callback<T>): T;
+             declare const many: Callback<number>;
+             declare const one: Callback<1>;
+             const accepted: 1 = choose(many, one);
+             const rejected: \"no\" = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn matching_call_signature_alias_inference_picks_common_subtype() {
+    let result = check_text(
+        "type Callback<T> = { (arg: T): void };
+             declare function choose<T>(a: Callback<T>, b: Callback<T>): T;
+             declare const many: Callback<number>;
+             declare const one: Callback<1>;
+             const accepted: 1 = choose(many, one);
+             const rejected: \"no\" = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn matching_tuple_alias_inference_picks_common_subtype() {
+    let result = check_text(
+        "type Callback<T> = [(arg: T) => void];
+             declare function choose<T>(a: Callback<T>, b: Callback<T>): T;
+             declare const many: Callback<number>;
+             declare const one: Callback<1>;
+             const accepted: 1 = choose(many, one);
+             const rejected: \"no\" = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn matching_conditional_alias_inference_picks_common_subtype() {
+    let result = check_text(
+        "type Callback<T> = T extends number ? (arg: T) => void : never;
+             declare function choose<T>(a: Callback<T>, b: Callback<T>): T;
+             declare const many: Callback<number>;
+             declare const one: Callback<1>;
+             const accepted: 1 = choose(many, one);
+             const rejected: \"no\" = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn matching_array_alias_inference_picks_common_subtype() {
+    let result = check_text(
+        "type Callback<T> = ((arg: T) => void)[];
+             declare function choose<T>(a: Callback<T>, b: Callback<T>): T;
+             declare const many: Callback<number>;
+             declare const one: Callback<1>;
+             const accepted: 1 = choose(many, one);
+             const rejected: \"no\" = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn matching_construct_signature_alias_inference_picks_common_subtype() {
+    let result = check_text(
+        "type Callback<T> = { new (arg: T): {} };
+             declare function choose<T>(a: Callback<T>, b: Callback<T>): T;
+             declare const many: Callback<number>;
+             declare const one: Callback<1>;
+             const accepted: 1 = choose(many, one);
+             const rejected: \"no\" = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn matching_nested_property_union_alias_inference_picks_common_subtype() {
+    let result = check_text(
+        "type Callback<T> = { on: ((arg: T) => void) | undefined };
+             declare function choose<T>(a: Callback<T>, b: Callback<T>): T;
+             declare const many: Callback<number>;
+             declare const one: Callback<1>;
+             const accepted: 1 = choose(many, one);
+             const rejected: \"no\" = choose(many, one);",
+    );
+
+    assert_eq!(checker_codes(&result), [TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
 fn inference_through_transformed_recursive_alias_terminates() {
     let result = check_text(
         "type RecursiveBox<T> = { value: T; next: RecursiveBox<T[]> };
