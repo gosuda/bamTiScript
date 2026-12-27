@@ -170,6 +170,8 @@ pub struct CliArgs {
     pub lint_overrides: Vec<LintOverrideArg>,
     /// Enables the strict lint profile before project configuration is applied.
     pub strict: bool,
+    /// Override the discovered project's implicit-any check when explicitly set.
+    pub no_implicit_any: Option<bool>,
     /// Enables the pedantic lint profile before project configuration is applied.
     pub pedantic: bool,
     /// The maximum number of diagnostics rendered by one command.
@@ -378,6 +380,7 @@ OPTIONS:
     -D, --deny <RULE>           Set a rule or group to deny
     -F, --forbid <RULE>         Set a rule or group to forbid
         --strict                Enable strict lint profile
+        --noImplicitAny[=BOOL]  Override the project's implicit-any check
         --pedantic              Enable pedantic lint profile
         --error-limit <N>       Render at most N diagnostics (default: 50)
 
@@ -543,6 +546,7 @@ where
     let mut version = false;
     let mut lint_overrides = Vec::new();
     let mut strict = false;
+    let mut no_implicit_any: Option<bool> = None;
     let mut pedantic = false;
     let mut error_limit = 50;
     let mut explain_rule = None;
@@ -743,6 +747,19 @@ where
                     ));
                 }
                 "--strict" => strict = true,
+                "--noImplicitAny" => {
+                    no_implicit_any = Some(match inline_val {
+                        None | Some("true") => true,
+                        Some("false") => false,
+                        Some(value) => {
+                            return Err(ArgsError::InvalidOptionValue {
+                                option: flag.to_owned(),
+                                value: value.to_owned(),
+                                expected: "true or false".to_owned(),
+                            });
+                        }
+                    });
+                }
                 "--pedantic" => pedantic = true,
                 "--error-limit" => {
                     let value = get_val(flag, inline_val, &mut idx, args_slice)?;
@@ -858,6 +875,7 @@ where
         diagnostics_format,
         lint_overrides,
         strict,
+        no_implicit_any,
         pedantic,
         error_limit,
         explain_rule,
@@ -898,6 +916,40 @@ fn set_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_implicit_any_flag_parses_bare_and_explicit_values() {
+        assert_eq!(
+            parse_args(["check", "main.ts"]).unwrap().no_implicit_any,
+            None
+        );
+        assert_eq!(
+            parse_args(["check", "--noImplicitAny", "main.ts"])
+                .unwrap()
+                .no_implicit_any,
+            Some(true)
+        );
+        assert_eq!(
+            parse_args(["check", "--noImplicitAny=true", "main.ts"])
+                .unwrap()
+                .no_implicit_any,
+            Some(true)
+        );
+        assert_eq!(
+            parse_args(["check", "--noImplicitAny=false", "main.ts"])
+                .unwrap()
+                .no_implicit_any,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn no_implicit_any_rejects_malformed_value() {
+        assert!(matches!(
+            parse_args(["run", "--noImplicitAny=maybe", "main.ts"]),
+            Err(ArgsError::InvalidOptionValue { .. })
+        ));
+    }
 
     #[test]
     fn test_subcommands() {

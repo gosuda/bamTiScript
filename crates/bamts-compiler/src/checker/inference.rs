@@ -1206,6 +1206,33 @@ impl<'table> InferenceContext<'table> {
         }
     }
 
+    fn inference_views(
+        &mut self,
+        (parameter, argument): (TypeId, TypeId),
+        alias_key: Option<AliasInferenceKey>,
+    ) -> (Type, TypeId) {
+        if matches!(
+            alias_key,
+            Some(AliasInferenceKey::Pair(left, right)) if left == right
+        ) {
+            return (self.table.get(parameter).clone(), argument);
+        }
+        let parameter = self
+            .table
+            .prepare_applied_alias_view(parameter)
+            .unwrap_or(parameter);
+        let argument = self
+            .table
+            .prepare_applied_alias_view(argument)
+            .unwrap_or(argument);
+        let view = self
+            .table
+            .current_object_view(parameter)
+            .map(|object| Type::ObjectType(object.into_owned()))
+            .unwrap_or_else(|| self.table.get(parameter).clone());
+        (view, argument)
+    }
+
     fn infer_types(
         &mut self,
         parameter_type: TypeId,
@@ -1244,19 +1271,7 @@ impl<'table> InferenceContext<'table> {
             self.active_pairs.remove(&pair);
             return;
         }
-        let parameter_type = self
-            .table
-            .prepare_applied_alias_view(parameter_type)
-            .unwrap_or(parameter_type);
-        let argument_type = self
-            .table
-            .prepare_applied_alias_view(argument_type)
-            .unwrap_or(argument_type);
-        let parameter = self
-            .table
-            .current_object_view(parameter_type)
-            .map(|object| Type::ObjectType(object.into_owned()))
-            .unwrap_or_else(|| self.table.get(parameter_type).clone());
+        let (parameter, argument_type) = self.inference_views(pair, alias_key);
         match parameter {
             Type::Named(symbol) if self.is_inference_symbol(symbol) => {
                 let priority = match variance {
@@ -1533,8 +1548,12 @@ impl<'table> InferenceContext<'table> {
                 }
             }
 
-            Type::AppliedClass { symbol, arguments } => {
+            Type::AppliedClass { symbol, arguments } | Type::AppliedAlias { symbol, arguments } => {
                 if let Type::AppliedClass {
+                    symbol: argument_symbol,
+                    arguments: argument_arguments,
+                }
+                | Type::AppliedAlias {
                     symbol: argument_symbol,
                     arguments: argument_arguments,
                 } = self.table.get(argument_type).clone()

@@ -1860,6 +1860,111 @@ fn ts_ignore_never_reports_an_unused_directive() {
     assert!(checker_codes(&result).is_empty());
 }
 #[test]
+fn expect_error_before_dynamic_index_used_only_when_no_implicit_any_on() {
+    let source = "const key: string = 'x';\n\
+             // @ts-expect-error\n\
+             globalThis[key];";
+    assert_eq!(
+        checker_codes_of(&check_text_with(source, ProgramCheckOptions::standard())),
+        [super::UNUSED_EXPECT_ERROR.as_str()]
+    );
+    assert!(
+        checker_codes_of(&check_text_no_implicit_any(source)).is_empty(),
+        "{:?}",
+        check_text_no_implicit_any(source).diagnostics()
+    );
+    let real_error = "declare function takesString(value: string): void;\n\
+             // @ts-expect-error\n\
+             takesString(1);";
+    assert!(
+        checker_codes_of(&check_text_with(
+            real_error,
+            ProgramCheckOptions::standard()
+        ))
+        .is_empty()
+    );
+    assert!(checker_codes_of(&check_text_no_implicit_any(real_error)).is_empty());
+}
+
+#[test]
+fn expect_error_before_legacy_new_argument_error_used_when_no_implicit_any_off() {
+    let source = "function C(x: number) {}\n\
+             // @ts-expect-error\n\
+             new C(\"bad\");";
+    assert!(
+        checker_codes_of(&check_text_with(source, ProgramCheckOptions::standard())).is_empty(),
+        "{:?}",
+        check_text_with(source, ProgramCheckOptions::standard()).diagnostics()
+    );
+}
+#[test]
+fn imported_nested_hooks_alias_preserves_inference() {
+    let types = "export type HookCallback = (...arguments_: any) => Promise<void> | void;\n\
+         type ValueOf<C> = C extends Record<any, any> ? C[keyof C] : never;\n\
+         type Strings<T> = Exclude<keyof T, number | symbol>;\n\
+         type KnownKeys<T> = keyof {\n\
+             [K in keyof T as string extends K ? never : number extends K ? never : K]: never;\n\
+         };\n\
+         type StripGeneric<T> = Pick<T, KnownKeys<T> extends keyof T ? KnownKeys<T> : never>;\n\
+         type OnlyGeneric<T> = Omit<T, KnownKeys<T> extends keyof T ? KnownKeys<T> : never>;\n\
+         type Namespaces<T> = ValueOf<{\n\
+             [key in Strings<T>]: key extends `${infer Namespace}:${string}` ? Namespace : never;\n\
+         }>;\n\
+         type BareHooks<T> = ValueOf<{\n\
+             [key in Strings<T>]: key extends `${string}:${string}` ? never : key;\n\
+         }>;\n\
+         type HooksInNamespace<T, Namespace extends string> = ValueOf<{\n\
+             [key in Strings<T>]: key extends `${Namespace}:${infer HookName}` ? HookName : never;\n\
+         }>;\n\
+         type WithoutNamespace<T, Namespace extends string> = {\n\
+             [key in HooksInNamespace<T, Namespace>]: `${Namespace}:${key}` extends keyof T\n\
+                 ? T[`${Namespace}:${key}`]\n\
+                 : never;\n\
+         };\n\
+         export type NestedHooks<T> = (Partial<StripGeneric<T>> | Partial<OnlyGeneric<T>>) &\n\
+             Partial<{\n\
+                 [key in Namespaces<StripGeneric<T>>]: NestedHooks<WithoutNamespace<T, key>>;\n\
+             }> &\n\
+             Partial<{ [key in BareHooks<StripGeneric<T>>]: T[key] }>;";
+    let utils = "import type { NestedHooks } from './types.ts';\n\
+         export function flatHooks<T>(\n\
+             configHooks: NestedHooks<T>,\n\
+             hooks: T = {} as T,\n\
+             parentName?: string,\n\
+         ): T {\n\
+             for (const key in configHooks) {\n\
+                 // @ts-ignore\n\
+                 const subHook: T = configHooks[key];\n\
+                 const name = parentName ? `${parentName}:${key}` : key;\n\
+                 if (typeof subHook === \"object\" && subHook !== null) {\n\
+                     flatHooks(subHook, hooks, name);\n\
+                 } else if (typeof subHook === \"function\") {\n\
+                     // @ts-ignore\n\
+                     hooks[name] = subHook;\n\
+                 }\n\
+             }\n\
+             return hooks as any;\n\
+         }\n\
+         export function mergeHooks<T>(...hooks: NestedHooks<T>[]): T {\n\
+             const finalHooks = {} as any;\n\
+             for (const hook of hooks) {\n\
+                 const flatenHook = flatHooks(hook);\n\
+                 for (const key in flatenHook) {\n\
+                     if (finalHooks[key]) {\n\
+                         finalHooks[key].push(flatenHook[key]);\n\
+                     } else {\n\
+                         finalHooks[key] = [flatenHook[key]];\n\
+                     }\n\
+                 }\n\
+             }\n\
+             return finalHooks as any;\n\
+         }";
+    let checked = linked(&[types, utils], &[(1, 0, 0)]);
+    let codes = program_codes_for_source(&checked, SourceId::new(1));
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
 fn dynamic_index_access_requires_an_index_signature() {
     let result = check_text_no_implicit_any(
         "const key: string = 'x';\n\
@@ -1916,6 +2021,85 @@ fn unconstrained_index_keys_require_an_index_signature() {
              if (key !== '' && indexed[key]) {}",
     );
     assert_eq!(checker_codes_of(&result), ["BAMTS-C064", "BAMTS-C064"]);
+}
+
+#[test]
+fn dynamic_index_rejects_unknown_but_permits_ordinary_objects_without_no_implicit_any() {
+    let unknown_bare = "declare const x: unknown;\n\
+             declare const key: string;\n\
+             x[key];";
+    let unknown_assigned = "declare const x: unknown;\n\
+             declare const key: string;\n\
+             const n: number = x[key];";
+    let ordinary = "declare const o: { x: number };\n\
+             declare const key: string;\n\
+             o[key];";
+    for source in [unknown_bare, unknown_assigned] {
+        assert_eq!(
+            checker_codes_of(&check_text_with(source, ProgramCheckOptions::standard())),
+            [super::INVALID_INDEXED_ACCESS_KEY.as_str()],
+            "{source}"
+        );
+        assert_eq!(
+            checker_codes_of(&check_text_no_implicit_any(source)),
+            [super::INVALID_INDEXED_ACCESS_KEY.as_str()],
+            "{source}"
+        );
+    }
+    assert!(
+        checker_codes_of(&check_text_with(ordinary, ProgramCheckOptions::standard())).is_empty(),
+        "{:?}",
+        check_text_with(ordinary, ProgramCheckOptions::standard()).diagnostics()
+    );
+    assert_eq!(
+        checker_codes_of(&check_text_no_implicit_any(ordinary)),
+        [super::INVALID_INDEXED_ACCESS_KEY.as_str()]
+    );
+}
+
+#[test]
+fn generic_alias_identity_inference_supports_indexing_the_result() {
+    let source = "type Wrap<T> = T extends (...args: any[]) => any ? Record<string, T> : T[];\n\
+             declare function unwrap<T>(wrapped: Wrap<T>): T;\n\
+             function consume<T>(wrapped: Wrap<T>): void {\n\
+                 const unwrapped = unwrap(wrapped);\n\
+                 for (const key in unwrapped) {\n\
+                     unwrapped[key];\n\
+                 }\n\
+             }";
+    let result = check_text_no_implicit_any(source);
+    assert!(
+        checker_codes_of(&result).is_empty(),
+        "{:?}",
+        result.diagnostics()
+    );
+    let result = check_text_with(source, ProgramCheckOptions::standard());
+    assert!(
+        checker_codes_of(&result).is_empty(),
+        "{:?}",
+        result.diagnostics()
+    );
+}
+
+#[test]
+fn explicit_unknown_receiver_still_rejects_indexing_after_generic_recovery() {
+    let unknown_source = "declare const value: unknown;\n\
+             declare const key: string;\n\
+             value[key];";
+    for result in [
+        check_text_with(unknown_source, ProgramCheckOptions::standard()),
+        check_text_no_implicit_any(unknown_source),
+    ] {
+        assert_eq!(
+            checker_codes_of(&result),
+            [super::INVALID_INDEXED_ACCESS_KEY.as_str()]
+        );
+    }
+    let generic_source = "function read<T>(value: T, key: string) { return value[key]; }";
+    assert_eq!(
+        checker_codes_of(&check_text_no_implicit_any(generic_source)),
+        [super::INVALID_INDEXED_ACCESS_KEY.as_str()]
+    );
 }
 
 #[test]
@@ -13361,6 +13545,86 @@ fn legacy_function_new_requires_no_implicit_any_for_diagnostic() {
         )),
         [super::EXPRESSION_NOT_CONSTRUCTABLE.as_str()]
     );
+}
+
+#[test]
+fn legacy_function_new_validates_call_arguments_without_no_implicit_any() {
+    let bad_type = "function C(x: number) {}\nnew C(\"bad\");";
+    assert_eq!(
+        checker_codes_of(&check_text_with(bad_type, ProgramCheckOptions::standard())),
+        [super::ARGUMENT_NOT_ASSIGNABLE.as_str()]
+    );
+    let missing = "function C(x: number) {}\nnew C();";
+    assert_eq!(
+        checker_codes_of(&check_text_with(missing, ProgramCheckOptions::standard())),
+        [super::ARGUMENT_COUNT_MISMATCH.as_str()]
+    );
+    let valid = "function C(x: number) {}\nnew C(1);";
+    assert!(
+        checker_codes_of(&check_text_with(valid, ProgramCheckOptions::standard())).is_empty(),
+        "{:?}",
+        check_text_with(valid, ProgramCheckOptions::standard()).diagnostics()
+    );
+    assert_eq!(
+        checker_codes_of(&check_text_no_implicit_any(bad_type)),
+        [super::EXPRESSION_NOT_CONSTRUCTABLE.as_str()]
+    );
+}
+
+#[test]
+fn legacy_new_uses_the_bound_overloads_and_contextual_parameters() {
+    for source in [
+        r#"function C(x: number): void; function C(x: any) {} function use(C: (x: string) => void) { new C("ok"); }"#,
+        "function C<T extends string>(x: T): void; function C(x: string) {} new C('ok');",
+        "function C<T extends string>(x: T, y: T) {} new C('a', 'b');",
+        "function C<T extends string>(x: T, y: T) {} new C('b', 'a');",
+        r#"function C(opts: { a: number }) {} new C({ '\u0061': 1 });"#,
+        "function C(opts: { 16: string }) {} new C({ 0x10: 'ok' });",
+        "function C(opts: { kind: 'ok' }) {} new C({ kind: 'ok' });",
+    ] {
+        let result = check_text_with(source, ProgramCheckOptions::standard());
+        assert!(
+            checker_codes_of(&result).is_empty(),
+            "{source}: {:?}",
+            result.diagnostics()
+        );
+    }
+}
+
+#[test]
+fn legacy_new_still_rejects_shadowed_and_constrained_mismatches() {
+    for source in [
+        "function C(x: number): void; function C(x: any) {} function use(C: (x: string) => void) { new C(1); }",
+        "function C<T extends string>(x: T): void; function C(x: string) {} new C(1);",
+        "function C<T extends string>(x: T, y: T) {} new C('a', 2);",
+        "function C(opts: { kind: 'ok' }) {} new C({ kind: 'wrong' });",
+    ] {
+        let result = check_text_with(source, ProgramCheckOptions::standard());
+        assert!(
+            checker_codes_of(&result)
+                .iter()
+                .any(|code| code == super::ARGUMENT_NOT_ASSIGNABLE.as_str()),
+            "{source}: {:?}",
+            result.diagnostics()
+        );
+    }
+}
+
+#[test]
+fn legacy_new_rejects_cooked_keys_not_in_the_parameter_type() {
+    for source in [
+        r#"function C(opts: { a: number }) {} new C({ a: 1, '\u0062': 2 });"#,
+        "function C(opts: { 16: string }) {} new C({ 0x10: 'ok', 0x11: 'extra' });",
+    ] {
+        let result = check_text_with(source, ProgramCheckOptions::standard());
+        assert!(
+            checker_codes_of(&result)
+                .iter()
+                .any(|code| code == super::EXCESS_PROPERTY.as_str()),
+            "{source}: {:?}",
+            result.diagnostics()
+        );
+    }
 }
 
 #[test]

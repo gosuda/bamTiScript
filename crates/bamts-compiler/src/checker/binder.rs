@@ -4703,6 +4703,17 @@ impl TypeTable {
         }
     }
 
+    fn is_unknown_receiver(&mut self, object: TypeId) -> bool {
+        let view = self.indexed_access_view(object);
+        match self.get(view).clone() {
+            Type::Unknown => true,
+            Type::Union(members) => members
+                .into_iter()
+                .any(|member| self.is_unknown_receiver(member)),
+            _ => false,
+        }
+    }
+
     fn indexed_access_keyof_view(&mut self, view: TypeId) -> Option<TypeId> {
         if let Some(object) = self.current_object_view(view) {
             let mut members =
@@ -8688,6 +8699,13 @@ impl<'src> Binder<'src> {
                     &mut next_imported_symbol,
                 );
                 self.imported_type_planes.insert(input.symbol, type_id);
+                self.install_imported_alias_plane(
+                    input.symbol,
+                    input.source_model,
+                    input.type_parameters,
+                    source_type_id,
+                    type_id,
+                );
             }
             if let Some(slot) = self.symbol_types.get_mut(input.symbol.get() as usize) {
                 *slot = value_type_id;
@@ -11271,6 +11289,13 @@ impl<'src> Binder<'src> {
                     &mut next_imported_symbol,
                 );
                 self.imported_type_planes.insert(imported.symbol, type_id);
+                self.install_imported_alias_plane(
+                    imported.symbol,
+                    imported.source_model,
+                    imported.type_parameters,
+                    source_type_id,
+                    type_id,
+                );
             }
             self.symbol_types[imported.symbol.get() as usize] = value_type_id;
             self.type_state[imported.symbol.get() as usize] = TypeState::Done(value_type_id);
@@ -11354,6 +11379,45 @@ impl<'src> Binder<'src> {
             self.type_state.push(TypeState::Done(copied_type));
         }
         Ok(())
+    }
+
+    fn install_imported_alias_plane(
+        &mut self,
+        symbol: SymbolId,
+        source_model: &SemanticModel,
+        source_parameters: &[SymbolId],
+        source_plane: TypeId,
+        plane: TypeId,
+    ) {
+        let Some(parameters) = self.imported_type_parameters.get(&symbol) else {
+            return;
+        };
+        let matched = source_model
+            .symbols()
+            .iter()
+            .enumerate()
+            .any(|(index, candidate)| {
+                let candidate_id =
+                    SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
+                candidate.kind() == SymbolKind::TypeAlias
+                    && source_model.generic_type_parameters(candidate_id) == source_parameters
+                    && source_model.symbol_type(candidate_id) == source_plane
+            });
+        if !matched {
+            return;
+        }
+        self.types.declare_alias(symbol, parameters.clone());
+        let bounds = parameters
+            .iter()
+            .map(|parameter| {
+                TypeParameterBounds::new(
+                    self.types.type_parameter_constraint(*parameter),
+                    self.types.type_parameter_default(*parameter),
+                )
+            })
+            .collect();
+        self.types.finish_alias_bounds(symbol, bounds);
+        self.types.publish_alias_template(symbol, plane);
     }
 
     fn install_sibling_script_globals(
@@ -11443,6 +11507,13 @@ impl<'src> Binder<'src> {
                 }
                 if let Some(type_id) = type_plane_id {
                     self.imported_type_planes.insert(id, type_id);
+                    self.install_imported_alias_plane(
+                        id,
+                        sibling,
+                        sibling.generic_type_parameters(sibling_id),
+                        sibling.symbol_type(sibling_id),
+                        type_id,
+                    );
                 }
                 if !has_value {
                     self.scopes[module.0 as usize]
@@ -20503,14 +20574,6 @@ impl<'src> Binder<'src> {
         }
         let callee_type = self.legacy_type_of_expr(&new.callee, scope);
         let evaluation = self.evaluate_new(new, scope, callee_type);
-        let legacy_callable_constructor = !self.no_implicit_any
-            && evaluation
-                .mismatches
-                .iter()
-                .any(|mismatch| matches!(mismatch, CallMismatch::NotCallable))
-            && !self
-                .call_signature_groups(&new.callee, callee_type)
-                .is_empty();
         if evaluation.abstract_constructor {
             self.emit(
                 ABSTRACT_CONSTRUCTOR,
@@ -20519,9 +20582,6 @@ impl<'src> Binder<'src> {
             );
         }
         for mismatch in evaluation.mismatches {
-            if legacy_callable_constructor && matches!(mismatch, CallMismatch::NotCallable) {
-                continue;
-            }
             let (code, diagnostic_range, message) = match mismatch {
                 CallMismatch::NotCallable => (
                     EXPRESSION_NOT_CONSTRUCTABLE,
@@ -20557,7 +20617,29 @@ impl<'src> Binder<'src> {
         }
         let groups = self.construct_signature_groups_for_type(callee_type);
         if groups.is_empty() {
-            return CallEvaluation::failure(CallMismatch::NotCallable);
+            if self.no_implicit_any {
+                return CallEvaluation::failure(CallMismatch::NotCallable);
+            }
+            let call_groups = self.call_signature_groups(&new.callee, callee_type);
+            if call_groups.is_empty() {
+                return CallEvaluation::failure(CallMismatch::NotCallable);
+            }
+            let arguments = self.resolve_call_arguments(&new.arguments, scope);
+            let explicit_types = new
+                .type_arguments
+                .as_ref()
+                .map(|arguments| self.resolve_type_arguments(Some(arguments), scope));
+            let mut evaluation = self.evaluate_signature_groups(
+                call_groups,
+                &arguments,
+                explicit_types.as_deref(),
+                new.callee.range(),
+                scope,
+            );
+            if evaluation.mismatches.is_empty() {
+                evaluation.return_type = Some(self.types.any());
+            }
+            return evaluation;
         }
         let arguments = self.resolve_call_arguments(&new.arguments, scope);
         let explicit_types = new
@@ -21761,7 +21843,9 @@ impl<'src> Binder<'src> {
             let unconstrained_key = typescript
                 && self.types.is_unconstrained_index_key(key_type)
                 && !self.types.accepts_any_index(rejection_object_type);
-            let type_id = if unconstrained_key && self.no_implicit_any {
+            let unknown_receiver =
+                typescript && self.types.is_unknown_receiver(rejection_object_type);
+            let type_id = if unknown_receiver || (unconstrained_key && self.no_implicit_any) {
                 self.emit(
                     INVALID_INDEXED_ACCESS_KEY,
                     expression.range(),

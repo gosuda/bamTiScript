@@ -32,7 +32,6 @@ pub mod narrowing;
 pub mod overloads;
 pub mod relations;
 
-mod permissive_soundness;
 mod type_display;
 pub(crate) mod unused_imports;
 pub(crate) mod unused_locals;
@@ -573,12 +572,6 @@ pub fn check_source_with_lints_with_cancel(
 ) -> Result<Recovered<SemanticModel>, CheckCancelled> {
     cancel.check()?;
     let (mut model, mut diagnostics) = bind_source_with_cancel(source_file, cancel.clone())?;
-    permissive_soundness::validate(
-        source_file,
-        &model,
-        ProgramCheckOptions::standard(),
-        &mut diagnostics,
-    );
     model.replace_facts(crate::rules::semantic::collect_facts(source_file, &model));
     diagnostics.extend(analyze_warnings(source_file, levels));
     diagnostics.extend(crate::rules::analyze_semantic(
@@ -1111,40 +1104,15 @@ pub fn check_program_with_options_and_cancel(
         let imported =
             collect_imported_types_for_source(source_id, source, &tables, &mut member_cache);
         let sibling_scripts = sibling_script_models(&files, &script_ids, source_id);
-        let (mut model, mut core_diagnostics) =
-            bind_source_with_environment_and_imports_with_cancel(
-                source,
-                options.environment(),
-                source_is_module(source),
-                options,
-                &imported,
-                &sibling_scripts,
-                cancel.clone(),
-            )?;
-        permissive_soundness::validate(source, &model, options, &mut core_diagnostics);
-        if input.files.len() > 1
-            && !options.no_implicit_any()
-            && core_diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code() == UNUSED_EXPECT_ERROR)
-        {
-            let (_, strict_diagnostics) = bind_source_with_environment_and_imports_with_cancel(
-                source,
-                options.environment(),
-                source_is_module(source),
-                options.with_no_implicit_any(true),
-                &imported,
-                &sibling_scripts,
-                cancel.clone(),
-            )?;
-            core_diagnostics.retain(|diagnostic| {
-                diagnostic.code() != UNUSED_EXPECT_ERROR
-                    || strict_diagnostics.iter().any(|candidate| {
-                        candidate.code() == UNUSED_EXPECT_ERROR
-                            && candidate.range() == diagnostic.range()
-                    })
-            });
-        }
+        let (mut model, core_diagnostics) = bind_source_with_environment_and_imports_with_cancel(
+            source,
+            options.environment(),
+            source_is_module(source),
+            options,
+            &imported,
+            &sibling_scripts,
+            cancel.clone(),
+        )?;
         model.replace_facts(crate::rules::semantic::collect_facts(source, &model));
         if checked_sources.contains(&source_id) {
             diagnostics.extend(core_diagnostics);
