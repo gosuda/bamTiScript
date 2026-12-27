@@ -9,8 +9,8 @@ use bamts_cancel::CancellationToken;
 use super::binder::{Binder, ImportedSymbolType};
 use super::intrinsic_environment::{GlobalEnvironment, LibSet};
 use super::{
-    CheckCancelled, ProgramCheckOptions, SemanticModel, SymbolId, SymbolKind, UNUSED_EXPECT_ERROR,
-    source_is_module,
+    CheckCancelled, ProgramCheckOptions, ScopeKind, SemanticModel, SymbolId, SymbolKind,
+    UNUSED_EXPECT_ERROR, source_is_module,
 };
 use crate::diagnostic::Diagnostic;
 use crate::public_ast::{
@@ -19,8 +19,8 @@ use crate::public_ast::{
 };
 use crate::source::TextRange;
 use crate::syntax::{
-    ExportDeclaration, ExportDefaultValue, FunctionType, InterfaceDeclaration, NodeId, SourceFile,
-    Statement, Ty, TypeMember, TypeNode,
+    EntityName, ExportDeclaration, ExportDefaultValue, ExportNamedDeclaration, FunctionType,
+    InterfaceDeclaration, NodeId, SourceFile, Statement, Stmt, Ty, TypeMember, TypeNode,
 };
 
 fn type_node_has_conditional(node: &Ty) -> bool {
@@ -104,6 +104,12 @@ fn range_contains(outer: TextRange, inner: TextRange) -> bool {
     outer.start().get() <= inner.start().get() && inner.end().get() <= outer.end().get()
 }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum InterfaceGroup {
+    Bound(SymbolId),
+    Lexical(usize, String),
+}
+
 struct VarianceAstIndex {
     /// Leaves visited by variance-template passes inside conditional branches
     /// (`true_type` / `false_type`) of type alias declarations.
@@ -111,15 +117,15 @@ struct VarianceAstIndex {
     /// Declaration statement span for every `TypeAlias`, `Interface`, or
     /// `ImportEquals` declaration keyed by its `Stmt` `NodeId`.
     decl_ranges_by_node: HashMap<NodeId, TextRange>,
-    /// All interface fragment spans grouped by `(container_key, interface_name)`
-    /// so merged interface declarations preserve diagnostics from every fragment.
-    interface_fragments_by_name: HashMap<(usize, String), Vec<TextRange>>,
-    interface_container_by_first_node: HashMap<NodeId, (usize, String)>,
+    interface_fragments: HashMap<InterfaceGroup, Vec<TextRange>>,
+    interface_group_by_node: HashMap<NodeId, InterfaceGroup>,
 }
 
 struct IndexCollector<'ast> {
     source: &'ast SourceFile,
+    model: &'ast SemanticModel,
     index: VarianceAstIndex,
+    qualified_refs: Vec<(usize, usize, SymbolId)>,
     /// Stack of `(container_end_offset, container_id)` tracking active lexical blocks.
     container_stack: Vec<(usize, usize)>,
     next_container_id: usize,
@@ -142,6 +148,53 @@ impl<'ast> IndexCollector<'ast> {
         self.container_stack.push((end_offset, id));
     }
 
+    fn bind_namespace_groups(&mut self, namespace: NodeId, members: &[Stmt]) {
+        let Some(local_id) = self.model.namespace_local_scope(namespace) else {
+            return;
+        };
+        let local = self.model.scope(local_id);
+        let Some(parent) = local.parent().map(|id| self.model.scope(id)) else {
+            return;
+        };
+        let exports = match parent.kind() {
+            ScopeKind::Namespace => parent,
+            ScopeKind::Module => {
+                let Some(global) = parent.parent() else {
+                    return;
+                };
+                self.model.scope(global)
+            }
+            _ => return,
+        };
+        for member in members {
+            let (declaration, exported): (&Stmt, bool) = match member.data() {
+                Statement::Export(ExportDeclaration::Named(
+                    ExportNamedDeclaration::Declaration(inner),
+                )) => (inner, true),
+                Statement::Declare(inner) => (inner, true),
+                _ => (member, false),
+            };
+            let Statement::Interface(interface) = declaration.data() else {
+                continue;
+            };
+            let Some(name) = self.source.identifier_text(interface.name.data().token()) else {
+                continue;
+            };
+            let symbol = if exported {
+                exports.type_binding(&name)
+            } else {
+                local
+                    .type_binding(&name)
+                    .or_else(|| exports.type_binding(&name))
+            };
+            if let Some(symbol) = symbol {
+                self.index
+                    .interface_group_by_node
+                    .insert(declaration.id(), InterfaceGroup::Bound(symbol));
+            }
+        }
+    }
+
     fn record_interface(
         &mut self,
         stmt_id: NodeId,
@@ -153,19 +206,20 @@ impl<'ast> IndexCollector<'ast> {
             .container_stack
             .last()
             .map_or(0, |&(_, container_id)| container_id);
-        let name = self
-            .source
-            .token_text(interface.name.data().token())
-            .unwrap_or("")
-            .to_owned();
-        let key = (container, name);
-        self.index
-            .interface_container_by_first_node
+        let group = self
+            .index
+            .interface_group_by_node
             .entry(stmt_id)
-            .or_insert_with(|| key.clone());
+            .or_insert_with(|| {
+                let name = self
+                    .source
+                    .identifier_text(interface.name.data().token())
+                    .unwrap_or_default();
+                InterfaceGroup::Lexical(container, name.into_owned())
+            });
         self.index
-            .interface_fragments_by_name
-            .entry(key)
+            .interface_fragments
+            .entry(group.clone())
             .or_default()
             .push(stmt_range);
     }
@@ -184,6 +238,9 @@ impl<'ast> IndexCollector<'ast> {
                     false,
                     &mut self.index.conditional_leaves,
                 );
+            }
+            Statement::Namespace(namespace) => {
+                self.bind_namespace_groups(stmt_id, &namespace.body.data().statements);
             }
             Statement::Interface(interface) => {
                 self.record_interface(stmt_id, stmt_range, interface);
@@ -206,6 +263,22 @@ impl<'ast> Visitor<'ast> for IndexCollector<'ast> {
 
     fn visit(&mut self, node: NodeRef<'ast>) -> ControlFlow<Self::Break> {
         match node {
+            NodeRef::TypeNode(node) => {
+                // Qualified names are recorded as namespace paths, not symbol references.
+                if let TypeNode::Reference(reference) = node.data()
+                    && matches!(&reference.name, EntityName::Qualified { .. })
+                    && let Some(&symbol) = self
+                        .model
+                        .namespace_facts()
+                        .qualified_type_path(node.id())
+                        .and_then(|path| path.last())
+                    && is_recoverable_type_symbol(self.model, symbol)
+                {
+                    let range = node.range();
+                    self.qualified_refs
+                        .push((range.start().get(), range.end().get(), symbol));
+                }
+            }
             NodeRef::Block(block) => {
                 self.pop_finished_containers(block.range().start().get());
                 self.push_container(block.range().end().get());
@@ -384,8 +457,8 @@ fn declaration_ranges_for_symbol(
         return Vec::new();
     }
     if symbol.kind() == SymbolKind::Interface
-        && let Some(key) = index.interface_container_by_first_node.get(&decl_node)
-        && let Some(fragments) = index.interface_fragments_by_name.get(key)
+        && let Some(key) = index.interface_group_by_node.get(&decl_node)
+        && let Some(fragments) = index.interface_fragments.get(key)
     {
         return fragments.clone();
     }
@@ -442,12 +515,14 @@ pub(super) fn recover_variance_swallowed_diagnostics(
     cancel.check()?;
     let mut collector = IndexCollector {
         source,
+        model,
         index: VarianceAstIndex {
             conditional_leaves: Vec::new(),
             decl_ranges_by_node: HashMap::new(),
-            interface_fragments_by_name: HashMap::new(),
-            interface_container_by_first_node: HashMap::new(),
+            interface_fragments: HashMap::new(),
+            interface_group_by_node: HashMap::new(),
         },
+        qualified_refs: Vec::new(),
         container_stack: vec![(usize::MAX, 0)],
         next_container_id: 1,
     };
@@ -458,7 +533,7 @@ pub(super) fn recover_variance_swallowed_diagnostics(
     }
 
     let references = model.symbol_references();
-    let mut recoverable_refs = Vec::new();
+    let mut recoverable_refs = collector.qualified_refs;
     for (idx, &(ref_range, target_symbol)) in references.iter().enumerate() {
         if idx & 255 == 0 {
             cancel.check()?;
@@ -526,28 +601,84 @@ pub(super) fn recover_variance_swallowed_diagnostics(
         imported_types,
         sibling_scripts,
         &preseeded_nodes,
-        cancel,
+        cancel.clone(),
     )?;
 
-    // Drop any false unused `@ts-expect-error` emitted only because the
-    // variance pass truncated a diagnostic that consumed the directive.
-    diagnostics
-        .retain(|diag| diag.code() != UNUSED_EXPECT_ERROR || shadow_diagnostics.contains(diag));
+    merge_recovered_diagnostics(
+        diagnostics,
+        shadow_diagnostics,
+        &mut affected_decl_ranges,
+        &cancel,
+    )
+}
 
-    let mut added = false;
-    for diag in shadow_diagnostics {
-        if affected_decl_ranges
-            .iter()
-            .any(|&decl_range| range_contains(decl_range, diag.range()))
-            && !diagnostics.contains(&diag)
-        {
-            diagnostics.push(diag);
-            added = true;
+fn index_farthest_declaration_per_prefix(
+    ranges: &mut [TextRange],
+    cancel: &CancellationToken,
+) -> Result<(), CheckCancelled> {
+    cancel.check()?;
+    ranges.sort_unstable_by_key(|range| range.start());
+    for i in 1..ranges.len() {
+        if i & 255 == 0 {
+            cancel.check()?;
+        }
+        if ranges[i].end() <= ranges[i - 1].end() {
+            ranges[i] = ranges[i - 1];
         }
     }
-    if added {
+    Ok(())
+}
+
+fn merge_recovered_diagnostics(
+    diagnostics: &mut Vec<Diagnostic>,
+    shadow: Vec<Diagnostic>,
+    ranges: &mut [TextRange],
+    cancel: &CancellationToken,
+) -> Result<(), CheckCancelled> {
+    index_farthest_declaration_per_prefix(ranges, cancel)?;
+
+    let mut seen = HashSet::with_capacity(diagnostics.len());
+    for (idx, diag) in diagnostics.iter().enumerate() {
+        if idx & 255 == 0 {
+            cancel.check()?;
+        }
+        seen.insert(diag);
+    }
+
+    let mut shadow_unused = HashSet::new();
+    let mut recover_in_shadow_order = Vec::with_capacity(shadow.len());
+    for (idx, diag) in shadow.iter().enumerate() {
+        if idx & 255 == 0 {
+            cancel.check()?;
+        }
+        if diag.code() == UNUSED_EXPECT_ERROR {
+            shadow_unused.insert(diag);
+        }
+        let range = diag.range();
+        let end = ranges.partition_point(|decl| decl.start() <= range.start());
+        recover_in_shadow_order.push(
+            ranges[..end]
+                .last()
+                .is_some_and(|&decl| range_contains(decl, range))
+                && seen.insert(diag),
+        );
+    }
+    drop(seen);
+    cancel.check()?;
+
+    diagnostics.retain(|diag| diag.code() != UNUSED_EXPECT_ERROR || shadow_unused.contains(diag));
+    drop(shadow_unused);
+    let retained = diagnostics.len();
+    diagnostics.extend(
+        shadow
+            .into_iter()
+            .zip(recover_in_shadow_order)
+            .filter_map(|(diag, keep)| keep.then_some(diag)),
+    );
+    if diagnostics.len() != retained {
         diagnostics.sort_by_key(|diag| (diag.range().start().get(), diag.range().end().get()));
     }
+    cancel.check()?;
     Ok(())
 }
 
@@ -568,4 +699,188 @@ pub(super) fn recover_single_source_variance_diagnostics(
         &[],
         cancel,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CancellationToken, Diagnostic, TextRange, UNUSED_EXPECT_ERROR, merge_recovered_diagnostics,
+        recover_single_source_variance_diagnostics,
+    };
+    use crate::{
+        checker::{CANNOT_FIND_TYPE, check},
+        diagnostic::DiagnosticCode,
+        parser, scanner,
+        source::{ScriptKind, SourceId, SourceText, Utf16Pos},
+    };
+
+    fn range(start: usize, end: usize) -> TextRange {
+        TextRange::new(Utf16Pos::new(start), Utf16Pos::new(end)).expect("ordered test range")
+    }
+
+    #[test]
+    fn check_recovers_both_exported_interface_fragments_in_reopened_namespace() {
+        // Exported interfaces are lazy: the ordinary use forces the shadow binder
+        // to check their members outside the speculative variance pass.
+        let text = "type Outer<T> = T extends unknown ? N.Bad : never;
+                    namespace N { export interface Bad { a: MissingA; } }
+                    namespace N { export interface Bad { b: MissingB; } }
+                    type Use = N.Bad;";
+        let parsed = parser::parse(scanner::scan(
+            SourceId::new(0),
+            ScriptKind::TypeScript,
+            SourceText::new(text).expect("test source").into(),
+        ));
+        let checked = check(&parsed);
+        let missing: Vec<_> = checked
+            .diagnostics()
+            .iter()
+            .filter(|diag| diag.code() == CANNOT_FIND_TYPE)
+            .map(|diag| diag.range().start().get())
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                text.find("MissingA").unwrap(),
+                text.find("MissingB").unwrap()
+            ]
+        );
+        let mut recovery_only = Vec::new();
+        recover_single_source_variance_diagnostics(
+            parsed.product(),
+            checked.product(),
+            &mut recovery_only,
+            CancellationToken::new(),
+        )
+        .expect("fresh token");
+        let recovered: Vec<_> = recovery_only
+            .iter()
+            .filter(|diag| diag.code() == CANNOT_FIND_TYPE)
+            .map(|diag| diag.range().start().get())
+            .collect();
+        assert_eq!(recovered, missing);
+    }
+
+    #[test]
+    fn recovery_excludes_private_and_unrelated_nested_namespace_interfaces() {
+        let text = "type Outer<T> = T extends unknown ? Left.Inner.Bad : never;
+                    namespace Left { export namespace Inner { export interface Bad { a: MissingA; } } }
+                    namespace Right { export namespace Inner { export interface Bad { b: Other; } } }
+                    namespace Left { export namespace Inner { interface Bad { c: Private; } } }
+                    namespace Left { namespace Inner { export interface Bad { d: Hidden; } } type UseHidden = Inner.Bad; }
+                    namespace Left.Inner { export interface Bad { e: MissingE; } }
+                    type Use = [Left.Inner.Bad, Right.Inner.Bad];";
+        let parsed = parser::parse(scanner::scan(
+            SourceId::new(0),
+            ScriptKind::TypeScript,
+            SourceText::new(text).expect("test source").into(),
+        ));
+        let checked = check(&parsed);
+        for name in ["Other", "Private", "Hidden"] {
+            let start = text.find(name).unwrap();
+            assert!(
+                checked.diagnostics().iter().any(|diag| {
+                    diag.code() == CANNOT_FIND_TYPE && diag.range().start().get() == start
+                }),
+                "expected a diagnostic for {name} before filtering"
+            );
+        }
+        let mut recovery_only = Vec::new();
+        recover_single_source_variance_diagnostics(
+            parsed.product(),
+            checked.product(),
+            &mut recovery_only,
+            CancellationToken::new(),
+        )
+        .expect("fresh token");
+        let missing: Vec<_> = recovery_only
+            .iter()
+            .filter(|diag| diag.code() == CANNOT_FIND_TYPE)
+            .map(|diag| diag.range().start().get())
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                text.find("MissingA").unwrap(),
+                text.find("MissingE").unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn recovered_diagnostics_match_direct_scan_for_all_small_spans() {
+        let source = SourceId::new(0);
+        let code = DiagnosticCode::new("TEST");
+        let original = Diagnostic::error(code, source, range(2, 3), "missing");
+        let unused = Diagnostic::error(UNUSED_EXPECT_ERROR, source, range(9, 9), "unused");
+        let originals = vec![
+            unused.clone(),
+            original.clone(),
+            unused.clone().with_note("absent from shadow"),
+            original.clone(),
+            unused.clone(),
+        ];
+        let mut shadow = vec![
+            unused,
+            original.clone().with_note("z"),
+            original.clone().with_note("a"),
+            original.clone().with_note("z"),
+            original,
+        ];
+        for start in (0..=9).rev() {
+            for end in start..=9 {
+                shadow.push(Diagnostic::error(code, source, range(start, end), "other"));
+            }
+        }
+
+        for ranges in [
+            vec![],
+            vec![range(5, 8), range(1, 3)],
+            vec![range(2, 4), range(1, 8), range(3, 3)],
+            vec![range(4, 8), range(1, 6)],
+            vec![range(1, 6), range(1, 6), range(1, 3)],
+            vec![range(4, 8), range(1, 4)],
+        ] {
+            let mut expected = originals.clone();
+            expected.retain(|diag| diag.code() != UNUSED_EXPECT_ERROR || shadow.contains(diag));
+            let retained = expected.len();
+            for diag in &shadow {
+                let span = diag.range();
+                if ranges
+                    .iter()
+                    .any(|decl| decl.start() <= span.start() && span.end() <= decl.end())
+                    && !expected.contains(diag)
+                {
+                    expected.push(diag.clone());
+                }
+            }
+            if expected.len() != retained {
+                expected.sort_by_key(|diag| (diag.range().start(), diag.range().end()));
+            }
+
+            let mut actual = originals.clone();
+            merge_recovered_diagnostics(
+                &mut actual,
+                shadow.clone(),
+                &mut ranges.clone(),
+                &CancellationToken::new(),
+            )
+            .expect("fresh token");
+            assert_eq!(actual, expected, "declarations: {ranges:?}");
+        }
+    }
+
+    #[test]
+    fn cancelled_recovery_does_not_remove_unused_directives() {
+        let unused =
+            Diagnostic::error(UNUSED_EXPECT_ERROR, SourceId::new(0), range(0, 1), "unused");
+        let mut diagnostics = vec![unused.clone()];
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(
+            merge_recovered_diagnostics(&mut diagnostics, Vec::new(), &mut [range(1, 2)], &cancel)
+                .is_err()
+        );
+        assert_eq!(diagnostics, [unused]);
+    }
 }
