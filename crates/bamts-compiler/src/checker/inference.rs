@@ -1651,7 +1651,7 @@ impl<'table> InferenceContext<'table> {
             }
             let Some(declared_parameter) = declared_parameters.get(index) else {
                 break;
-            }
+            };
             let Type::Named(symbol) = self.table.get(parameter.type_id()) else {
                 continue;
             };
