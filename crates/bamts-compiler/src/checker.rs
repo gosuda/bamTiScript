@@ -572,6 +572,12 @@ pub fn check_source_with_lints_with_cancel(
 ) -> Result<Recovered<SemanticModel>, CheckCancelled> {
     cancel.check()?;
     let (mut model, mut diagnostics) = bind_source_with_cancel(source_file, cancel.clone())?;
+    variance_recovery::recover_single_source_variance_diagnostics(
+        source_file,
+        &model,
+        &mut diagnostics,
+        cancel.clone(),
+    )?;
     model.replace_facts(crate::rules::semantic::collect_facts(source_file, &model));
     diagnostics.extend(analyze_warnings(source_file, levels));
     diagnostics.extend(crate::rules::analyze_semantic(
@@ -1104,15 +1110,29 @@ pub fn check_program_with_options_and_cancel(
         let imported =
             collect_imported_types_for_source(source_id, source, &tables, &mut member_cache);
         let sibling_scripts = sibling_script_models(&files, &script_ids, source_id);
-        let (mut model, core_diagnostics) = bind_source_with_environment_and_imports_with_cancel(
-            source,
-            options.environment(),
-            source_is_module(source),
-            options,
-            &imported,
-            &sibling_scripts,
-            cancel.clone(),
-        )?;
+        let (mut model, mut core_diagnostics) =
+            bind_source_with_environment_and_imports_with_cancel(
+                source,
+                options.environment(),
+                source_is_module(source),
+                options,
+                &imported,
+                &sibling_scripts,
+                cancel.clone(),
+            )?;
+        if checked_sources.contains(&source_id) {
+            variance_recovery::recover_variance_swallowed_diagnostics(
+                source,
+                &model,
+                &mut core_diagnostics,
+                options.environment(),
+                source_is_module(source),
+                options,
+                &imported,
+                &sibling_scripts,
+                cancel.clone(),
+            )?;
+        }
         model.replace_facts(crate::rules::semantic::collect_facts(source, &model));
         if checked_sources.contains(&source_id) {
             diagnostics.extend(core_diagnostics);
@@ -1178,5 +1198,9 @@ pub fn check_program_with_options_and_cancel(
 mod imports;
 use self::imports::*;
 
+mod variance_recovery;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod variance_tests;

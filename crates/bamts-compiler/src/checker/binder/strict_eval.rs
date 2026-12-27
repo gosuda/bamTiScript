@@ -1,13 +1,43 @@
-use super::{Binder, ScopeId, ScopeKind, SymbolKind};
+use super::{
+    Binder, GlobalEnvironment, ImportedSymbolType, ScopeId, ScopeKind, SemanticModel, SymbolKind,
+};
 use crate::checker::diagnostic_messages::{Args, by_u32};
 use crate::checker::{
-    EVAL_OR_ARGUMENTS_IN_CLASS, EVAL_OR_ARGUMENTS_IN_MODULE, EVAL_OR_ARGUMENTS_IN_STRICT_MODE,
+    CheckCancelled, EVAL_OR_ARGUMENTS_IN_CLASS, EVAL_OR_ARGUMENTS_IN_MODULE,
+    EVAL_OR_ARGUMENTS_IN_STRICT_MODE, ProgramCheckOptions,
 };
-use crate::diagnostic::DiagnosticCode;
+use crate::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::source::TextRange;
-use crate::syntax::{Ty, TypeMember, TypeNode};
+use crate::syntax::{NodeId, SourceFile, Ty, TypeMember, TypeNode};
 
 impl<'src> Binder<'src> {
+    /// Re-binds `source` with `preseeded_error_nodes` pre-populated as `Type::Error`
+    /// in `Binder::type_nodes`, so `resolve_variance_type` does not speculatively
+    /// resolve declarations inside conditional branches during its truncation window.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors bind_source_with_environment_and_imports_with_cancel with preseeded node set"
+    )]
+    pub(crate) fn bind_source_with_preseeded_error_nodes(
+        source: &'src SourceFile,
+        environment: GlobalEnvironment,
+        is_module: bool,
+        options: ProgramCheckOptions,
+        imported_types: &[ImportedSymbolType<'_>],
+        sibling_scripts: &[&SemanticModel],
+        preseeded_error_nodes: &[NodeId],
+        cancel: bamts_cancel::CancellationToken,
+    ) -> Result<(SemanticModel, Vec<Diagnostic>), CheckCancelled> {
+        let mut binder =
+            Binder::with_environment_and_cancel(source, environment, is_module, options, cancel);
+        let error = binder.types.error_type();
+        for &node_id in preseeded_error_nodes {
+            binder.type_nodes.insert(node_id, error);
+        }
+        binder.run_with_imported_types_and_cancel(imported_types, sibling_scripts)?;
+        binder.finish()
+    }
+
     pub(super) fn scope_enclosed_in_class(&self, scope: ScopeId) -> bool {
         let mut current = Some(scope);
         while let Some(id) = current {
