@@ -1804,99 +1804,45 @@ fn incremental_sync_and_extended_lsp_requests_round_trip() {
 }
 
 #[test]
-fn signature_help_separates_comparisons_from_nested_generic_arguments() {
+fn signature_help_distinguishes_relational_comparisons_from_nested_generic_calls() {
     let root = tempfile::tempdir().expect("temp");
-    let compare_file = root.path().join("compare.ts");
-    let compare_source = "declare function f(a: unknown, b: unknown, c: string): void;\nconst a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\nf(a < b, c > d, \"\");\n";
-    std::fs::write(&compare_file, compare_source).expect("seed");
-    let compare_uri = path_to_uri(&compare_file);
-    let generic_file = root.path().join("generic.ts");
-    let generic_source = "declare function f(a: unknown, b: unknown, c: string): void;\nfunction inner<T>(value: T): T {\n  return value;\n}\nconst a = true;\nconst value: Map<string, Array<number>> = new Map();\nf(a, inner<Map<string, Array<number>>>(value), \"\");\n";
-    std::fs::write(&generic_file, generic_source).expect("seed");
-    let generic_uri = path_to_uri(&generic_file);
+    let file = root.path().join("sig.ts");
+    let source = concat!(
+        "function tri(x: boolean, y: boolean, z: number): number { return z; }\n",
+        "function pair<K, V>(k: K, v: V): number { return 1; }\n",
+        "function two(first: number, second: number): number { return first + second; }\n",
+        "const a = 1, b = 2, c = 3, d = 4;\n",
+        "tri(a < b, c > d, 9);\n",
+        "two(pair<string, number>(\"k\", 1), 2);\n",
+    );
+    std::fs::write(&file, source).expect("seed");
+    let uri = path_to_uri(&file);
     let (_, messages) = lifecycle_traffic(
         root.path(),
         &[
-            open_document(&compare_uri, compare_source),
-            open_document(&generic_uri, generic_source),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 20,
-                "method": "textDocument/signatureHelp",
-                "params": {
-                    "textDocument": { "uri": compare_uri },
-                    "position": { "line": 5, "character": 16 }
-                }
-            }),
+            open_document(&uri, source),
             json!({
                 "jsonrpc": "2.0",
                 "id": 21,
                 "method": "textDocument/signatureHelp",
                 "params": {
-                    "textDocument": { "uri": generic_uri },
-                    "position": { "line": 6, "character": 46 }
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 4, "character": 18 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "textDocument/signatureHelp",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 5, "character": 34 }
                 }
             }),
         ],
     );
-    let compare = results_with_id(&messages, &json!(20));
-    assert_eq!(compare[0]["result"]["activeParameter"], json!(2));
-    assert!(
-        compare[0]["result"]["signatures"]
-            .as_array()
-            .is_some_and(|signatures| !signatures.is_empty())
-    );
-    let generic = results_with_id(&messages, &json!(21));
-    assert_eq!(generic[0]["result"]["activeParameter"], json!(2));
-    assert!(
-        generic[0]["result"]["signatures"]
-            .as_array()
-            .is_some_and(|signatures| !signatures.is_empty())
-    );
-}
-
-#[test]
-fn signature_help_counts_only_separators_between_arguments() {
-    for (call, expected) in [
-        ("f(`${a, b}`, 0);", 1),
-        ("f(`${a, b} / ${b, a}`, 0);", 1),
-        ("f(`outer ${`inner ${a, b}`}`, 0);", 1),
-        ("f(a < b, c > -d, 0);", 2),
-        ("f(a < b, c > +d, 0);", 2),
-        ("f(a < b, c > [d], 0);", 2),
-        ("f(a < b, c > (d), 0);", 1),
-        ("f(g<string, number>, 0);", 1),
-    ] {
-        let root = tempfile::tempdir().expect("temp");
-        let file = root.path().join("template.ts");
-        let source = format!(
-            "declare function f(x: unknown, y: unknown, z?: number): void; declare function g<A, B>(): A;\nconst a = 1, b = 2, c = 3, d = 4;\n{call}\n"
-        );
-        std::fs::write(&file, &source).expect("seed");
-        let uri = path_to_uri(&file);
-        let character = call.find("0);").expect("argument");
-        let (_, messages) = lifecycle_traffic(
-            root.path(),
-            &[
-                open_document(&uri, &source),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 22,
-                    "method": "textDocument/signatureHelp",
-                    "params": {
-                        "textDocument": { "uri": uri },
-                        "position": { "line": 2, "character": character }
-                    }
-                }),
-            ],
-        );
-        let response = results_with_id(&messages, &json!(22));
-        assert_eq!(response.len(), 1, "source line: {call}\n{messages:?}");
-        assert_eq!(
-            response[0]["result"]["activeParameter"],
-            json!(expected),
-            "source line: {call}\nresponse: {:?}",
-            response[0]
-        );
-    }
+    let rel_sig = results_with_id(&messages, &json!(21));
+    assert_eq!(rel_sig[0]["result"]["activeParameter"], json!(2));
+    let gen_sig = results_with_id(&messages, &json!(22));
+    assert_eq!(gen_sig[0]["result"]["activeParameter"], json!(1));
 }

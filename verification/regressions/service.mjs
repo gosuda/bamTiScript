@@ -278,6 +278,9 @@ test("LSP 3.17 pull diagnostics unchanged resultId, token-aware signatureHelp, a
       "  return value.repeat(count);",
       "}",
       'greet<Map<string, number>>("a,b)c", 2);',
+      "function tri(x: boolean, y: boolean, z: number): number { return z; }",
+      "const a = 1, b = 2, c = 3, d = 4;",
+      "tri(a < b, c > d, 9);",
       "",
     ].join("\n");
     writeFileSync(file, text);
@@ -326,7 +329,13 @@ test("LSP 3.17 pull diagnostics unchanged resultId, token-aware signatureHelp, a
         method: "textDocument/rename",
         params: { textDocument: { uri }, position: { line: 1, character: 9 }, newName: "renamed" },
       },
-      { jsonrpc: "2.0", id: 5, method: "shutdown", params: null },
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "textDocument/signatureHelp",
+        params: { textDocument: { uri }, position: { line: 7, character: 18 } },
+      },
+      { jsonrpc: "2.0", id: 6, method: "shutdown", params: null },
       { jsonrpc: "2.0", method: "exit", params: null },
     ]);
 
@@ -362,6 +371,8 @@ test("LSP 3.17 pull diagnostics unchanged resultId, token-aware signatureHelp, a
 
     const sigResp = responses.find((m) => m.id === 3);
     assert.equal(sigResp?.result?.activeParameter, 1);
+    const relSigResp = responses.find((m) => m.id === 5);
+    assert.equal(relSigResp?.result?.activeParameter, 2);
 
     const renameResp = responses.find((m) => m.id === 4);
     const edits = renameResp?.result?.changes?.[uri] ?? [];
