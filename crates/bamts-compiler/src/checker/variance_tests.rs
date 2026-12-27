@@ -208,6 +208,41 @@ fn matching_callback_taking_contravariant_interface_or_class_flips_to_covariant(
 }
 
 #[test]
+fn conditional_callback_in_either_branch_infers_the_common_input_in_both_orders() {
+    let callback = "(arg: T) => void";
+    for other in ["unknown", "any", "never"] {
+        for (bound, yes, no) in [("number", callback, other), ("string", other, callback)] {
+            let conditional = format!("T extends {bound} ? {yes} : {no}");
+            for body in [format!("{{ run: {conditional} }}"), conditional] {
+                let declarations = format!(
+                    "type Callback<T> = {body};
+                     declare function choose<T>(a: Callback<T>, b: Callback<T>): T;
+                     declare const many: Callback<number>;
+                     declare const one: Callback<1>;"
+                );
+                let accepted = checker_codes(&format!(
+                    "{declarations}
+                     const forward: 1 = choose(many, one);
+                     const reversed: 1 = choose(one, many);"
+                ));
+                assert!(accepted.is_empty(), "{body}: {accepted:?}");
+
+                let rejected = checker_codes(&format!(
+                    "{declarations}
+                     const forward: 2 = choose(many, one);
+                     const reversed: 2 = choose(one, many);"
+                ));
+                assert_eq!(
+                    rejected,
+                    vec![TYPE_NOT_ASSIGNABLE.as_str(), TYPE_NOT_ASSIGNABLE.as_str()],
+                    "{body}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn matching_conditional_nested_inside_object_signature_and_reference_preserves_variance() {
     let codes = checker_codes(
         "type Handler<T> = { run: T extends number ? (x: T) => void : never };

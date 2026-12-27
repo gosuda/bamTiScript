@@ -23205,26 +23205,14 @@ impl<'src> Binder<'src> {
         resolved
     }
 
-    /// Resolves an alias body for variance tallying: conditional nodes
-    /// become the union of their branches and composite nodes are
-    /// rebuilt around them. Every other node reuses the type recorded
-    /// by the normal resolution pass, resolving only branch-internal
-    /// nodes that pass did not visit.
     fn resolve_variance_type(&mut self, node: &'src Ty, scope: ScopeId) -> TypeId {
         match node.data() {
             TypeNode::Conditional(conditional) => {
                 let true_type = self.resolve_variance_type(&conditional.true_type, scope);
                 let false_type = self.resolve_variance_type(&conditional.false_type, scope);
-                self.types.union(&[true_type, false_type])
+                self.types.intersection(vec![true_type, false_type])
             }
-            TypeNode::Union(members) => {
-                let resolved: Vec<TypeId> = members
-                    .iter()
-                    .map(|member| self.resolve_variance_type(member, scope))
-                    .collect();
-                self.types.union(&resolved)
-            }
-            TypeNode::Intersection(members) => {
+            TypeNode::Union(members) | TypeNode::Intersection(members) => {
                 let resolved: Vec<TypeId> = members
                     .iter()
                     .map(|member| self.resolve_variance_type(member, scope))

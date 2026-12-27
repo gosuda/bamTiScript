@@ -263,17 +263,10 @@ impl<'src> Binder<'src> {
             TypeNode::Conditional(conditional) => {
                 let true_type = self.resolve_deep_variance_type(&conditional.true_type, scope);
                 let false_type = self.resolve_deep_variance_type(&conditional.false_type, scope);
-                self.types.union(&[true_type, false_type])
+                self.types.intersection(vec![true_type, false_type])
             }
             TypeNode::Parenthesized(inner) => self.resolve_deep_variance_type(inner, scope),
-            TypeNode::Union(members) => {
-                let resolved: Vec<TypeId> = members
-                    .iter()
-                    .map(|member| self.resolve_deep_variance_type(member, scope))
-                    .collect();
-                self.types.union(&resolved)
-            }
-            TypeNode::Intersection(members) => {
+            TypeNode::Union(members) | TypeNode::Intersection(members) => {
                 let resolved: Vec<TypeId> = members
                     .iter()
                     .map(|member| self.resolve_deep_variance_type(member, scope))
