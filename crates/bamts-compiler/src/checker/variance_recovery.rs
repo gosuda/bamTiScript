@@ -19,8 +19,8 @@ use crate::public_ast::{
 };
 use crate::source::TextRange;
 use crate::syntax::{
-    ExportDeclaration, ExportNamedDeclaration, FunctionType, NodeId, SourceFile, Statement, Ty,
-    TypeMember, TypeNode,
+    ExportDeclaration, ExportDefaultValue, FunctionType, InterfaceDeclaration, NodeId, SourceFile,
+    Statement, Ty, TypeMember, TypeNode,
 };
 
 fn type_node_has_conditional(node: &Ty) -> bool {
@@ -120,12 +120,62 @@ struct VarianceAstIndex {
 struct IndexCollector<'ast> {
     source: &'ast SourceFile,
     index: VarianceAstIndex,
-    container_stack: Vec<usize>,
+    /// Stack of `(container_end_offset, container_id)` tracking active lexical blocks.
+    container_stack: Vec<(usize, usize)>,
     next_container_id: usize,
 }
 
 impl<'ast> IndexCollector<'ast> {
-    fn record_statement(&mut self, stmt_id: NodeId, stmt_range: TextRange, data: &'ast Statement) {
+    fn pop_finished_containers(&mut self, current_start: usize) {
+        while self
+            .container_stack
+            .last()
+            .is_some_and(|&(end, _)| end <= current_start)
+        {
+            self.container_stack.pop();
+        }
+    }
+
+    fn push_container(&mut self, end_offset: usize) {
+        let id = self.next_container_id;
+        self.next_container_id += 1;
+        self.container_stack.push((end_offset, id));
+    }
+
+    fn record_interface(
+        &mut self,
+        stmt_id: NodeId,
+        stmt_range: TextRange,
+        interface: &'ast InterfaceDeclaration,
+    ) {
+        self.index.decl_ranges_by_node.insert(stmt_id, stmt_range);
+        let container = self
+            .container_stack
+            .last()
+            .map_or(0, |&(_, container_id)| container_id);
+        let name = self
+            .source
+            .token_text(interface.name.data().token())
+            .unwrap_or("")
+            .to_owned();
+        let key = (container, name);
+        self.index
+            .interface_container_by_first_node
+            .entry(stmt_id)
+            .or_insert_with(|| key.clone());
+        self.index
+            .interface_fragments_by_name
+            .entry(key)
+            .or_default()
+            .push(stmt_range);
+    }
+
+    fn record_direct_statement(
+        &mut self,
+        stmt_id: NodeId,
+        stmt_range: TextRange,
+        data: &'ast Statement,
+    ) {
         match data {
             Statement::TypeAlias(alias) => {
                 self.index.decl_ranges_by_node.insert(stmt_id, stmt_range);
@@ -136,32 +186,15 @@ impl<'ast> IndexCollector<'ast> {
                 );
             }
             Statement::Interface(interface) => {
-                self.index.decl_ranges_by_node.insert(stmt_id, stmt_range);
-                let container = self.container_stack.last().copied().unwrap_or(0);
-                let name = self
-                    .source
-                    .token_text(interface.name.data().token())
-                    .unwrap_or("")
-                    .to_owned();
-                let key = (container, name);
-                self.index
-                    .interface_container_by_first_node
-                    .entry(stmt_id)
-                    .or_insert_with(|| key.clone());
-                self.index
-                    .interface_fragments_by_name
-                    .entry(key)
-                    .or_default()
-                    .push(stmt_range);
+                self.record_interface(stmt_id, stmt_range, interface);
             }
             Statement::ImportEquals(_) => {
                 self.index.decl_ranges_by_node.insert(stmt_id, stmt_range);
             }
-            Statement::Export(ExportDeclaration::Named(ExportNamedDeclaration::Declaration(
-                inner,
-            )))
-            | Statement::Declare(inner) => {
-                self.record_statement(inner.id(), inner.range(), inner.data());
+            Statement::Export(ExportDeclaration::Default(default)) => {
+                if let ExportDefaultValue::Interface(interface) = &default.value {
+                    self.record_interface(stmt_id, stmt_range, interface);
+                }
             }
             _ => {}
         }
@@ -174,16 +207,19 @@ impl<'ast> Visitor<'ast> for IndexCollector<'ast> {
     fn visit(&mut self, node: NodeRef<'ast>) -> ControlFlow<Self::Break> {
         match node {
             NodeRef::Block(block) => {
-                let id = self.next_container_id;
-                self.next_container_id += 1;
-                self.container_stack.push(id);
-                for statement in &block.data().statements {
-                    self.record_statement(statement.id(), statement.range(), statement.data());
-                }
+                self.pop_finished_containers(block.range().start().get());
+                self.push_container(block.range().end().get());
             }
-            NodeRef::SourceFile(file) => {
-                for statement in file.statements() {
-                    self.record_statement(statement.id(), statement.range(), statement.data());
+            NodeRef::Statement(statement) => {
+                self.pop_finished_containers(statement.range().start().get());
+                if matches!(statement.data(), Statement::Block(_) | Statement::Switch(_)) {
+                    self.push_container(statement.range().end().get());
+                } else {
+                    self.record_direct_statement(
+                        statement.id(),
+                        statement.range(),
+                        statement.data(),
+                    );
                 }
             }
             _ => {}
@@ -412,7 +448,7 @@ pub(super) fn recover_variance_swallowed_diagnostics(
             interface_fragments_by_name: HashMap::new(),
             interface_container_by_first_node: HashMap::new(),
         },
-        container_stack: vec![0],
+        container_stack: vec![(usize::MAX, 0)],
         next_container_id: 1,
     };
     let _ = visit_source_file(source, &mut collector);

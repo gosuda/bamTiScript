@@ -360,3 +360,91 @@ fn generator_and_iterator_aliases_with_conditional_arguments_preserve_next_input
         vec![TYPE_NOT_ASSIGNABLE.as_str(), TYPE_NOT_ASSIGNABLE.as_str()]
     );
 }
+
+#[test]
+fn matching_diamond_over_recursive_leaf_memoizes_acyclic_wrappers_in_linear_time() {
+    let mut source = String::from(
+        "type Tree<T> = { value: T; children: Tree<T>[] };\n\
+         type A0<T> = Tree<T>;\n\
+         type B0<T> = Tree<T>;\n",
+    );
+    for level in 1..=24 {
+        let prev = level - 1;
+        source.push_str(&format!(
+            "type A{level}<T> = [A{prev}<T>, B{prev}<T>];\n\
+             type B{level}<T> = [A{prev}<T>, B{prev}<T>];\n"
+        ));
+    }
+    source.push_str(
+        "declare function choose<T>(a: A24<T>, b: A24<T>): T;\n\
+         declare const wide: A24<number>;\n\
+         declare const narrow: A24<1>;\n\
+         const accepted: number = choose(wide, narrow);\n\
+         const rejected: 1 = choose(wide, narrow);\n",
+    );
+
+    let started = Instant::now();
+    let codes = checker_codes(&source);
+    assert!(
+        started.elapsed().as_secs() < 5,
+        "diamond over recursive leaf took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn mixed_method_and_function_property_interface_prioritizes_strict_contravariance() {
+    let codes = checker_codes(
+        "interface MixedListener<T> { on(value: T): void; strict: (value: T) => void; }
+         type Wrapped<T> = { listener: MixedListener<T> };
+         declare function choose<T>(a: Wrapped<T>, b: Wrapped<T>): T;
+         declare const wide: Wrapped<number>;
+         declare const narrow: Wrapped<1>;
+         const r1: 1 = choose(wide, narrow);
+         const r2: 1 = choose(narrow, wide);
+         const bad: \"no\" = choose(wide, narrow);",
+    );
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn object_type_alias_methods_preserve_bivariance_directly_and_nested() {
+    let codes = checker_codes(
+        "type Listener<T> = { on(value: T): void };
+         declare function choose<T>(a: Listener<T>, b: Listener<T>): T;
+         declare const l1: Listener<1>;
+         declare const l2: Listener<2>;
+         const direct1: 1 | 2 = choose(l1, l2);
+         const direct2: 1 | 2 = choose(l2, l1);
+         const directBad: 1 = choose(l1, l2);
+
+         type Nested<T> = { inner: Listener<T> };
+         declare function chooseNested<T>(a: Nested<T>, b: Nested<T>): T;
+         declare const n1: Nested<1>;
+         declare const n2: Nested<2>;
+         const nested1: 1 | 2 = chooseNested(n1, n2);
+         const nested2: 1 | 2 = chooseNested(n2, n1);
+         const nestedBad: 1 = chooseNested(n1, n2);",
+    );
+    assert_eq!(
+        codes,
+        vec![TYPE_NOT_ASSIGNABLE.as_str(), TYPE_NOT_ASSIGNABLE.as_str()]
+    );
+}
+
+#[test]
+fn conditional_variance_pass_recovers_diagnostics_inside_statement_blocks() {
+    let codes = checker_codes(
+        "{
+             type Outer<T> = T extends unknown ? [Bad, Mid] : never;
+             type Bad = MissingA;
+             interface Mid { ok: number; }
+             interface Mid { broken: MissingB; }
+         }",
+    );
+    assert_eq!(
+        codes,
+        vec![CANNOT_FIND_TYPE.as_str(), CANNOT_FIND_TYPE.as_str()]
+    );
+}
