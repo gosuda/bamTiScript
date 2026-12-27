@@ -45,14 +45,14 @@ use std::fmt;
 use bamts_bytecode::EcmaString;
 use bamts_cancel::{CancellationToken, Cancelled};
 
+pub(crate) use binder::{
+    Binder, EnumBindingView, ImportedSymbolType, bind_source_with_cancel,
+    bind_source_with_environment_and_cancel, bind_source_with_environment_and_imports_with_cancel,
+    is_numeric_enum_initializer, source_is_module,
+};
 pub use binder::{
     DeclarationOccurrence, PropertyType, Scope, ScopeId, ScopeKind, SemanticModel, Symbol,
     SymbolId, SymbolKind, Type, TypeId, TypeTable,
-};
-pub(crate) use binder::{
-    EnumBindingView, ImportedSymbolType, bind_source_with_cancel,
-    bind_source_with_environment_and_cancel, bind_source_with_environment_and_imports_with_cancel,
-    is_numeric_enum_initializer, source_is_module,
 };
 pub use inference::{
     InferenceContext, InferenceParameter, InferencePriority, InferenceProvenance,
@@ -571,7 +571,10 @@ pub fn check_source_with_lints_with_cancel(
     cancel: CancellationToken,
 ) -> Result<Recovered<SemanticModel>, CheckCancelled> {
     cancel.check()?;
-    let (mut model, mut diagnostics) = bind_source_with_cancel(source_file, cancel.clone())?;
+    Binder::clear_pending_variance_state();
+    let bind_res = bind_source_with_cancel(source_file, cancel.clone());
+    Binder::clear_pending_variance_state();
+    let (mut model, mut diagnostics) = bind_res?;
     variance_recovery::recover_single_source_variance_diagnostics(
         source_file,
         &model,
@@ -1008,6 +1011,7 @@ pub fn check_program_with_options_and_cancel(
     for recovered in input.files {
         cancel.check()?;
         let source = recovered.product();
+        Binder::clear_pending_variance_state();
         let (model, _) = bind_source_with_environment_and_cancel(
             source,
             options.environment(),

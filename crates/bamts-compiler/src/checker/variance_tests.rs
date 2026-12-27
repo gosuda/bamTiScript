@@ -165,3 +165,96 @@ fn conditional_variance_pass_preserves_diagnostics_in_program_check() {
         .collect();
     assert_eq!(codes, vec![CANNOT_FIND_TYPE.as_str()]);
 }
+
+#[test]
+fn matching_interface_consumer_wrapper_composes_double_flip_to_covariant() {
+    let codes = checker_codes(
+        "interface Consumer<X> { consume: (value: X) => void; }
+         type Wrapped<T> = Consumer<(value: T) => void>;
+         declare function choose<T>(a: Wrapped<T>, b: Wrapped<T>): T;
+         declare const wide: Wrapped<number>;
+         declare const narrow: Wrapped<1>;
+         const accepted: number = choose(wide, narrow);
+         const accepted_reversed: number = choose(narrow, wide);
+         const rejected: 1 = choose(wide, narrow);",
+    );
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn matching_callback_taking_contravariant_interface_or_class_flips_to_covariant() {
+    let codes = checker_codes(
+        "interface Sink<T> { run: (x: T) => void; }
+         type Wrapped<T> = (sink: Sink<T>) => void;
+         declare function choose<T>(a: Wrapped<T>, b: Wrapped<T>): T;
+         declare const wide: Wrapped<number>;
+         declare const narrow: Wrapped<1>;
+         const accepted: number = choose(wide, narrow);
+         const accepted_reversed: number = choose(narrow, wide);
+         const rejected: 1 = choose(wide, narrow);
+
+         class ClassSink<U> { fnProp!: (x: U) => void; }
+         type ClassWrapped<T> = (sink: ClassSink<T>) => void;
+         declare function chooseClass<T>(a: ClassWrapped<T>, b: ClassWrapped<T>): T;
+         declare const cWide: ClassWrapped<number>;
+         declare const cNarrow: ClassWrapped<1>;
+         const cAccepted: number = chooseClass(cWide, cNarrow);
+         const cRejected: 1 = chooseClass(cWide, cNarrow);",
+    );
+    assert_eq!(
+        codes,
+        vec![TYPE_NOT_ASSIGNABLE.as_str(), TYPE_NOT_ASSIGNABLE.as_str()]
+    );
+}
+
+#[test]
+fn matching_conditional_nested_inside_object_signature_and_reference_preserves_variance() {
+    let codes = checker_codes(
+        "type Handler<T> = { run: T extends number ? (x: T) => void : never };
+         declare function choose<T>(a: Handler<T>, b: Handler<T>): T;
+         declare const many: Handler<number>;
+         declare const one: Handler<1>;
+         const accepted: 1 = choose(many, one);
+         const accepted_reversed: 1 = choose(one, many);
+         const rejected: \"bad\" = choose(many, one);
+
+         interface Consumer<X> { consume: (x: X) => void; }
+         type RefCond<T> = Consumer<T extends number ? T : never>;
+         declare function chooseRef<T>(a: RefCond<T>, b: RefCond<T>): T;
+         declare const rMany: RefCond<number>;
+         declare const rOne: RefCond<1>;
+         const rAccepted: 1 = chooseRef(rMany, rOne);
+         const rRejected: \"bad\" = chooseRef(rMany, rOne);",
+    );
+    assert_eq!(
+        codes,
+        vec![TYPE_NOT_ASSIGNABLE.as_str(), TYPE_NOT_ASSIGNABLE.as_str()]
+    );
+}
+
+#[test]
+fn nested_conditional_property_preserves_forward_declaration_diagnostics() {
+    let codes = checker_codes(
+        "type Outer<T> = { run: T extends unknown ? Bad : never };
+         type Bad = Missing;",
+    );
+    assert_eq!(codes, vec![CANNOT_FIND_TYPE.as_str()]);
+}
+
+#[test]
+fn many_conditional_aliases_recover_in_subquadratic_time() {
+    let mut source = String::new();
+    for idx in 0..400 {
+        source.push_str(&format!(
+            "type C{idx}<T> = T extends unknown ? [T, number] : never;\n"
+        ));
+    }
+    let started = Instant::now();
+    let codes = checker_codes(&source);
+    assert!(
+        started.elapsed().as_secs() < 5,
+        "400 conditional aliases took {:?}",
+        started.elapsed()
+    );
+    assert!(codes.is_empty(), "unexpected diagnostics: {codes:?}");
+}
