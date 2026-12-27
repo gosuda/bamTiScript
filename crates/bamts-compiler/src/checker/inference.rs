@@ -1857,6 +1857,100 @@ impl<'table> InferenceContext<'table> {
         InferredTypeArguments::new(earlier.to_vec()).instantiate(self.table, fallback)
     }
 
+    fn combine_upper_bound_tier(
+        &mut self,
+        included: &[&InferenceCandidate],
+    ) -> (TypeId, bool, bool) {
+        // Fresh-literal evidence is ORed across every included candidate
+        // before the type dedup below: the dedup keeps the first candidate
+        // per type, and an earlier nonfresh duplicate must not hide a later
+        // argument's fresh evidence.
+        let widen_literal_union = included
+            .iter()
+            .any(|candidate| candidate.freshness.fresh_array_literal());
+        let fresh_literal = included
+            .iter()
+            .any(|candidate| candidate.freshness.fresh_primitive_literal());
+        let mut tier: Vec<&InferenceCandidate> = Vec::new();
+        for &candidate in included {
+            if !tier
+                .iter()
+                .any(|existing| existing.type_id == candidate.type_id)
+            {
+                tier.push(candidate);
+            }
+        }
+        if tier.len() == 1 {
+            return (tier[0].type_id, widen_literal_union, fresh_literal);
+        }
+        let best = {
+            let relations = TypeRelations::new(self.table);
+            let type_ids: Vec<TypeId> = tier.iter().map(|candidate| candidate.type_id).collect();
+            type_ids.iter().copied().find(|candidate| {
+                type_ids
+                    .iter()
+                    .all(|other| relations.subtype(*other, *candidate))
+            })
+        };
+        if let Some(best) = best {
+            return (best, widen_literal_union, fresh_literal);
+        }
+        // Candidates from the same argument position must agree; with no
+        // common supertype, keep the first candidate so the call argument
+        // check reports the mismatch. Candidates from different arguments are
+        // unioned.
+        if tier
+            .iter()
+            .all(|candidate| candidate.source == tier[0].source)
+        {
+            (tier[0].type_id, widen_literal_union, fresh_literal)
+        } else {
+            (
+                self.table
+                    .union(&tier.iter().map(|c| c.type_id).collect::<Vec<_>>()),
+                widen_literal_union,
+                fresh_literal,
+            )
+        }
+    }
+
+    fn combine_lower_bound_tier(&self, included: &[&InferenceCandidate]) -> (TypeId, bool, bool) {
+        let widen_literal_union = included
+            .iter()
+            .any(|candidate| candidate.freshness.fresh_array_literal());
+        let fresh_literal = included
+            .iter()
+            .any(|candidate| candidate.freshness.fresh_primitive_literal());
+        let mut tier: Vec<&InferenceCandidate> = Vec::new();
+        for &candidate in included {
+            if !tier
+                .iter()
+                .any(|existing| existing.type_id == candidate.type_id)
+            {
+                tier.push(candidate);
+            }
+        }
+        if tier.len() == 1 {
+            return (tier[0].type_id, widen_literal_union, fresh_literal);
+        }
+        let best = {
+            let relations = TypeRelations::new(self.table);
+            let type_ids: Vec<TypeId> = tier.iter().map(|candidate| candidate.type_id).collect();
+            type_ids.iter().copied().find(|candidate| {
+                type_ids
+                    .iter()
+                    .all(|other| relations.subtype(*candidate, *other))
+            })
+        };
+        // Contravariant candidates with no common subtype keep the first
+        // candidate in encounter order; intersection types are not modeled.
+        (
+            best.unwrap_or(tier[0].type_id),
+            widen_literal_union,
+            fresh_literal,
+        )
+    }
+
     /// Combines the candidates of one parameter into a single type following
     /// the documented priority tiers. Returns `None` with no candidates.
     fn combine_candidates(
@@ -1868,98 +1962,78 @@ impl<'table> InferenceContext<'table> {
             .map(|candidate| candidate.priority)
             .max()?;
         // Naked and nested covariant evidence selects one common supertype.
-        // Low-priority contravariant evidence stays in its own tier.
-        let included: Vec<&InferenceCandidate> = candidates
+        if best_priority != InferencePriority::Low {
+            let included: Vec<&InferenceCandidate> = candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.priority == best_priority
+                        || (best_priority == InferencePriority::Top
+                            && candidate.priority == InferencePriority::Middle)
+                })
+                .collect();
+            return Some(self.combine_upper_bound_tier(&included));
+        }
+
+        // Low-priority tier separates method-bivariant candidates from strict
+        // contravariant bounds: method-only evidence preserves the common
+        // supertype (or cross-argument union), and when strict contravariant
+        // bounds are also present, uses that bivariant combination whenever it
+        // satisfies every strict contravariant bound before falling back to
+        // strict contravariant common-subtype selection.
+        let mut bivariant = Vec::new();
+        let mut strict_contra = Vec::new();
+        for candidate in candidates
             .iter()
-            .filter(|candidate| {
-                candidate.priority == best_priority
-                    || (best_priority == InferencePriority::Top
-                        && candidate.priority == InferencePriority::Middle)
-            })
-            .collect();
-        // Fresh-literal evidence is ORed across every included candidate
-        // before the type dedup below: the dedup keeps the first candidate
-        // per type, and an earlier nonfresh duplicate must not hide a later
-        // argument's fresh evidence.
-        let widen_literal_union = included
+            .filter(|candidate| candidate.priority == InferencePriority::Low)
+        {
+            if candidate.bivariant_method {
+                bivariant.push(candidate);
+            } else {
+                strict_contra.push(candidate);
+            }
+        }
+        if bivariant.is_empty() {
+            return Some(self.combine_lower_bound_tier(&strict_contra));
+        }
+        let (biv_type, biv_widen, biv_fresh) = self.combine_upper_bound_tier(&bivariant);
+        if strict_contra.is_empty() {
+            return Some((biv_type, biv_widen, biv_fresh));
+        }
+        let contra_widen = strict_contra
             .iter()
             .any(|candidate| candidate.freshness.fresh_array_literal());
-        let fresh_literal = included
+        let contra_fresh = strict_contra
             .iter()
             .any(|candidate| candidate.freshness.fresh_primitive_literal());
-        let all_included_bivariant = included.iter().all(|candidate| candidate.bivariant_method);
-        let mut tier: Vec<&InferenceCandidate> = Vec::new();
-        for candidate in included {
-            if !tier
+        let satisfies_strict = |candidate_type: TypeId, table: &TypeTable| {
+            let relations = TypeRelations::new(table);
+            strict_contra
                 .iter()
-                .any(|existing| existing.type_id == candidate.type_id)
-            {
-                tier.push(candidate);
-            }
-        }
-        if tier.len() == 1 {
-            return Some((tier[0].type_id, widen_literal_union, fresh_literal));
-        }
-        let best = {
-            let relations = TypeRelations::new(self.table);
-            let type_ids: Vec<TypeId> = tier.iter().map(|candidate| candidate.type_id).collect();
-            if best_priority == InferencePriority::Low {
-                type_ids.iter().copied().find(|candidate| {
-                    type_ids
-                        .iter()
-                        .all(|other| relations.subtype(*candidate, *other))
-                })
-            } else {
-                type_ids.iter().copied().find(|candidate| {
-                    type_ids
-                        .iter()
-                        .all(|other| relations.subtype(*other, *candidate))
-                })
-            }
+                .all(|strict| relations.subtype(candidate_type, strict.type_id))
         };
-        match (best_priority, best) {
-            (_, Some(best)) => Some((best, widen_literal_union, fresh_literal)),
-            // Contravariant candidates with no common subtype keep the first
-            // candidate in encounter order (intersection types are not modeled),
-            // except when every included candidate came from a bivariant method
-            // parameter across distinct arguments, where their union is accepted
-            // by every argument's bivariant method check.
-            (InferencePriority::Low, None) => {
-                let all_bivariant = all_included_bivariant;
-                let same_source = tier
-                    .iter()
-                    .all(|candidate| candidate.source == tier[0].source);
-                if all_bivariant && !same_source {
-                    Some((
-                        self.table
-                            .union(&tier.iter().map(|c| c.type_id).collect::<Vec<_>>()),
-                        widen_literal_union,
-                        fresh_literal,
-                    ))
-                } else {
-                    Some((tier[0].type_id, widen_literal_union, fresh_literal))
-                }
-            }
-            // Covariant candidates from the same argument position must agree;
-            // with no common supertype, keep the first candidate so the call
-            // argument check reports the mismatch. Candidates from different
-            // arguments are unioned.
-            (_, None) => {
-                if tier
-                    .iter()
-                    .all(|candidate| candidate.source == tier[0].source)
-                {
-                    Some((tier[0].type_id, widen_literal_union, fresh_literal))
-                } else {
-                    Some((
-                        self.table
-                            .union(&tier.iter().map(|c| c.type_id).collect::<Vec<_>>()),
-                        widen_literal_union,
-                        fresh_literal,
-                    ))
-                }
+        if satisfies_strict(biv_type, self.table) {
+            return Some((
+                biv_type,
+                biv_widen || contra_widen,
+                biv_fresh || contra_fresh,
+            ));
+        }
+        let narrow_bivariant: Vec<&InferenceCandidate> = bivariant
+            .iter()
+            .copied()
+            .filter(|candidate| satisfies_strict(candidate.type_id, self.table))
+            .collect();
+        if !narrow_bivariant.is_empty() {
+            let (narrow_type, _, _) = self.combine_upper_bound_tier(&narrow_bivariant);
+            if satisfies_strict(narrow_type, self.table) {
+                return Some((
+                    narrow_type,
+                    biv_widen || contra_widen,
+                    biv_fresh || contra_fresh,
+                ));
             }
         }
+        Some(self.combine_lower_bound_tier(&strict_contra))
     }
 }
 

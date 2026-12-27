@@ -302,7 +302,8 @@ fn recursive_interface_cycle_inference_is_independent_of_seed_argument_order() {
 #[test]
 fn generator_and_iterator_aliases_with_conditional_arguments_preserve_next_input_variance() {
     let source = "type Feed<T> = { gen: Generator<T extends unknown ? string : never, void, T> };
-         type Probe<U> = [Feed<U>, Feed<number>, Feed<1>];";
+         type StrictCallback<T> = (value: T) => void;
+         type Probe<U> = [Feed<U>, Feed<number>, StrictCallback<U>, StrictCallback<1>];";
     let parsed = parse(scan(
         SourceId::new(0),
         ScriptKind::TypeScript,
@@ -326,13 +327,21 @@ fn generator_and_iterator_aliases_with_conditional_arguments_preserve_next_input
     let super::Type::Tuple(shape) = model.types().get(probe_tpl).clone() else {
         panic!("expected tuple template");
     };
-    let (feed_u, feed_number, feed_one) = (shape.prefix[0], shape.prefix[1], shape.prefix[2]);
-    for args in [[feed_number, feed_one], [feed_one, feed_number]] {
+    let (feed_u, feed_number, cb_u, cb_one) = (
+        shape.prefix[0],
+        shape.prefix[1],
+        shape.prefix[2],
+        shape.prefix[3],
+    );
+    for pairs in [
+        [(feed_u, feed_number), (cb_u, cb_one)],
+        [(cb_u, cb_one), (feed_u, feed_number)],
+    ] {
         let mut table = model.types().clone();
         let params = [super::InferenceParameter::new(u_sym)];
         let mut ctx = super::InferenceContext::new(&mut table, &params);
-        ctx.infer_from_argument(feed_u, args[0], 0);
-        ctx.infer_from_argument(feed_u, args[1], 1);
+        ctx.infer_from_argument(pairs[0].0, pairs[0].1, 0);
+        ctx.infer_from_argument(pairs[1].0, pairs[1].1, 1);
         let inferred = ctx.resolve();
         let picked = inferred.get(u_sym).expect("U inferred");
         assert_eq!(table.get(picked), &super::Type::NumberLiteral("1".into()));
@@ -340,14 +349,13 @@ fn generator_and_iterator_aliases_with_conditional_arguments_preserve_next_input
 
     let codes = checker_codes(
         "type AsyncFeed<T> = { gen: AsyncGenerator<T extends unknown ? string : never, void, T> };
-         declare function chooseAsync<T>(a: AsyncFeed<T>, b: AsyncFeed<T>): T;
+         declare function bindAsync<T>(a: AsyncFeed<T>, check: (value: T) => void): T;
          declare const aMany: AsyncFeed<number>;
-         declare const aOne: AsyncFeed<1>;
-         const aAccepted: 1 = chooseAsync(aMany, aOne);
-         const aAcceptedRev: 1 = chooseAsync(aOne, aMany);
-         const aRejected: \"no\" = chooseAsync(aMany, aOne);
+         declare const checkOne: (value: 1) => void;
+         const aAccepted: 1 = bindAsync(aMany, checkOne);
+         const aRejected: \"no\" = bindAsync(aMany, checkOne);
 
-         type IterFeed<T> = { it: Iterator<T extends unknown ? string : never, void, T> };
+         type IterFeed<T> = { it: Iterator<T extends unknown ? string : never, (value: T) => void, unknown> };
          declare function chooseIter<T>(a: IterFeed<T>, b: IterFeed<T>): T;
          declare const iMany: IterFeed<number>;
          declare const iOne: IterFeed<1>;
@@ -447,4 +455,41 @@ fn conditional_variance_pass_recovers_diagnostics_inside_statement_blocks() {
         codes,
         vec![CANNOT_FIND_TYPE.as_str(), CANNOT_FIND_TYPE.as_str()]
     );
+}
+
+#[test]
+fn bivariant_listeners_with_strict_callback_infer_union_satisfying_strict_bound() {
+    let codes = checker_codes(
+        "interface Listener<T> { on(value: T): void; }
+         type Wrapped<T> = { listener: Listener<T> };
+         declare function register<T>(a: Wrapped<T>, b: Wrapped<T>, check: (value: T) => void): T;
+         declare const w1: Wrapped<1>;
+         declare const w2: Wrapped<2>;
+         declare const w3: Wrapped<3>;
+         declare const check12: (value: 1 | 2) => void;
+         const r1: 1 | 2 = register(w1, w2, check12);
+         const r2: 1 | 2 = register(w2, w1, check12);
+         const bad: void = register(w1, w3, check12);",
+    );
+    assert_eq!(codes, vec![ARGUMENT_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn bivariant_listener_wrappers_preserve_common_supertype_for_returned_callbacks() {
+    let codes = checker_codes(
+        "interface Base { id: string; }
+         interface Derived extends Base { extra: number; }
+         interface Listener<T> { on(value: T): void; }
+         type Wrapped<T> = { listener: Listener<T> };
+         declare function makeSender<T>(a: Wrapped<T>, b: Wrapped<T>): (value: T) => void;
+         declare const baseListener: Wrapped<Base>;
+         declare const derivedListener: Wrapped<Derived>;
+         declare const baseValue: Base;
+         const send1 = makeSender(baseListener, derivedListener);
+         const send2 = makeSender(derivedListener, baseListener);
+         send1(baseValue);
+         send2(baseValue);
+         send1({ wrong: true });",
+    );
+    assert_eq!(codes, vec![ARGUMENT_NOT_ASSIGNABLE.as_str()]);
 }
