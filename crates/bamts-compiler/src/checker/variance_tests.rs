@@ -475,6 +475,69 @@ fn bivariant_listeners_with_strict_callback_infer_union_satisfying_strict_bound(
 }
 
 #[test]
+fn constrained_listeners_infer_the_input_satisfying_both_bounds_in_either_order() {
+    let codes = checker_codes(
+        "interface A { a: string; }
+         interface B { b: string; }
+         interface Both { a: string; b: string; }
+         interface Listener<T> { on(value: T): void; }
+         type Wrapped<T> = { listener: Listener<T> };
+         declare function register<T extends A>(x: Wrapped<T>, y: Wrapped<T>, check: (value: T) => void): T;
+         declare function dependent<S, T extends S>(seed: S, x: Wrapped<T>, y: Wrapped<T>, check: (value: T) => void): T;
+         declare const seed: A;
+         declare const b: Wrapped<B>;
+         declare const both: Wrapped<Both>;
+         declare const checkB: (value: B) => void;
+         const forward: Both = register(b, both, checkB);
+         const reversed: Both = register(both, b, checkB);
+         const earlier: Both = dependent(seed, b, both, checkB);
+         const earlierReversed: Both = dependent(seed, both, b, checkB);
+         const rejected: string = register(b, both, checkB);",
+    );
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn narrowing_to_a_strict_callback_keeps_every_original_listener_compatible() {
+    let codes = checker_codes(
+        "interface A { a: string; }
+         interface B { b: string; }
+         interface Both { a: string; b: string; }
+         interface Listener<T> { on(value: T): void; }
+         type Wrapped<T> = { listener: Listener<T> };
+         declare function register<T>(x: Wrapped<T>, y: Wrapped<T>, z: Wrapped<T>, check: (value: T) => void): T;
+         declare const a: Wrapped<A>;
+         declare const b: Wrapped<B>;
+         declare const both: Wrapped<Both>;
+         declare const checkB: (value: B) => void;
+         const forward: Both = register(a, b, both, checkB);
+         const reversed: Both = register(both, b, a, checkB);
+         const middle: Both = register(b, both, a, checkB);
+         register(a, b, b, checkB);",
+    );
+    assert_eq!(codes, vec![ARGUMENT_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn same_argument_methods_infer_a_common_input_subtype_in_any_position() {
+    let codes = checker_codes(
+        "interface A { a: string; }
+         interface B { b: string; }
+         interface Both { a: string; b: string; }
+         type Group<X, Y, Z> = { first(x: X): void; second(y: Y): void; third(z: Z): void; };
+         declare function use<T>(group: Group<T, T, T>): T;
+         declare const last: Group<A, B, Both>;
+         declare const middle: Group<B, Both, A>;
+         declare const first: Group<Both, B, A>;
+         const fromLast: Both = use(last);
+         const fromMiddle: Both = use(middle);
+         const fromFirst: Both = use(first);
+         const rejected: string = use(last);",
+    );
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
 fn bivariant_listener_wrappers_preserve_common_supertype_for_returned_callbacks() {
     let codes = checker_codes(
         "interface Base { id: string; }

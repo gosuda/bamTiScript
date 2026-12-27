@@ -39,9 +39,10 @@
 //!   the first candidate in encounter order that every other tier candidate
 //!   structurally subtypes. With no such candidate the tier resolves to the
 //!   normalized union of its candidates.
-//! - The lower-bound tier (`Low`) picks the *best common subtype* — the first
-//!   candidate that subtypes every other. With no such candidate the first
-//!   candidate in encounter order wins; intersection types are not modeled.
+//! - Strict inputs in the `Low` tier prefer a common subtype. Method inputs
+//!   prefer a common supertype or a cross-argument union, but can also accept
+//!   a narrower candidate compatible with every method, strict input and
+//!   declared constraint.
 //!
 //! A parameter with no candidates falls back to its declared default, then to
 //! its `extends` constraint, then to `unknown`. An inferred candidate that is
@@ -1785,8 +1786,19 @@ impl<'table> InferenceContext<'table> {
         candidates: &[InferenceCandidate],
         earlier: &[InferredTypeArgument],
     ) -> (TypeId, InferenceProvenance, bool, bool) {
+        let listener_constraint = parameter
+            .constraint()
+            .filter(|_| {
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.bivariant_method)
+                    && candidates
+                        .iter()
+                        .all(|candidate| candidate.priority == InferencePriority::Low)
+            })
+            .map(|bound| self.substitute_earlier_arguments(bound, earlier));
         let Some((candidate, widen_literal_union, fresh_literal)) =
-            self.combine_candidates(candidates)
+            self.combine_candidates(candidates, listener_constraint)
         else {
             return if let Some(default) = parameter.default() {
                 (
@@ -1812,10 +1824,12 @@ impl<'table> InferenceContext<'table> {
             };
         };
         if let Some(constraint) = parameter.constraint()
-            && !TypeRelations::new(self.table).assignable(candidate, constraint)
+            && !TypeRelations::new(self.table)
+                .assignable(candidate, listener_constraint.unwrap_or(constraint))
         {
             return (
-                self.substitute_earlier_arguments(constraint, earlier),
+                listener_constraint
+                    .unwrap_or_else(|| self.substitute_earlier_arguments(constraint, earlier)),
                 InferenceProvenance::Constraint,
                 false,
                 false,
@@ -1895,15 +1909,16 @@ impl<'table> InferenceContext<'table> {
         if let Some(best) = best {
             return (best, widen_literal_union, fresh_literal);
         }
-        // Candidates from the same argument position must agree; with no
-        // common supertype, keep the first candidate so the call argument
-        // check reports the mismatch. Candidates from different arguments are
-        // unioned.
         if tier
             .iter()
             .all(|candidate| candidate.source == tier[0].source)
         {
-            (tier[0].type_id, widen_literal_union, fresh_literal)
+            let type_id = if tier[0].bivariant_method {
+                self.common_subtype_or_first(&tier)
+            } else {
+                tier[0].type_id
+            };
+            (type_id, widen_literal_union, fresh_literal)
         } else {
             (
                 self.table
@@ -1933,22 +1948,22 @@ impl<'table> InferenceContext<'table> {
         if tier.len() == 1 {
             return (tier[0].type_id, widen_literal_union, fresh_literal);
         }
-        let best = {
-            let relations = TypeRelations::new(self.table);
-            let type_ids: Vec<TypeId> = tier.iter().map(|candidate| candidate.type_id).collect();
-            type_ids.iter().copied().find(|candidate| {
-                type_ids
-                    .iter()
-                    .all(|other| relations.subtype(*candidate, *other))
-            })
-        };
-        // Contravariant candidates with no common subtype keep the first
-        // candidate in encounter order; intersection types are not modeled.
         (
-            best.unwrap_or(tier[0].type_id),
+            self.common_subtype_or_first(&tier),
             widen_literal_union,
             fresh_literal,
         )
+    }
+
+    fn common_subtype_or_first(&self, tier: &[&InferenceCandidate]) -> TypeId {
+        let relations = TypeRelations::new(self.table);
+        tier.iter()
+            .find(|candidate| {
+                tier.iter()
+                    .all(|other| relations.subtype(candidate.type_id, other.type_id))
+            })
+            .unwrap_or(&tier[0])
+            .type_id
     }
 
     /// Combines the candidates of one parameter into a single type following
@@ -1956,6 +1971,7 @@ impl<'table> InferenceContext<'table> {
     fn combine_candidates(
         &mut self,
         candidates: &[InferenceCandidate],
+        listener_constraint: Option<TypeId>,
     ) -> Option<(TypeId, bool, bool)> {
         let best_priority = candidates
             .iter()
@@ -1974,18 +1990,9 @@ impl<'table> InferenceContext<'table> {
             return Some(self.combine_upper_bound_tier(&included));
         }
 
-        // Low-priority tier separates method-bivariant candidates from strict
-        // contravariant bounds: method-only evidence preserves the common
-        // supertype (or cross-argument union), and when strict contravariant
-        // bounds are also present, uses that bivariant combination whenever it
-        // satisfies every strict contravariant bound before falling back to
-        // strict contravariant common-subtype selection.
         let mut bivariant = Vec::new();
         let mut strict_contra = Vec::new();
-        for candidate in candidates
-            .iter()
-            .filter(|candidate| candidate.priority == InferencePriority::Low)
-        {
+        for candidate in candidates {
             if candidate.bivariant_method {
                 bivariant.push(candidate);
             } else {
@@ -1995,45 +2002,64 @@ impl<'table> InferenceContext<'table> {
         if bivariant.is_empty() {
             return Some(self.combine_lower_bound_tier(&strict_contra));
         }
-        let (biv_type, biv_widen, biv_fresh) = self.combine_upper_bound_tier(&bivariant);
-        if strict_contra.is_empty() {
-            return Some((biv_type, biv_widen, biv_fresh));
-        }
-        let contra_widen = strict_contra
-            .iter()
-            .any(|candidate| candidate.freshness.fresh_array_literal());
-        let contra_fresh = strict_contra
-            .iter()
-            .any(|candidate| candidate.freshness.fresh_primitive_literal());
-        let satisfies_strict = |candidate_type: TypeId, table: &TypeTable| {
-            let relations = TypeRelations::new(table);
-            strict_contra
+        Some(self.combine_listener_inputs(&bivariant, &strict_contra, listener_constraint))
+    }
+
+    fn combine_listener_inputs(
+        &mut self,
+        bivariant: &[&InferenceCandidate],
+        strict_contra: &[&InferenceCandidate],
+        listener_constraint: Option<TypeId>,
+    ) -> (TypeId, bool, bool) {
+        let (biv_type, biv_widen, biv_fresh) = self.combine_upper_bound_tier(bivariant);
+        let widen = biv_widen
+            || strict_contra
                 .iter()
-                .all(|strict| relations.subtype(candidate_type, strict.type_id))
+                .any(|candidate| candidate.freshness.fresh_array_literal());
+        let fresh = biv_fresh
+            || strict_contra
+                .iter()
+                .any(|candidate| candidate.freshness.fresh_primitive_literal());
+        let fits_bounds = |ty: TypeId, relations: &TypeRelations<'_>| {
+            listener_constraint.is_none_or(|bound| relations.assignable(ty, bound))
+                && strict_contra
+                    .iter()
+                    .all(|strict| relations.subtype(ty, strict.type_id))
         };
-        if satisfies_strict(biv_type, self.table) {
-            return Some((
-                biv_type,
-                biv_widen || contra_widen,
-                biv_fresh || contra_fresh,
-            ));
+        let fits_all_methods = |ty: TypeId, relations: &TypeRelations<'_>| {
+            bivariant.iter().all(|method| {
+                relations.assignable(ty, method.type_id) || relations.assignable(method.type_id, ty)
+            })
+        };
+        let relations = TypeRelations::new(self.table);
+        if fits_bounds(biv_type, &relations) && fits_all_methods(biv_type, &relations) {
+            return (biv_type, widen, fresh);
         }
-        let narrow_bivariant: Vec<&InferenceCandidate> = bivariant
+
+        let narrower: Vec<_> = bivariant
             .iter()
             .copied()
-            .filter(|candidate| satisfies_strict(candidate.type_id, self.table))
+            .filter(|candidate| fits_bounds(candidate.type_id, &relations))
             .collect();
-        if !narrow_bivariant.is_empty() {
-            let (narrow_type, _, _) = self.combine_upper_bound_tier(&narrow_bivariant);
-            if satisfies_strict(narrow_type, self.table) {
-                return Some((
-                    narrow_type,
-                    biv_widen || contra_widen,
-                    biv_fresh || contra_fresh,
-                ));
+        if !narrower.is_empty() && narrower.len() < bivariant.len() {
+            let narrowed = self.combine_upper_bound_tier(&narrower).0;
+            let relations = TypeRelations::new(self.table);
+            if fits_bounds(narrowed, &relations) && fits_all_methods(narrowed, &relations) {
+                return (narrowed, widen, fresh);
             }
         }
-        Some(self.combine_lower_bound_tier(&strict_contra))
+        let relations = TypeRelations::new(self.table);
+        if let Some(candidate) = narrower
+            .iter()
+            .find(|candidate| fits_all_methods(candidate.type_id, &relations))
+        {
+            return (candidate.type_id, widen, fresh);
+        }
+        if strict_contra.is_empty() {
+            (biv_type, biv_widen, biv_fresh)
+        } else {
+            self.combine_lower_bound_tier(strict_contra)
+        }
     }
 }
 
