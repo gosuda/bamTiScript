@@ -1855,6 +1855,305 @@ fn signature_help_separates_comparisons_from_nested_generic_arguments() {
     );
 }
 
+fn symbol_names(messages: &[Value], id: i64) -> Vec<String> {
+    let response = results_with_id(messages, &json!(id));
+    assert_eq!(response.len(), 1, "{messages:?}");
+    response[0]["result"]
+        .as_array()
+        .expect("documentSymbol array")
+        .iter()
+        .filter_map(|item| item["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn incremental_edit_clamps_overflow_at_crlf_and_eof() {
+    let root = tempfile::tempdir().expect("temp");
+    let file = root.path().join("app.ts");
+    let initial = "function alpha(): number { return 1; }\r\nfunction beta(): number { return 2; }";
+    std::fs::write(&file, initial).expect("seed");
+    let uri = path_to_uri(&file);
+    let (_, messages) = lifecycle_traffic(
+        root.path(),
+        &[
+            open_document(&uri, initial),
+            change_document(
+                &uri,
+                2,
+                json!([{
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 1000 }
+                    },
+                    "text": "function gamma(): number { return 1; }"
+                }]),
+            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 1, "character": 10 }
+                }
+            }),
+            change_document(
+                &uri,
+                3,
+                json!([{
+                    "range": {
+                        "start": { "line": 1, "character": 0 },
+                        "end": { "line": 1, "character": 1000 }
+                    },
+                    "text": "function delta(): number { return 2; }"
+                }]),
+            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 0, "character": 10 }
+                }
+            }),
+        ],
+    );
+    let names = symbol_names(&messages, 30);
+    assert!(names.iter().any(|name| name == "gamma"), "{names:?}");
+    assert!(names.iter().any(|name| name == "beta"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "alpha"), "{names:?}");
+    let prep = results_with_id(&messages, &json!(31));
+    assert_eq!(prep.len(), 1, "{messages:?}");
+    assert_eq!(prep[0]["result"]["placeholder"], json!("beta"));
+    let names = symbol_names(&messages, 32);
+    assert!(names.iter().any(|name| name == "gamma"), "{names:?}");
+    assert!(names.iter().any(|name| name == "delta"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "beta"), "{names:?}");
+    let prep = results_with_id(&messages, &json!(33));
+    assert_eq!(prep.len(), 1, "{messages:?}");
+    assert_eq!(prep[0]["result"]["placeholder"], json!("gamma"));
+}
+
+#[test]
+fn incremental_surrogate_split_is_rejected_atomically_and_astral_overflow_clamps() {
+    let root = tempfile::tempdir().expect("temp");
+    let file = root.path().join("app.ts");
+    let initial = "/* \u{1f600} */ function alpha(): number { return 1; }\nfunction beta(): number { return 2; }\n";
+    std::fs::write(&file, initial).expect("seed");
+    let uri = path_to_uri(&file);
+    let (_, messages) = lifecycle_traffic(
+        root.path(),
+        &[
+            open_document(&uri, initial),
+            change_document(
+                &uri,
+                2,
+                json!([
+                    {
+                        "range": {
+                            "start": { "line": 0, "character": 18 },
+                            "end": { "line": 0, "character": 23 }
+                        },
+                        "text": "gamma"
+                    },
+                    {
+                        "range": {
+                            "start": { "line": 0, "character": 4 },
+                            "end": { "line": 0, "character": 5 }
+                        },
+                        "text": "X"
+                    }
+                ]),
+            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 0, "character": 19 }
+                }
+            }),
+            change_document(
+                &uri,
+                3,
+                json!([{
+                    "range": {
+                        "start": { "line": 0, "character": 18 },
+                        "end": { "line": 0, "character": 23 }
+                    },
+                    "text": "gamma"
+                }]),
+            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+            change_document(
+                &uri,
+                4,
+                json!([{
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 1000 }
+                    },
+                    "text": "function delta(): number { return 1; }"
+                }]),
+            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                        "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 1, "character": 10 }
+                }
+            }),
+        ],
+    );
+    let texts = show_message_texts(&messages);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("splits a UTF-16 pair")),
+        "{texts:?}"
+    );
+    let names = symbol_names(&messages, 30);
+    assert!(names.iter().any(|name| name == "alpha"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "gamma"), "{names:?}");
+    let prep = results_with_id(&messages, &json!(31));
+    assert_eq!(prep.len(), 1, "{messages:?}");
+    assert_eq!(prep[0]["result"]["placeholder"], json!("alpha"));
+    let names = symbol_names(&messages, 32);
+    assert!(names.iter().any(|name| name == "gamma"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "alpha"), "{names:?}");
+    let names = symbol_names(&messages, 33);
+    assert!(names.iter().any(|name| name == "delta"), "{names:?}");
+    assert!(names.iter().any(|name| name == "beta"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "gamma"), "{names:?}");
+    let prep = results_with_id(&messages, &json!(34));
+    assert_eq!(prep.len(), 1, "{messages:?}");
+    assert_eq!(prep[0]["result"]["placeholder"], json!("beta"));
+}
+
+#[test]
+fn incremental_edit_rejects_nonexistent_line_and_reversed_range_without_rewriting() {
+    let root = tempfile::tempdir().expect("temp");
+    let file = root.path().join("app.ts");
+    let initial = "function alpha(): number { return 1; }\nfunction beta(): number { return 2; }\n";
+    std::fs::write(&file, initial).expect("seed");
+    let uri = path_to_uri(&file);
+    let (_, messages) = lifecycle_traffic(
+        root.path(),
+        &[
+            open_document(&uri, initial),
+            change_document(
+                &uri,
+                2,
+                json!([{
+                    "range": {
+                        "start": { "line": 99, "character": 0 },
+                        "end": { "line": 99, "character": 0 }
+                    },
+                    "text": "function hacked(): number { return 9; }\n"
+                }]),
+            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+            change_document(
+                &uri,
+                3,
+                json!([{
+                    "range": {
+                        "start": { "line": 0, "character": 20 },
+                        "end": { "line": 0, "character": 10 }
+                    },
+                    "text": "hacked"
+                }]),
+            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 0, "character": 10 }
+                }
+            }),
+            change_document(
+                &uri,
+                4,
+                json!([{
+                    "range": {
+                        "start": { "line": 0, "character": 9 },
+                        "end": { "line": 0, "character": 14 }
+                    },
+                    "text": "gamma"
+                }]),
+            ),
+            change_document(
+                &uri,
+                2,
+                json!([{ "text": "function hacked(): number { return 9; }\n" }]),
+            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+        ],
+    );
+    let texts = show_message_texts(&messages);
+    assert!(
+        texts.iter().any(|text| text.contains("end precedes start")),
+        "{texts:?}"
+    );
+    let names = symbol_names(&messages, 30);
+    assert!(names.iter().any(|name| name == "alpha"), "{names:?}");
+    assert!(names.iter().any(|name| name == "beta"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "hacked"), "{names:?}");
+    let prep = results_with_id(&messages, &json!(31));
+    assert_eq!(prep.len(), 1, "{messages:?}");
+    assert_eq!(prep[0]["result"]["placeholder"], json!("alpha"));
+    let names = symbol_names(&messages, 32);
+    assert!(names.iter().any(|name| name == "gamma"), "{names:?}");
+    assert!(names.iter().any(|name| name == "beta"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "hacked"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "alpha"), "{names:?}");
+}
+
 #[test]
 fn signature_help_counts_only_separators_between_arguments() {
     for (call, expected) in [

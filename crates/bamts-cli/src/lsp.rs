@@ -1146,7 +1146,7 @@ fn lsp_position_byte(text: &str, target_line: u32, target_char: u32) -> Option<u
             return Some(line_start_byte + rel_byte);
         }
         if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
-            return None;
+            return Some(line_start_byte + rel_byte);
         }
         let width = u32::try_from(ch.len_utf16()).ok()?;
         utf16_col = utf16_col.checked_add(width)?;
@@ -1154,7 +1154,7 @@ fn lsp_position_byte(text: &str, target_line: u32, target_char: u32) -> Option<u
             return None;
         }
     }
-    (utf16_col == target_char).then_some(text.len())
+    (utf16_col <= target_char).then_some(text.len())
 }
 
 fn line_leading_indent(text: &str, target_line: usize) -> &str {
