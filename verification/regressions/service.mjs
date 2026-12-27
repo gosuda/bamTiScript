@@ -4,6 +4,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
 const binary = process.env.BAMTS;
 if (!binary || !isAbsolute(binary)) {
@@ -15,6 +16,27 @@ const invalidParams = -32602;
 function frame([method, params], index) {
   const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: index + 1, method, params }));
   return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]);
+}
+
+function frameLsp(message) {
+  const body = Buffer.from(JSON.stringify(message));
+  return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]);
+}
+
+function decodeLsp(bytes) {
+  const list = [];
+  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  while (bytes.length) {
+    const end = bytes.indexOf("\r\n\r\n");
+    assert.ok(end > 0, "missing LSP header");
+    const header = bytes.subarray(0, end).toString("latin1");
+    assert.match(header, /^Content-Length: [0-9]+$/i);
+    const stop = end + 4 + Number(header.split(":")[1]);
+    assert.ok(stop <= bytes.length, "short LSP body");
+    list.push(JSON.parse(utf8.decode(bytes.subarray(end + 4, stop))));
+    bytes = bytes.subarray(stop);
+  }
+  return list;
 }
 
 function decode(bytes) {
@@ -243,4 +265,113 @@ test("#292 preserve common members, prefix ranges and lexical names", () => {
   assert.deepEqual(items.map(item => item.name), ["abc"]);
   assert.deepEqual(items[0].replacement, { start: text.length - 2, end: text.length });
   assert.ok(completions("const globalOnly = 1; glo").some(item => item.name === "globalOnly"));
+});
+
+test("LSP 3.17 pull diagnostics unchanged resultId, token-aware signatureHelp, and reverse-ordered rename", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "bamts-lsp-hardening-")));
+  try {
+    const file = join(root, "main.ts");
+    const uri = pathToFileURL(file).href;
+    const text = [
+      "function greet<T>(label: string, count: number): string {",
+      "  const value = label;",
+      "  return value.repeat(count);",
+      "}",
+      'greet<Map<string, number>>("a,b)c", 2);',
+      "",
+    ].join("\n");
+    writeFileSync(file, text);
+
+    const runMessages = (msgs) => {
+      const run = spawnSync(binary, ["--lsp"], {
+        cwd: root,
+        input: Buffer.concat(msgs.map(frameLsp)),
+        timeout: 15_000,
+        killSignal: "SIGKILL",
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      if (run.error) throw run.error;
+      assert.equal(run.status, 0, run.stderr.toString("utf8"));
+      return decodeLsp(run.stdout);
+    };
+
+    const responses = runMessages([
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { processId: null, rootUri: pathToFileURL(root).href, capabilities: {} },
+      },
+      { jsonrpc: "2.0", method: "initialized", params: {} },
+      {
+        jsonrpc: "2.0",
+        method: "textDocument/didOpen",
+        params: { textDocument: { uri, languageId: "typescript", version: 1, text } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "textDocument/diagnostic",
+        params: { textDocument: { uri } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "textDocument/signatureHelp",
+        params: { textDocument: { uri }, position: { line: 4, character: 36 } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "textDocument/rename",
+        params: { textDocument: { uri }, position: { line: 1, character: 9 }, newName: "renamed" },
+      },
+      { jsonrpc: "2.0", id: 5, method: "shutdown", params: null },
+      { jsonrpc: "2.0", method: "exit", params: null },
+    ]);
+
+    const diagResp = responses.find((m) => m.id === 2);
+    assert.equal(diagResp?.result?.kind, "full");
+    assert.equal(typeof diagResp?.result?.resultId, "string");
+
+    const unchangedResponses = runMessages([
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { processId: null, rootUri: pathToFileURL(root).href, capabilities: {} },
+      },
+      { jsonrpc: "2.0", method: "initialized", params: {} },
+      {
+        jsonrpc: "2.0",
+        method: "textDocument/didOpen",
+        params: { textDocument: { uri, languageId: "typescript", version: 1, text } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "textDocument/diagnostic",
+        params: { textDocument: { uri }, previousResultId: diagResp.result.resultId },
+      },
+      { jsonrpc: "2.0", id: 3, method: "shutdown", params: null },
+      { jsonrpc: "2.0", method: "exit", params: null },
+    ]);
+    const unchanged = unchangedResponses.find((m) => m.id === 2);
+    assert.equal(unchanged?.result?.kind, "unchanged");
+    assert.equal(unchanged?.result?.resultId, diagResp.result.resultId);
+
+    const sigResp = responses.find((m) => m.id === 3);
+    assert.equal(sigResp?.result?.activeParameter, 1);
+
+    const renameResp = responses.find((m) => m.id === 4);
+    const edits = renameResp?.result?.changes?.[uri] ?? [];
+    assert.ok(edits.length >= 2);
+    assert.ok(
+      edits[0].range.start.line > edits[1].range.start.line ||
+        (edits[0].range.start.line === edits[1].range.start.line &&
+          edits[0].range.start.character > edits[1].range.start.character),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
