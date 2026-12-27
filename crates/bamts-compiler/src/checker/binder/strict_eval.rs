@@ -1,9 +1,13 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 
 use super::{
     Binder, ConstructEntry, ForOfMode, FunctionParameter, FunctionSignature, GlobalEnvironment,
-    ImportedSymbolType, IndexSignature, IteratorProperty, ObjectType, PropertyType, ScopeId,
-    ScopeKind, SemanticModel, SymbolId, SymbolKind, TupleShape, Type, TypeDef, TypeId, TypeState,
+    ImportedSymbolType, ImportedTypeMap, IndexSignature, IteratorProperty, ObjectType,
+    PropertyType, STATEMENT_NOT_ALLOWED_IN_AMBIENT_CONTEXT,
+    STATEMENT_NOT_ALLOWED_IN_AMBIENT_CONTEXT_MESSAGE, ScopeId, ScopeKind, SemanticModel, SymbolId,
+    SymbolKind, TupleShape, Type, TypeDef, TypeId, TypeState, TypeTable,
+    constructor_with_members_in, source_is_module,
 };
 use crate::checker::diagnostic_messages::{Args, by_u32};
 use crate::checker::{
@@ -20,6 +24,8 @@ use crate::syntax::{
 thread_local! {
     static PENDING_VARIANCE_ALIASES: RefCell<Vec<(NodeId, TextRange, SymbolId)>> =
         const { RefCell::new(Vec::new()) };
+    static PRESEEDED_VARIANCE_ERROR_NODES: RefCell<HashSet<NodeId>> =
+        RefCell::new(HashSet::new());
     static IN_DEEP_VARIANCE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -46,6 +52,10 @@ impl Drop for DeepVarianceGuard {
 
 fn clear_pending_variance_aliases() {
     PENDING_VARIANCE_ALIASES.with(|pending| pending.borrow_mut().clear());
+}
+
+fn clear_preseeded_variance_error_nodes() {
+    PRESEEDED_VARIANCE_ERROR_NODES.with(|nodes| nodes.borrow_mut().clear());
 }
 
 pub(crate) fn type_node_has_conditional(node: &Ty) -> bool {
@@ -107,7 +117,8 @@ fn type_member_has_conditional(member: &TypeMemberNode) -> bool {
 
 /// True when `node` contains a conditional type beneath a composite node that
 /// `Binder::resolve_variance_type` does not rebuild (`Object`, `Function`,
-/// `Constructor`, `Reference`, `Operator`, or `IndexedAccess`).
+/// `Constructor`, `Reference`, `Operator`, `IndexedAccess`, or a `Tuple` rest
+/// spread over a conditional branch).
 fn type_node_has_nested_conditional(node: &Ty) -> bool {
     match node.data() {
         TypeNode::Conditional(conditional) => {
@@ -120,10 +131,10 @@ fn type_node_has_nested_conditional(node: &Ty) -> bool {
         TypeNode::Union(members) | TypeNode::Intersection(members) => {
             members.iter().any(type_node_has_nested_conditional)
         }
-        TypeNode::Tuple(tuple) => tuple
-            .elements
-            .iter()
-            .any(|element| type_node_has_nested_conditional(&element.type_node)),
+        TypeNode::Tuple(tuple) => tuple.elements.iter().any(|element| {
+            (element.rest && type_node_has_conditional(&element.type_node))
+                || type_node_has_nested_conditional(&element.type_node)
+        }),
         TypeNode::Object(_)
         | TypeNode::Function(_)
         | TypeNode::Constructor(_)
@@ -137,6 +148,59 @@ fn type_node_has_nested_conditional(node: &Ty) -> bool {
 impl<'src> Binder<'src> {
     pub(crate) fn clear_pending_variance_state() {
         clear_pending_variance_aliases();
+        clear_preseeded_variance_error_nodes();
+    }
+
+    pub(crate) fn bind_source_with_variance_and_cancel(
+        source: &'src SourceFile,
+        cancel: bamts_cancel::CancellationToken,
+    ) -> Result<(SemanticModel, Vec<Diagnostic>), CheckCancelled> {
+        Self::bind_source_with_environment_and_imports_and_variance_with_cancel(
+            source,
+            GlobalEnvironment::standard(crate::checker::intrinsic_environment::LibSet::ALL),
+            source_is_module(source),
+            ProgramCheckOptions::standard(),
+            &[],
+            &[],
+            cancel,
+        )
+    }
+
+    pub(crate) fn bind_source_with_environment_and_variance_with_cancel(
+        source: &'src SourceFile,
+        environment: GlobalEnvironment,
+        is_module: bool,
+        options: ProgramCheckOptions,
+        cancel: bamts_cancel::CancellationToken,
+    ) -> Result<(SemanticModel, Vec<Diagnostic>), CheckCancelled> {
+        Self::bind_source_with_environment_and_imports_and_variance_with_cancel(
+            source,
+            environment,
+            is_module,
+            options,
+            &[],
+            &[],
+            cancel,
+        )
+    }
+
+    pub(crate) fn bind_source_with_environment_and_imports_and_variance_with_cancel(
+        source: &'src SourceFile,
+        environment: GlobalEnvironment,
+        is_module: bool,
+        options: ProgramCheckOptions,
+        imported_types: &[ImportedSymbolType<'_>],
+        sibling_scripts: &[&SemanticModel],
+        cancel: bamts_cancel::CancellationToken,
+    ) -> Result<(SemanticModel, Vec<Diagnostic>), CheckCancelled> {
+        Self::clear_pending_variance_state();
+        let mut binder =
+            Binder::with_environment_and_cancel(source, environment, is_module, options, cancel);
+        let run_result = binder
+            .run_with_imported_types_and_variance_with_cancel(imported_types, sibling_scripts);
+        Self::clear_pending_variance_state();
+        run_result?;
+        binder.finish()
     }
 
     /// Re-binds `source` with `preseeded_error_nodes` pre-populated as `Type::Error`
@@ -156,17 +220,340 @@ impl<'src> Binder<'src> {
         preseeded_error_nodes: &[NodeId],
         cancel: bamts_cancel::CancellationToken,
     ) -> Result<(SemanticModel, Vec<Diagnostic>), CheckCancelled> {
-        clear_pending_variance_aliases();
+        Self::clear_pending_variance_state();
+        PRESEEDED_VARIANCE_ERROR_NODES.with(|nodes| {
+            let mut set = nodes.borrow_mut();
+            set.clear();
+            set.extend(preseeded_error_nodes.iter().copied());
+        });
         let mut binder =
             Binder::with_environment_and_cancel(source, environment, is_module, options, cancel);
         let error = binder.types.error_type();
         for &node_id in preseeded_error_nodes {
             binder.type_nodes.insert(node_id, error);
         }
-        let run_result = binder.run_with_imported_types_and_cancel(imported_types, sibling_scripts);
-        clear_pending_variance_aliases();
+        let run_result = binder
+            .run_with_imported_types_and_variance_with_cancel(imported_types, sibling_scripts);
+        Self::clear_pending_variance_state();
         run_result?;
         binder.finish()
+    }
+
+    fn install_sibling_script_variance_templates(
+        &mut self,
+        siblings: &[&SemanticModel],
+    ) -> Result<(), CheckCancelled> {
+        let mut imported_by_source = HashMap::<*const TypeTable, ImportedTypeMap>::new();
+        let mut models_by_source = HashMap::<*const TypeTable, &SemanticModel>::new();
+        let mut next_imported_symbol =
+            u32::try_from(self.symbols.len()).expect("symbol count fits in u32");
+        let module = self.module_scope;
+        for &sibling in siblings {
+            self.check_cancel()?;
+            let sibling_scope = sibling.module_scope();
+            let source_types = sibling.types();
+            let source_key = std::ptr::from_ref(source_types);
+            models_by_source.entry(source_key).or_insert(sibling);
+            for (index, symbol) in sibling.symbols().iter().enumerate() {
+                self.check_cancel()?;
+                if symbol.scope() != sibling_scope
+                    || symbol.parent().is_some()
+                    || symbol.kind() != SymbolKind::TypeAlias
+                {
+                    continue;
+                }
+                let sibling_id =
+                    SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
+                let source_params = sibling.generic_type_parameters(sibling_id);
+                if source_params.is_empty() {
+                    continue;
+                }
+                let Some(variance_raw) = source_types
+                    .aliases
+                    .get(&sibling_id)
+                    .and_then(|m| m.variance_template)
+                else {
+                    continue;
+                };
+                if matches!(source_types.get(variance_raw), Type::Error) {
+                    continue;
+                }
+                let name = symbol.name().to_owned();
+                let local_id =
+                    if let Some(&existing_id) = self.scopes[module.0 as usize].types.get(&name) {
+                        if self.symbols[existing_id.get() as usize].kind() != SymbolKind::Import {
+                            continue;
+                        }
+                        existing_id
+                    } else {
+                        let identities = imported_by_source.entry(source_key).or_default();
+                        let (value_type_id, type_parameters) = self.types.import_type(
+                            source_types,
+                            sibling.value_side_type(sibling_id),
+                            source_params,
+                            identities,
+                            &mut next_imported_symbol,
+                        );
+                        let (type_id, _) = self.types.import_type(
+                            source_types,
+                            sibling.symbol_type(sibling_id),
+                            source_params,
+                            identities,
+                            &mut next_imported_symbol,
+                        );
+                        let id = SymbolId::new(next_imported_symbol);
+                        next_imported_symbol = next_imported_symbol
+                            .checked_add(1)
+                            .expect("symbol count fits in u32");
+                        self.materialize_imported_symbols(
+                            &mut imported_by_source,
+                            &models_by_source,
+                            &mut id.get().clone(),
+                        )?;
+                        let actual_id = SymbolId::new(
+                            u32::try_from(self.symbols.len()).expect("symbol count fits in u32"),
+                        );
+                        debug_assert_eq!(actual_id, id);
+                        self.symbols.push(super::Symbol {
+                            name: name.clone(),
+                            display: None,
+                            kind: SymbolKind::Import,
+                            scope: module,
+                            declaration: NodeId::default(),
+                            range: TextRange::new(
+                                crate::source::Utf16Pos::ZERO,
+                                crate::source::Utf16Pos::ZERO,
+                            )
+                            .expect("zero range"),
+                            parent: None,
+                        });
+                        self.symbol_types.push(value_type_id);
+                        self.overload_signatures.push(Vec::new());
+                        self.type_state.push(TypeState::Done(value_type_id));
+                        if !type_parameters.is_empty() {
+                            self.imported_type_parameters.insert(id, type_parameters);
+                        }
+                        self.imported_type_planes.insert(id, type_id);
+                        self.install_imported_alias_plane(
+                            id,
+                            sibling,
+                            source_params,
+                            sibling.symbol_type(sibling_id),
+                            type_id,
+                        );
+                        self.scopes[module.0 as usize].types.insert(name, id);
+                        id
+                    };
+                if self
+                    .types
+                    .aliases
+                    .get(&local_id)
+                    .is_none_or(|m| m.variance_template.is_some())
+                {
+                    continue;
+                }
+                let Some(local_params) = self.imported_type_parameters.get(&local_id).cloned()
+                else {
+                    continue;
+                };
+                if local_params.len() != source_params.len() {
+                    continue;
+                }
+                let identities = imported_by_source.entry(source_key).or_default();
+                for (&src_p, &dst_p) in source_params.iter().zip(local_params.iter()) {
+                    identities.symbols.insert(src_p, dst_p);
+                }
+                let (translated_variance, _) = self.types.import_type(
+                    source_types,
+                    variance_raw,
+                    source_params,
+                    identities,
+                    &mut next_imported_symbol,
+                );
+                self.types
+                    .publish_alias_variance_template(local_id, translated_variance);
+                self.materialize_imported_symbols(
+                    &mut imported_by_source,
+                    &models_by_source,
+                    &mut next_imported_symbol,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn install_imported_alias_variance_template(
+        &mut self,
+        symbol: SymbolId,
+        source_model: &SemanticModel,
+        source_parameters: &[SymbolId],
+        source_plane: TypeId,
+        identities: &mut ImportedTypeMap,
+        next_imported_symbol: &mut u32,
+    ) {
+        if !self.imported_type_parameters.contains_key(&symbol) {
+            return;
+        }
+        let Some(candidate_id) =
+            source_model
+                .symbols()
+                .iter()
+                .enumerate()
+                .find_map(|(index, candidate)| {
+                    let candidate_id =
+                        SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
+                    (candidate.kind() == SymbolKind::TypeAlias
+                        && source_model.generic_type_parameters(candidate_id) == source_parameters
+                        && source_model.symbol_type(candidate_id) == source_plane)
+                        .then_some(candidate_id)
+                })
+        else {
+            return;
+        };
+        let Some(variance_raw) = source_model
+            .types()
+            .aliases
+            .get(&candidate_id)
+            .and_then(|metadata| metadata.variance_template)
+        else {
+            return;
+        };
+        let (translated_variance, _) = self.types.import_type(
+            source_model.types(),
+            variance_raw,
+            source_parameters,
+            identities,
+            next_imported_symbol,
+        );
+        self.types
+            .publish_alias_variance_template(symbol, translated_variance);
+    }
+
+    fn run_with_imported_types_and_variance_with_cancel(
+        &mut self,
+        imported_types: &[ImportedSymbolType<'_>],
+        sibling_scripts: &[&SemanticModel],
+    ) -> Result<(), CheckCancelled> {
+        let statements = self.source.statements();
+        let scope = self.module_scope;
+        if self.is_declaration_file {
+            for statement in statements {
+                if !Self::is_declaration_statement(statement.data()) {
+                    self.emit(
+                        STATEMENT_NOT_ALLOWED_IN_AMBIENT_CONTEXT,
+                        statement.range(),
+                        STATEMENT_NOT_ALLOWED_IN_AMBIENT_CONTEXT_MESSAGE,
+                    );
+                }
+            }
+        }
+        self.check_cancel()?;
+        self.bind_statement_names_and_class_headers(statements, scope);
+        self.check_cancel()?;
+        self.bind_hoisted_statements(statements, scope, false, false, false);
+        self.check_cancel()?;
+        self.build_import_equals_targets(statements, scope);
+        let mut imported_by_source = HashMap::<*const TypeTable, ImportedTypeMap>::new();
+        let mut models_by_source = HashMap::<*const TypeTable, &SemanticModel>::new();
+        let mut next_imported_symbol =
+            u32::try_from(self.symbols.len()).expect("symbol count fits in u32");
+        for imported in imported_types {
+            self.check_cancel()?;
+            let source_types = imported.source_model.types();
+            let source_key = std::ptr::from_ref(source_types);
+            models_by_source
+                .entry(source_key)
+                .or_insert(imported.source_model);
+            let identities = imported_by_source.entry(source_key).or_default();
+            if !imported.namespace_members.is_empty() {
+                let mut members = Vec::with_capacity(imported.namespace_members.len());
+                for (name, member) in &imported.namespace_members {
+                    let (translated, _) = self.types.import_type(
+                        source_types,
+                        *member,
+                        imported.type_parameters,
+                        identities,
+                        &mut next_imported_symbol,
+                    );
+                    members.push((name.to_utf8_lossy(), translated));
+                }
+                let constructor =
+                    constructor_with_members_in(&mut self.types, imported.symbol, members, false);
+                self.symbol_types[imported.symbol.get() as usize] = constructor;
+                self.type_state[imported.symbol.get() as usize] = TypeState::Done(constructor);
+                continue;
+            }
+
+            let (value_type_id, type_parameters) = self.types.import_type(
+                source_types,
+                imported.value_type_id,
+                imported.type_parameters,
+                identities,
+                &mut next_imported_symbol,
+            );
+            if let Some(source_type_id) = imported.const_key_type_id {
+                let (type_id, _) = self.types.import_type(
+                    source_types,
+                    source_type_id,
+                    &[],
+                    identities,
+                    &mut next_imported_symbol,
+                );
+                self.const_key_types.insert(imported.symbol, type_id);
+            }
+            if !type_parameters.is_empty() {
+                self.imported_type_parameters
+                    .insert(imported.symbol, type_parameters);
+            }
+            if let Some(source_type_id) = imported.type_plane_id {
+                let (type_id, _) = self.types.import_type(
+                    source_types,
+                    source_type_id,
+                    imported.type_parameters,
+                    identities,
+                    &mut next_imported_symbol,
+                );
+                self.imported_type_planes.insert(imported.symbol, type_id);
+                self.install_imported_alias_plane(
+                    imported.symbol,
+                    imported.source_model,
+                    imported.type_parameters,
+                    source_type_id,
+                    type_id,
+                );
+                self.install_imported_alias_variance_template(
+                    imported.symbol,
+                    imported.source_model,
+                    imported.type_parameters,
+                    source_type_id,
+                    identities,
+                    &mut next_imported_symbol,
+                );
+            }
+            self.symbol_types[imported.symbol.get() as usize] = value_type_id;
+            self.type_state[imported.symbol.get() as usize] = TypeState::Done(value_type_id);
+        }
+        self.materialize_imported_symbols(
+            &mut imported_by_source,
+            &models_by_source,
+            &mut next_imported_symbol,
+        )?;
+        if !self.is_module {
+            self.install_sibling_script_globals(sibling_scripts)?;
+            self.install_sibling_script_variance_templates(sibling_scripts)?;
+        }
+        self.merge_intrinsic_interface_augmentations();
+        self.resolve_statement_class_bounds(statements);
+        self.check_cancel()?;
+        self.build_program_flow()?;
+        self.resolve_statements(statements, scope);
+        self.drain_pending_variance_aliases();
+        self.check_cancel()?;
+        self.emit_definite_assignment_uses()?;
+        self.validate_pending_constraints();
+        self.validate_alias_cycles();
+        self.check_export_assignment_conflicts();
+        Ok(())
     }
 
     fn enqueue_nested_conditional_alias_if_root(&self, node: &'src Ty) {
@@ -244,7 +631,45 @@ impl<'src> Binder<'src> {
         }
     }
 
+    fn push_variance_tuple_rest(&self, shape: &mut TupleShape, resolved: TypeId) {
+        match self.types.get(resolved).clone() {
+            Type::Never => {}
+            Type::Intersection(members) | Type::Union(members) => {
+                for member in members {
+                    self.push_variance_tuple_rest(shape, member);
+                }
+            }
+            Type::Array(rest) => {
+                if shape.rest.is_none() {
+                    shape.rest = Some(rest);
+                } else {
+                    shape.suffix.push(rest);
+                }
+            }
+            Type::Tuple(inner) => {
+                if shape.rest.is_none() {
+                    shape.required = shape.required.saturating_add(inner.required);
+                    shape.prefix.extend(inner.prefix);
+                    shape.rest = inner.rest;
+                    shape.suffix.extend(inner.suffix);
+                } else {
+                    shape.suffix.extend(inner.all_element_types());
+                }
+            }
+            _ => {
+                if shape.rest.is_none() {
+                    shape.prefix.push(resolved);
+                } else {
+                    shape.suffix.push(resolved);
+                }
+            }
+        }
+    }
+
     fn resolve_deep_variance_type(&mut self, node: &'src Ty, scope: ScopeId) -> TypeId {
+        if PRESEEDED_VARIANCE_ERROR_NODES.with(|nodes| nodes.borrow().contains(&node.id())) {
+            return self.types.error_type();
+        }
         if let Some(&preseeded) = self.type_nodes.get(&node.id())
             && matches!(self.types.get(preseeded), Type::Error)
             && !matches!(node.data(), TypeNode::Conditional(_))
@@ -287,20 +712,7 @@ impl<'src> Binder<'src> {
                 for element in &tuple.elements {
                     let resolved = self.resolve_deep_variance_type(&element.type_node, scope);
                     if element.rest {
-                        match self.types.get(resolved).clone() {
-                            Type::Array(rest) => shape.rest = Some(rest),
-                            Type::Tuple(inner) => {
-                                if shape.rest.is_none() {
-                                    shape.required = shape.required.saturating_add(inner.required);
-                                    shape.prefix.extend(inner.prefix);
-                                    shape.rest = inner.rest;
-                                    shape.suffix.extend(inner.suffix);
-                                } else {
-                                    shape.suffix.extend(inner.all_element_types());
-                                }
-                            }
-                            _ => shape.rest = Some(self.types.any()),
-                        }
+                        self.push_variance_tuple_rest(&mut shape, resolved);
                     } else if shape.rest.is_some() {
                         shape.suffix.push(resolved);
                     } else {
@@ -354,7 +766,7 @@ impl<'src> Binder<'src> {
                 self.types.object_type_with_members(members)
             }
             TypeNode::Reference(reference) => {
-                self.resolve_deep_variance_reference(reference, scope, node.range())
+                self.resolve_deep_variance_reference(reference, scope, node.id(), node.range())
             }
             _ => self
                 .type_nodes
@@ -532,6 +944,7 @@ impl<'src> Binder<'src> {
         &mut self,
         reference: &'src TypeReference,
         scope: ScopeId,
+        reference_id: NodeId,
         range: TextRange,
     ) -> TypeId {
         let explicit_arguments: Option<Vec<TypeId>> =
@@ -547,6 +960,10 @@ impl<'src> Binder<'src> {
                 let Some(symbol) = self.lookup_type(scope, &name) else {
                     return self.types.error_type();
                 };
+                let reference_entry = (identifier.range(), symbol);
+                if !self.symbol_references.contains(&reference_entry) {
+                    self.symbol_references.push(reference_entry);
+                }
                 let is_intrinsic = matches!(
                     self.symbols[symbol.get() as usize].kind,
                     SymbolKind::IntrinsicType
@@ -670,7 +1087,8 @@ impl<'src> Binder<'src> {
                 )
             }
             EntityName::Qualified { left, right } => {
-                let Ok((member_scope, _)) = self.resolve_entity_name_scope(left, scope) else {
+                let Ok((member_scope, mut path)) = self.resolve_entity_name_scope(left, scope)
+                else {
                     return self.types.error_type();
                 };
                 let name = self.identifier_text(right);
@@ -684,6 +1102,12 @@ impl<'src> Binder<'src> {
                 else {
                     return self.types.error_type();
                 };
+                path.push(symbol);
+                if reference_id != NodeId::default() {
+                    self.namespace_qualified_type_paths
+                        .entry(reference_id)
+                        .or_insert_with(|| path.into_boxed_slice());
+                }
                 if self.symbols[symbol.get() as usize].kind == SymbolKind::EnumMember {
                     return self.symbol_types[symbol.get() as usize];
                 }

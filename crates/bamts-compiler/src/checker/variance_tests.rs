@@ -591,3 +591,192 @@ fn bivariant_listener_wrappers_preserve_common_supertype_for_returned_callbacks(
     );
     assert_eq!(codes, vec![ARGUMENT_NOT_ASSIGNABLE.as_str()]);
 }
+
+#[test]
+fn conditional_tuple_spreads_preserve_callback_and_mixed_branch_variance() {
+    let codes = checker_codes(
+        "type Sink<T> = [...(T extends number ? [(value: T) => void] : never)];
+         declare function choose<T>(a: Sink<T>, b: Sink<T>): T;
+         declare const many: Sink<number>;
+         declare const one: Sink<1>;
+         const accepted: 1 = choose(many, one);
+         const acceptedRev: 1 = choose(one, many);
+         const rejected: \"no\" = choose(many, one);
+
+         type MultiSpread<T> = [
+             ...(T extends number ? [(value: T) => void] : ((value: T) => string)[]),
+         ];
+         declare function chooseMulti<T>(a: MultiSpread<T>, b: MultiSpread<T>): T;
+         declare const mMany: MultiSpread<number>;
+         declare const mOne: MultiSpread<1>;
+         const mAccepted: 1 = chooseMulti(mMany, mOne);
+         const mAcceptedRev: 1 = chooseMulti(mOne, mMany);
+         const mRejected: \"no\" = chooseMulti(mMany, mOne);
+
+         type InvariantSpread<T> = [...(T extends number ? [(value: T) => void] : [T])];
+         declare function chooseInv<T>(a: InvariantSpread<T>, b: InvariantSpread<T>): T;
+         declare const iMany: InvariantSpread<number>;
+         declare const iOne: InvariantSpread<1>;
+         const iAccepted: number = chooseInv(iMany, iOne);
+         const iRejected: 1 = chooseInv(iMany, iOne);",
+    );
+    assert_eq!(
+        codes,
+        vec![
+            TYPE_NOT_ASSIGNABLE.as_str(),
+            TYPE_NOT_ASSIGNABLE.as_str(),
+            TYPE_NOT_ASSIGNABLE.as_str(),
+        ]
+    );
+}
+
+#[test]
+fn deep_variance_reference_pass_records_identifier_and_qualified_dependencies_for_recovery() {
+    let codes = checker_codes(
+        "type Outer<T> = { run: T extends unknown ? Bad<T extends unknown ? T : never> : never };
+         type Trigger = number;
+         type Bad<U> = MissingA;
+
+         type OuterQualified<T> = {
+             run: T extends unknown ? N.QBad<T extends unknown ? T : never> : never;
+         };
+         type TriggerQualified = number;
+         namespace N {
+             export type QBad<U> = MissingB;
+         }
+         type UseQBad = N.QBad<number>;",
+    );
+    assert_eq!(
+        codes,
+        vec![CANNOT_FIND_TYPE.as_str(), CANNOT_FIND_TYPE.as_str()]
+    );
+}
+
+#[test]
+fn deferred_nested_conditional_variance_drains_before_module_publication_in_linked_checks() {
+    let mod_a = parse(scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "export type Sink<T> = { input: T extends unknown ? (x: T) => void : never };\n\
+                 export type A<T> = { input: (x: T) => void; output: T extends unknown ? T : never };",
+            )
+            .expect("mod_a fits"),
+        ),
+    ));
+    let mod_barrel = parse(scan(
+        SourceId::new(1),
+        ScriptKind::TypeScript,
+        Arc::new(SourceText::new("export { Sink, A } from \"./a\";").expect("mod_barrel fits")),
+    ));
+    let mod_b = parse(scan(
+        SourceId::new(2),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "import type { Sink, A } from \"./a\";\n\
+                 import type { Sink as BarrelSink, A as BarrelA } from \"./barrel\";\n\
+                 declare function chooseSink<T>(x: Sink<T>, y: Sink<T>): T;\n\
+                 declare function chooseBarrelSink<T>(x: BarrelSink<T>, y: BarrelSink<T>): T;\n\
+                 declare const sWide: Sink<number>;\n\
+                 declare const sNarrow: Sink<1>;\n\
+                 declare const bsWide: BarrelSink<number>;\n\
+                 declare const bsNarrow: BarrelSink<1>;\n\
+                 export const okSink: 1 = chooseSink(sWide, sNarrow);\n\
+                 export const okBarrelSink: 1 = chooseBarrelSink(bsWide, bsNarrow);\n\
+                 declare function chooseA<T>(x: A<T>, y: A<T>): T;\n\
+                 declare function chooseBarrelA<T>(x: BarrelA<T>, y: BarrelA<T>): T;\n\
+                 declare const aWide: A<number>;\n\
+                 declare const aNarrow: A<1>;\n\
+                 declare const baWide: BarrelA<number>;\n\
+                 declare const baNarrow: BarrelA<1>;\n\
+                 chooseA(aWide, aNarrow);\n\
+                 chooseBarrelA(baWide, baNarrow);",
+            )
+            .expect("mod_b fits"),
+        ),
+    ));
+    let files = [mod_a, mod_barrel, mod_b];
+    let edges = [
+        super::ResolvedModuleEdge {
+            from: SourceId::new(1),
+            specifier: files[1].product().statements()[0].id(),
+            to: SourceId::new(0),
+        },
+        super::ResolvedModuleEdge {
+            from: SourceId::new(2),
+            specifier: files[2].product().statements()[0].id(),
+            to: SourceId::new(0),
+        },
+        super::ResolvedModuleEdge {
+            from: SourceId::new(2),
+            specifier: files[2].product().statements()[1].id(),
+            to: SourceId::new(1),
+        },
+    ];
+    let checked = check_program(
+        ProgramCheckInput {
+            files: &files,
+            edges: &edges,
+        },
+        &LintTable::new(LintProfile::Default),
+    );
+    let codes: Vec<String> = checked
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.code().as_str().starts_with("BAMTS-C"))
+        .map(|diag| diag.code().as_str().to_owned())
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            ARGUMENT_NOT_ASSIGNABLE.as_str(),
+            ARGUMENT_NOT_ASSIGNABLE.as_str(),
+        ]
+    );
+
+    let script_a = parse(scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "type ScriptSink<T> = { input: T extends unknown ? (x: T) => void : never };\n\
+                 type ScriptAlias<T> = { input: (x: T) => void; output: T extends unknown ? T : never };",
+            )
+            .expect("script_a fits"),
+        ),
+    ));
+    let script_b = parse(scan(
+        SourceId::new(1),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "declare function chooseScriptSink<T>(x: ScriptSink<T>, y: ScriptSink<T>): T;\n\
+                 declare const ssWide: ScriptSink<number>;\n\
+                 declare const ssNarrow: ScriptSink<1>;\n\
+                 const okScriptSink: 1 = chooseScriptSink(ssWide, ssNarrow);\n\
+                 declare function chooseScript<T>(x: ScriptAlias<T>, y: ScriptAlias<T>): T;\n\
+                 declare const sWide: ScriptAlias<number>;\n\
+                 declare const sNarrow: ScriptAlias<1>;\n\
+                 chooseScript(sWide, sNarrow);",
+            )
+            .expect("script_b fits"),
+        ),
+    ));
+    let script_files = [script_a, script_b];
+    let checked_scripts = check_program(
+        ProgramCheckInput {
+            files: &script_files,
+            edges: &[],
+        },
+        &LintTable::new(LintProfile::Default),
+    );
+    let script_codes: Vec<String> = checked_scripts
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.code().as_str().starts_with("BAMTS-C"))
+        .map(|diag| diag.code().as_str().to_owned())
+        .collect();
+    assert_eq!(script_codes, vec![ARGUMENT_NOT_ASSIGNABLE.as_str()]);
+}

@@ -570,9 +570,14 @@ pub fn check_source_with_lints_with_cancel(
     levels: &LintTable,
     cancel: CancellationToken,
 ) -> Result<Recovered<SemanticModel>, CheckCancelled> {
+    let _ = (
+        bind_source_with_cancel,
+        bind_source_with_environment_and_cancel,
+        bind_source_with_environment_and_imports_with_cancel,
+    );
     cancel.check()?;
     Binder::clear_pending_variance_state();
-    let bind_res = bind_source_with_cancel(source_file, cancel.clone());
+    let bind_res = Binder::bind_source_with_variance_and_cancel(source_file, cancel.clone());
     Binder::clear_pending_variance_state();
     let (mut model, mut diagnostics) = bind_res?;
     variance_recovery::recover_single_source_variance_diagnostics(
@@ -1012,7 +1017,7 @@ pub fn check_program_with_options_and_cancel(
         cancel.check()?;
         let source = recovered.product();
         Binder::clear_pending_variance_state();
-        let (model, _) = bind_source_with_environment_and_cancel(
+        let (model, _) = Binder::bind_source_with_environment_and_variance_with_cancel(
             source,
             options.environment(),
             source_is_module(source),
@@ -1078,15 +1083,16 @@ pub fn check_program_with_options_and_cancel(
                 prev_imported.insert(source_id, sig);
             }
             let sibling_scripts = sibling_script_models(&files, &script_ids, source_id);
-            let (model, _) = bind_source_with_environment_and_imports_with_cancel(
-                source,
-                options.environment(),
-                source_is_module(source),
-                options,
-                &imported,
-                &sibling_scripts,
-                cancel.clone(),
-            )?;
+            let (model, _) =
+                Binder::bind_source_with_environment_and_imports_and_variance_with_cancel(
+                    source,
+                    options.environment(),
+                    source_is_module(source),
+                    options,
+                    &imported,
+                    &sibling_scripts,
+                    cancel.clone(),
+                )?;
             rebound.push((source_id, model));
         }
         if rebound.is_empty() {
@@ -1115,7 +1121,7 @@ pub fn check_program_with_options_and_cancel(
             collect_imported_types_for_source(source_id, source, &tables, &mut member_cache);
         let sibling_scripts = sibling_script_models(&files, &script_ids, source_id);
         let (mut model, mut core_diagnostics) =
-            bind_source_with_environment_and_imports_with_cancel(
+            Binder::bind_source_with_environment_and_imports_and_variance_with_cancel(
                 source,
                 options.environment(),
                 source_is_module(source),
