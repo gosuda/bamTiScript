@@ -251,6 +251,7 @@ impl ParsedTscCommand {
             diagnostics_format: self.diagnostics_format(),
             lint_overrides: Vec::new(),
             strict: self.flag("strict"),
+            no_implicit_any: None,
             pedantic: false,
             // Never silently drop diagnostics: the historical 50-line cap hid hard errors.
             error_limit: usize::MAX,

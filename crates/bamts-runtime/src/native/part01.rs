@@ -252,7 +252,11 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                     )
                 })?
             };
-            self.machine.borrow_mut().run_to_quiescence()?;
+            if self.machine.borrow().exiting {
+                self.machine.borrow_mut().cancel_pending_timers_on_exit();
+            } else {
+                self.machine.borrow_mut().run_to_quiescence()?;
+            }
             Ok(execution)
         })();
         self.machine.borrow_mut().clear_kept_alive_for_job();

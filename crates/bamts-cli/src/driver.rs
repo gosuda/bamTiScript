@@ -565,7 +565,11 @@ fn load_program_frontend_in_context(
                         message: error.to_string(),
                     }
                 })?;
-            (config.options().clone(), Vec::new())
+            let mut options = config.options().clone();
+            if let Some(enabled) = args.no_implicit_any {
+                options = options.with_no_implicit_any(enabled);
+            }
+            (options, Vec::new())
         }
         FrontendConfig::CommandLine(command) => {
             let project =

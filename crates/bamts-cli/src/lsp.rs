@@ -462,7 +462,6 @@ impl Session {
                     "params": { "uri": canonical_uri, "diagnostics": [] }
                 })];
                 for dirty in self.state.take_dirty_importers() {
-                    let _ = self.state.diagnostics(&dirty);
                     if let Some(updated) = self.state.snapshot().document(&dirty) {
                         self.snapshots
                             .insert(dirty.clone(), Arc::new(updated.clone()));
@@ -685,7 +684,8 @@ impl Session {
         };
         match self.state.rename(&path, position, new_name) {
             Ok(result) => {
-                let mut changes = serde_json::Map::new();
+                let mut grouped: BTreeMap<String, Vec<(Utf16Pos, Utf16Pos, Value, String)>> =
+                    BTreeMap::new();
                 for edit in result.edit.edits {
                     let Some(snapshot) = self.snapshots.get(&edit.path) else {
                         continue;
@@ -694,12 +694,24 @@ impl Session {
                         continue;
                     };
                     let uri = path_to_uri(&edit.path);
-                    changes
-                        .entry(uri)
-                        .or_insert_with(|| json!([]))
-                        .as_array_mut()
-                        .expect("changes values are arrays")
-                        .push(json!({ "range": range, "newText": edit.replacement }));
+                    grouped.entry(uri).or_default().push((
+                        edit.range.start(),
+                        edit.range.end(),
+                        range,
+                        edit.replacement,
+                    ));
+                }
+                let mut changes = serde_json::Map::new();
+                for (uri, mut edits) in grouped {
+                    edits.sort_by(|left, right| {
+                        right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1))
+                    });
+                    edits.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
+                    let serialized = edits
+                        .into_iter()
+                        .map(|(_, _, range, new_text)| json!({ "range": range, "newText": new_text }))
+                        .collect::<Vec<_>>();
+                    changes.insert(uri, Value::Array(serialized));
                 }
                 json!({
                     "jsonrpc": "2.0",
@@ -750,34 +762,16 @@ impl Session {
         let Some(snapshot) = self.snapshots.get(&path).cloned() else {
             return json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null });
         };
-        let source_text = snapshot.source().source_text();
-        let Ok(byte_cursor) = source_text.utf16_to_byte(position) else {
+        if snapshot
+            .source()
+            .source_text()
+            .utf16_to_byte(position)
+            .is_err()
+        {
             return error_response(id, -32602, "Invalid params");
-        };
-        let prefix = &source_text.as_str()[..byte_cursor];
-        let mut depth = 0i32;
-        let mut commas = 0u32;
-        let mut open_paren_byte = None;
-        for (idx, ch) in prefix.char_indices().rev() {
-            match ch {
-                ')' | ']' | '}' => depth += 1,
-                '(' if depth == 0 => {
-                    open_paren_byte = Some(idx);
-                    break;
-                }
-                '(' | '[' | '{' => depth -= 1,
-                ',' if depth == 0 => commas += 1,
-                _ => {}
-            }
         }
-        let Some(open_byte) = open_paren_byte else {
-            return json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null });
-        };
-        let callee_end = prefix[..open_byte].trim_end().len();
-        if callee_end == 0 {
-            return json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null });
-        }
-        let Ok(callee_utf16) = source_text.byte_to_utf16(callee_end.saturating_sub(1)) else {
+        let Some((callee_utf16, commas)) = resolve_signature_call_site(snapshot.source(), position)
+        else {
             return json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null });
         };
         match self.state.quick_info(&path, callee_utf16) {
@@ -880,6 +874,11 @@ impl Session {
             .get("start")
             .and_then(|s| s.get("line"))
             .and_then(Value::as_u64);
+        let req_end_line = req_range
+            .get("end")
+            .and_then(|s| s.get("line"))
+            .and_then(Value::as_u64)
+            .or(req_start_line);
         let source_text = snapshot.source().source_text();
         let canonical_uri = path_to_uri(&path);
         let mut actions = Vec::new();
@@ -887,13 +886,21 @@ impl Session {
             let Some(rule) = bamts_compiler::lint::rule_by_code(diag.code().as_str()) else {
                 continue;
             };
-            let Ok((diag_line, _)) = source_text.line_column(diag.range().start()) else {
+            let Ok((diag_start_line, _)) = source_text.line_column(diag.range().start()) else {
                 continue;
             };
-            if req_start_line.is_some_and(|line| u64::try_from(diag_line).ok() != Some(line)) {
-                continue;
+            let diag_end_line = source_text
+                .line_column(diag.range().end())
+                .map_or(diag_start_line, |(line, _)| line);
+            if let (Some(req_start), Some(req_end)) = (req_start_line, req_end_line) {
+                let d_start = u64::try_from(diag_start_line).unwrap_or(u64::MAX);
+                let d_end = u64::try_from(diag_end_line).unwrap_or(d_start);
+                if d_end < req_start || d_start > req_end {
+                    continue;
+                }
             }
-            let insert_pos = json!({ "line": diag_line, "character": 0 });
+            let indent = line_leading_indent(source_text.as_str(), diag_start_line);
+            let insert_pos = json!({ "line": diag_start_line, "character": 0 });
             let edit_range = json!({ "start": insert_pos, "end": insert_pos });
             let slug = rule.id().slug();
             let guidance = rule.sound_alternative();
@@ -904,7 +911,7 @@ impl Session {
                     "changes": {
                         canonical_uri.clone(): [{
                             "range": edit_range,
-                            "newText": format!("// bamts-allow: {slug}\n")
+                            "newText": format!("{indent}// bamts-allow: {slug}\n")
                         }]
                     }
                 }
@@ -924,6 +931,7 @@ impl Session {
         let Ok(path) = self.document_path(uri) else {
             return error_response(id, -32602, "Invalid params");
         };
+        let version = self.snapshots.get(&path).map_or(0, |snap| snap.version());
         let items = self
             .state
             .diagnostics(&path)
@@ -931,11 +939,27 @@ impl Session {
             .iter()
             .filter_map(|entry| self.lsp_diagnostic(entry))
             .collect::<Vec<_>>();
+        let result_id = compute_diagnostic_result_id(version, &items);
+        if params
+            .get("previousResultId")
+            .and_then(Value::as_str)
+            .is_some_and(|prev| prev == result_id)
+        {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "kind": "unchanged",
+                    "resultId": result_id
+                }
+            });
+        }
         json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
                 "kind": "full",
+                "resultId": result_id,
                 "items": items
             }
         })
@@ -1062,23 +1086,16 @@ fn apply_incremental_changes(base: Option<String>, changes: &[Value]) -> Result<
             )
             .map_err(|_| "range.end.character overflow".to_owned())?;
 
-            let source_view = SourceText::new(current.clone())
-                .map_err(|error| format!("invalid UTF-16 buffer state: {error}"))?;
-            let start_utf16 = lsp_position(&current, start_line, start_char).ok_or_else(|| {
-                "incremental edit start splits a UTF-16 pair or exceeds buffer".to_owned()
-            })?;
-            let end_utf16 = lsp_position(&current, end_line, end_char).ok_or_else(|| {
-                "incremental edit end splits a UTF-16 pair or exceeds buffer".to_owned()
-            })?;
-            if end_utf16 < start_utf16 {
+            if (end_line, end_char) < (start_line, start_char) {
                 return Err("incremental edit range end precedes start".to_owned());
             }
-            let start_byte = source_view
-                .utf16_to_byte(start_utf16)
-                .map_err(|_| "incremental edit start splits a UTF-16 surrogate pair".to_owned())?;
-            let end_byte = source_view
-                .utf16_to_byte(end_utf16)
-                .map_err(|_| "incremental edit end splits a UTF-16 surrogate pair".to_owned())?;
+            let start_byte =
+                lsp_position_byte(&current, start_line, start_char).ok_or_else(|| {
+                    "incremental edit start splits a UTF-16 pair or exceeds buffer".to_owned()
+                })?;
+            let end_byte = lsp_position_byte(&current, end_line, end_char).ok_or_else(|| {
+                "incremental edit end splits a UTF-16 pair or exceeds buffer".to_owned()
+            })?;
             current.replace_range(start_byte..end_byte, text);
         } else if change.get("rangeLength").is_some() {
             return Err("rangeLength without range is not a valid LSP change".to_owned());
@@ -1087,6 +1104,388 @@ fn apply_incremental_changes(base: Option<String>, changes: &[Value]) -> Result<
         }
     }
     Ok(current)
+}
+
+fn lsp_position_byte(text: &str, target_line: u32, target_char: u32) -> Option<usize> {
+    let mut current_line = 0u32;
+    let mut line_start_byte = 0usize;
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    while current_line < target_line {
+        if idx >= bytes.len() {
+            return None;
+        }
+        match bytes[idx] {
+            b'\r' => {
+                idx += 1;
+                if idx < bytes.len() && bytes[idx] == b'\n' {
+                    idx += 1;
+                }
+                current_line += 1;
+                line_start_byte = idx;
+            }
+            b'\n' => {
+                idx += 1;
+                current_line += 1;
+                line_start_byte = idx;
+            }
+            0xE2 if idx + 2 < bytes.len()
+                && bytes[idx + 1] == 0x80
+                && (bytes[idx + 2] == 0xA8 || bytes[idx + 2] == 0xA9) =>
+            {
+                idx += 3;
+                current_line += 1;
+                line_start_byte = idx;
+            }
+            _ => idx += 1,
+        }
+    }
+    let mut utf16_col = 0u32;
+    for (rel_byte, ch) in text[line_start_byte..].char_indices() {
+        if utf16_col == target_char {
+            return Some(line_start_byte + rel_byte);
+        }
+        if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+            return None;
+        }
+        let width = u32::try_from(ch.len_utf16()).ok()?;
+        utf16_col = utf16_col.checked_add(width)?;
+        if utf16_col > target_char {
+            return None;
+        }
+    }
+    (utf16_col == target_char).then_some(text.len())
+}
+
+fn line_leading_indent(text: &str, target_line: usize) -> &str {
+    let Some(start_byte) = u32::try_from(target_line)
+        .ok()
+        .and_then(|line| lsp_position_byte(text, line, 0))
+    else {
+        return "";
+    };
+    let rest = &text[start_byte..];
+    let indent_len = rest
+        .bytes()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    &rest[..indent_len]
+}
+
+fn compute_diagnostic_result_id(version: u64, items: &[Value]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in version.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    if let Ok(encoded) = serde_json::to_vec(items) {
+        for byte in encoded {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("bamts-v{version}-{hash:016x}")
+}
+
+fn resolve_signature_call_site(
+    source: &bamts_compiler::syntax::SourceFile,
+    position: Utf16Pos,
+) -> Option<(Utf16Pos, u32)> {
+    use bamts_compiler::syntax::TokenKind;
+
+    let significant = source
+        .tokens()
+        .iter()
+        .filter(|tok| {
+            !tok.is_missing()
+                && tok.range().start() < position
+                && !matches!(
+                    tok.kind(),
+                    TokenKind::Whitespace
+                        | TokenKind::LineComment
+                        | TokenKind::BlockComment
+                        | TokenKind::Shebang
+                        | TokenKind::EndOfFile
+                )
+        })
+        .collect::<Vec<_>>();
+
+    let mut depth = 0i32;
+    let mut open_idx = None;
+    for (idx, tok) in significant.iter().enumerate().rev() {
+        match tok.kind() {
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth += 1,
+            TokenKind::LParen if depth == 0 => {
+                open_idx = Some(idx);
+                break;
+            }
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth -= 1,
+            _ => {}
+        }
+    }
+    let open_idx = open_idx?;
+    if open_idx == 0 {
+        return None;
+    }
+
+    let mut callee_idx = open_idx - 1;
+    let closing_angles = match significant[callee_idx].kind() {
+        TokenKind::GreaterThan => 1i32,
+        TokenKind::GreaterGreater => 2,
+        TokenKind::GreaterGreaterGreater => 3,
+        _ => 0,
+    };
+    if closing_angles > 0 {
+        let mut angle_depth = closing_angles;
+        let mut matched_less = None;
+        let mut cursor = callee_idx;
+        while cursor > 0 {
+            cursor -= 1;
+            match significant[cursor].kind() {
+                TokenKind::GreaterThan => angle_depth += 1,
+                TokenKind::GreaterGreater => angle_depth += 2,
+                TokenKind::GreaterGreaterGreater => angle_depth += 3,
+                TokenKind::LessThan => {
+                    angle_depth -= 1;
+                    if angle_depth == 0 {
+                        matched_less = Some(cursor);
+                        break;
+                    }
+                }
+                TokenKind::Semicolon | TokenKind::LBrace | TokenKind::RBrace => break,
+                _ => {}
+            }
+        }
+        if let Some(less_idx) = matched_less {
+            if less_idx == 0 {
+                return None;
+            }
+            callee_idx = less_idx - 1;
+        }
+    }
+
+    let callee_utf16 = significant[callee_idx].range().start();
+    let args_slice = &significant[open_idx + 1..];
+    let mut commas = 0u32;
+    let mut group_depth = 0i32;
+    let mut i = 0usize;
+    while i < args_slice.len() {
+        match args_slice[i].kind() {
+            TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::LBrace
+            | TokenKind::TemplateHead => {
+                group_depth += 1;
+            }
+            TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace
+            | TokenKind::TemplateTail => {
+                group_depth = (group_depth - 1).max(0);
+            }
+            TokenKind::LessThan if group_depth == 0 => {
+                if let Some(end) = type_argument_end(args_slice, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            TokenKind::Comma if group_depth == 0 => commas += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    Some((callee_utf16, commas))
+}
+
+fn type_argument_end(tokens: &[&bamts_compiler::syntax::Token], start: usize) -> Option<usize> {
+    use bamts_compiler::syntax::TokenKind;
+
+    if start > 0
+        && !matches!(
+            tokens[start - 1].kind(),
+            TokenKind::Identifier
+                | TokenKind::EscapedReservedWord
+                | TokenKind::PrivateIdentifier
+                | TokenKind::RBracket
+                | TokenKind::RParen
+                | TokenKind::GreaterThan
+                | TokenKind::GreaterGreater
+                | TokenKind::GreaterGreaterGreater
+                | TokenKind::Comma
+        )
+    {
+        return None;
+    }
+    let mut angle = 0i32;
+    let mut group = 0i32;
+    let mut close = None;
+    for idx in start..tokens.len() {
+        match tokens[idx].kind() {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => group += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                if group == 0 {
+                    return None;
+                }
+                group -= 1;
+            }
+            _ if group > 0 => {}
+            TokenKind::LessThan => angle += 1,
+            kind @ (TokenKind::GreaterThan
+            | TokenKind::GreaterGreater
+            | TokenKind::GreaterGreaterGreater) => {
+                angle -= match kind {
+                    TokenKind::GreaterThan => 1,
+                    TokenKind::GreaterGreater => 2,
+                    _ => 3,
+                };
+                if angle < 0 {
+                    return None;
+                }
+                if angle == 0 {
+                    close = Some(idx);
+                    break;
+                }
+            }
+            TokenKind::Semicolon
+            | TokenKind::Eq
+            | TokenKind::EqEq
+            | TokenKind::EqEqEq
+            | TokenKind::BangEq
+            | TokenKind::BangEqEq
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::StarStar
+            | TokenKind::StarStarEq
+            | TokenKind::Slash
+            | TokenKind::SlashEq
+            | TokenKind::Percent
+            | TokenKind::PercentEq
+            | TokenKind::Caret
+            | TokenKind::CaretEq
+            | TokenKind::AmpAmp
+            | TokenKind::AmpAmpEq
+            | TokenKind::PipePipe
+            | TokenKind::PipePipeEq
+            | TokenKind::QuestionQuestion
+            | TokenKind::QuestionQuestionEq
+            | TokenKind::QuestionDot
+            | TokenKind::Bang
+            | TokenKind::Tilde
+            | TokenKind::PlusPlus
+            | TokenKind::MinusMinus
+            | TokenKind::LessLess
+            | TokenKind::LessLessEq
+            | TokenKind::LessThanEq
+            | TokenKind::GreaterThanEq
+            | TokenKind::GreaterGreaterEq
+            | TokenKind::GreaterGreaterGreaterEq
+            | TokenKind::Star
+            | TokenKind::At => return None,
+            TokenKind::Plus | TokenKind::Minus
+                if idx > 0
+                    && matches!(
+                        tokens[idx - 1].kind(),
+                        TokenKind::Identifier
+                            | TokenKind::EscapedReservedWord
+                            | TokenKind::PrivateIdentifier
+                            | TokenKind::NumericLiteral
+                            | TokenKind::BigIntLiteral
+                            | TokenKind::StringLiteral
+                            | TokenKind::RegularExpressionLiteral
+                            | TokenKind::NoSubstitutionTemplate
+                            | TokenKind::TemplateTail
+                            | TokenKind::KwTrue
+                            | TokenKind::KwFalse
+                            | TokenKind::KwNull
+                            | TokenKind::GreaterThan
+                            | TokenKind::GreaterGreater
+                            | TokenKind::GreaterGreaterGreater
+                    ) =>
+            {
+                return None;
+            }
+            TokenKind::Comma
+                if idx > 0
+                    && matches!(
+                        tokens[idx - 1].kind(),
+                        TokenKind::LessThan | TokenKind::Comma
+                    ) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    if close == start + 1 {
+        return None;
+    }
+    if matches!(tokens[close - 1].kind(), TokenKind::Comma) {
+        return None;
+    }
+    let after = tokens.get(close + 1)?;
+    if !matches!(
+        after.kind(),
+        TokenKind::LParen
+            | TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace
+            | TokenKind::Dot
+            | TokenKind::QuestionDot
+            | TokenKind::Comma
+            | TokenKind::Semicolon
+            | TokenKind::Colon
+            | TokenKind::Question
+            | TokenKind::Arrow
+            | TokenKind::Star
+            | TokenKind::StarStar
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::LessThanEq
+            | TokenKind::GreaterThanEq
+            | TokenKind::LessLess
+            | TokenKind::GreaterGreater
+            | TokenKind::GreaterGreaterGreater
+            | TokenKind::Eq
+            | TokenKind::EqEq
+            | TokenKind::EqEqEq
+            | TokenKind::BangEq
+            | TokenKind::BangEqEq
+            | TokenKind::Amp
+            | TokenKind::AmpAmp
+            | TokenKind::Pipe
+            | TokenKind::PipePipe
+            | TokenKind::Caret
+            | TokenKind::QuestionQuestion
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::StarStarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
+            | TokenKind::LessLessEq
+            | TokenKind::GreaterGreaterEq
+            | TokenKind::GreaterGreaterGreaterEq
+            | TokenKind::AmpEq
+            | TokenKind::AmpAmpEq
+            | TokenKind::PipeEq
+            | TokenKind::PipePipeEq
+            | TokenKind::CaretEq
+            | TokenKind::QuestionQuestionEq
+            | TokenKind::NoSubstitutionTemplate
+            | TokenKind::TemplateHead
+            | TokenKind::KwAs
+            | TokenKind::KwSatisfies
+            | TokenKind::KwInstanceof
+            | TokenKind::KwIn
+            | TokenKind::KwExtends
+            | TokenKind::KwIs
+    ) {
+        return None;
+    }
+    Some(close + 1)
 }
 
 fn completion_kind(kind: SymbolKind) -> u32 {

@@ -1061,6 +1061,12 @@ impl CompilerOptions {
     }
 
     #[must_use]
+    pub const fn with_no_implicit_any(mut self, enabled: bool) -> Self {
+        self.no_implicit_any = enabled;
+        self
+    }
+
+    #[must_use]
     pub const fn strict_null_checks(&self) -> bool {
         self.strict_null_checks
     }
@@ -2712,6 +2718,24 @@ mod tests {
         assert!(!config.options().strict_null_checks());
         assert!(!config.options().strict_property_initialization());
         assert!(!config.options().always_strict());
+    }
+
+    #[test]
+    fn with_no_implicit_any_overrides_only_implicit_any() {
+        let config = ProjectConfig::parse(
+            &root(),
+            abs("/workspace/corpus/tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true}}"#,
+        )
+        .expect("strict config");
+        assert!(config.options().no_implicit_any());
+        let off = config.options().clone().with_no_implicit_any(false);
+        assert!(!off.no_implicit_any());
+        assert!(off.strict());
+        assert!(off.strict_null_checks());
+        let on = off.with_no_implicit_any(true);
+        assert!(on.no_implicit_any());
+        assert!(on.strict_null_checks());
     }
 
     #[test]

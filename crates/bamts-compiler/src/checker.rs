@@ -1104,38 +1104,15 @@ pub fn check_program_with_options_and_cancel(
         let imported =
             collect_imported_types_for_source(source_id, source, &tables, &mut member_cache);
         let sibling_scripts = sibling_script_models(&files, &script_ids, source_id);
-        let (mut model, mut core_diagnostics) =
-            bind_source_with_environment_and_imports_with_cancel(
-                source,
-                options.environment(),
-                source_is_module(source),
-                options,
-                &imported,
-                &sibling_scripts,
-                cancel.clone(),
-            )?;
-        if !options.no_implicit_any()
-            && core_diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code() == UNUSED_EXPECT_ERROR)
-        {
-            let (_, strict_diagnostics) = bind_source_with_environment_and_imports_with_cancel(
-                source,
-                options.environment(),
-                source_is_module(source),
-                options.with_no_implicit_any(true),
-                &imported,
-                &sibling_scripts,
-                cancel.clone(),
-            )?;
-            core_diagnostics.retain(|diagnostic| {
-                diagnostic.code() != UNUSED_EXPECT_ERROR
-                    || strict_diagnostics.iter().any(|candidate| {
-                        candidate.code() == UNUSED_EXPECT_ERROR
-                            && candidate.range() == diagnostic.range()
-                    })
-            });
-        }
+        let (mut model, core_diagnostics) = bind_source_with_environment_and_imports_with_cancel(
+            source,
+            options.environment(),
+            source_is_module(source),
+            options,
+            &imported,
+            &sibling_scripts,
+            cancel.clone(),
+        )?;
         model.replace_facts(crate::rules::semantic::collect_facts(source, &model));
         if checked_sources.contains(&source_id) {
             diagnostics.extend(core_diagnostics);
