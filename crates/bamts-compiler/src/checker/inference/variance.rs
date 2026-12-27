@@ -1,14 +1,31 @@
 use std::collections::HashSet;
 
 use super::{
-    CandidateFreshness, FunctionSignature, InferenceContext, OCCURS_CONTRAVARIANT,
-    OCCURS_COVARIANT, ObjectType, SymbolId, Type, TypeId, Variance,
+    CandidateFreshness, FunctionSignature, InferenceContext, OCCURS_BIVARIANT,
+    OCCURS_CONTRAVARIANT, OCCURS_COVARIANT, ObjectType, SymbolId, Type, TypeId, Variance,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum VarianceTarget {
     Alias(SymbolId),
     Class(SymbolId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum TallyVariance {
+    Covariant,
+    Contravariant,
+    Bivariant,
+}
+
+impl TallyVariance {
+    fn flipped(self) -> Self {
+        match self {
+            Self::Covariant => Self::Contravariant,
+            Self::Contravariant => Self::Covariant,
+            Self::Bivariant => Self::Bivariant,
+        }
+    }
 }
 
 impl<'table> InferenceContext<'table> {
@@ -59,22 +76,34 @@ impl<'table> InferenceContext<'table> {
             .zip(&argument_arguments)
             .zip(masks.iter())
         {
-            if mask & OCCURS_COVARIANT != 0 {
+            let strict = mask & (OCCURS_COVARIANT | OCCURS_CONTRAVARIANT);
+            if strict != 0 {
+                if strict & OCCURS_COVARIANT != 0 {
+                    self.infer_types(
+                        *parameter_argument,
+                        *argument_argument,
+                        false,
+                        variance,
+                        freshness,
+                        source,
+                    );
+                }
+                if strict & OCCURS_CONTRAVARIANT != 0 {
+                    self.infer_types(
+                        *parameter_argument,
+                        *argument_argument,
+                        false,
+                        variance.flipped(),
+                        freshness,
+                        source,
+                    );
+                }
+            } else if mask & OCCURS_BIVARIANT != 0 {
                 self.infer_types(
                     *parameter_argument,
                     *argument_argument,
                     false,
-                    variance,
-                    freshness,
-                    source,
-                );
-            }
-            if mask & OCCURS_CONTRAVARIANT != 0 {
-                self.infer_types(
-                    *parameter_argument,
-                    *argument_argument,
-                    false,
-                    variance.flipped(),
+                    Variance::BivariantMethod,
                     freshness,
                     source,
                 );
@@ -83,48 +112,50 @@ impl<'table> InferenceContext<'table> {
         true
     }
 
-    /// Tallies covariant/contravariant occurrences of one alias's type
-    /// parameters in its template. Nested alias and generic interface/class
-    /// applications compose the nested parameter's tally with the position
-    /// variance; a recursive application tallies its arguments at the current
-    /// position. Only cycle-free tallies (`!saw_cycle`) are memoized per
-    /// inference session so diamond type graphs run in linear time without
-    /// caching entry-point-dependent recursive fallbacks.
+    /// Tallies covariant, contravariant, and method-bivariant occurrences of
+    /// one alias's type parameters in its template. Nested alias and generic
+    /// interface/class applications compose the nested parameter's tally with
+    /// the position variance; a recursive back-edge tallies its arguments at
+    /// the current position and records the ancestor depth on `target_stack`.
+    /// Tallies with `min_cycle_depth > my_depth` have no path back to `symbol`
+    /// or any open ancestor above it, so memoizing them keeps acyclic wrappers
+    /// (including diamond graphs over recursive leaves) linear without caching
+    /// entry-point-dependent cycle members.
     pub(super) fn alias_parameter_variances(
         &mut self,
         symbol: SymbolId,
         target_stack: &mut Vec<VarianceTarget>,
-    ) -> (Option<Vec<u8>>, bool) {
+    ) -> (Option<Vec<u8>>, usize) {
         if let Some(cached) = self.alias_variance_cache.get(&symbol) {
-            return (cached.clone(), false);
+            return (cached.clone(), usize::MAX);
         }
         let parameters = self.table.alias_type_parameters(symbol).to_vec();
         if parameters.is_empty() {
             self.alias_variance_cache.insert(symbol, None);
-            return (None, false);
+            return (None, usize::MAX);
         }
         let Some(template) = self.table.alias_variance_template_raw(symbol) else {
             self.alias_variance_cache.insert(symbol, None);
-            return (None, false);
+            return (None, usize::MAX);
         };
         if matches!(self.table.get(template), Type::Error) {
             self.alias_variance_cache.insert(symbol, None);
-            return (None, false);
+            return (None, usize::MAX);
         }
 
+        let my_depth = target_stack.len();
         let mut masks = vec![0_u8; parameters.len()];
         let mut visiting = HashSet::new();
-        let mut saw_cycle = false;
+        let mut min_cycle_depth = usize::MAX;
         target_stack.push(VarianceTarget::Alias(symbol));
         self.tally_alias_occurrences(
             template,
-            Variance::Covariant,
-            false,
+            TallyVariance::Covariant,
             &parameters,
             &mut masks,
             &mut visiting,
             target_stack,
-            &mut saw_cycle,
+            &mut min_cycle_depth,
         );
         target_stack.pop();
         for mask in &mut masks {
@@ -136,48 +167,49 @@ impl<'table> InferenceContext<'table> {
             .cancel
             .as_ref()
             .is_some_and(|token| token.is_cancelled());
-        if !cancelled && !saw_cycle {
+        if !cancelled && min_cycle_depth > my_depth {
             self.alias_variance_cache
                 .insert(symbol, Some(masks.clone()));
+            return (Some(masks), usize::MAX);
         }
-        (Some(masks), saw_cycle)
+        (Some(masks), min_cycle_depth)
     }
 
     pub(super) fn class_parameter_variances(
         &mut self,
         symbol: SymbolId,
         target_stack: &mut Vec<VarianceTarget>,
-    ) -> (Option<Vec<u8>>, bool) {
+    ) -> (Option<Vec<u8>>, usize) {
         if let Some(cached) = self.class_variance_cache.get(&symbol) {
-            return (cached.clone(), false);
+            return (cached.clone(), usize::MAX);
         }
         let parameters = self.table.class_type_parameters(symbol).to_vec();
         if parameters.is_empty() {
             self.class_variance_cache.insert(symbol, None);
-            return (None, false);
+            return (None, usize::MAX);
         }
         let Some(template) = self.table.class_template_raw(symbol) else {
             self.class_variance_cache.insert(symbol, None);
-            return (None, false);
-        };
+            return (None, usize::MAX);
+        }
         if matches!(self.table.get(template), Type::Error) {
             self.class_variance_cache.insert(symbol, None);
-            return (None, false);
+            return (None, usize::MAX);
         }
 
+        let my_depth = target_stack.len();
         let mut masks = vec![0_u8; parameters.len()];
         let mut visiting = HashSet::new();
-        let mut saw_cycle = false;
+        let mut min_cycle_depth = usize::MAX;
         target_stack.push(VarianceTarget::Class(symbol));
         self.tally_alias_occurrences(
             template,
-            Variance::Covariant,
-            true,
+            TallyVariance::Covariant,
             &parameters,
             &mut masks,
             &mut visiting,
             target_stack,
-            &mut saw_cycle,
+            &mut min_cycle_depth,
         );
         target_stack.pop();
         for mask in &mut masks {
@@ -189,24 +221,27 @@ impl<'table> InferenceContext<'table> {
             .cancel
             .as_ref()
             .is_some_and(|token| token.is_cancelled());
-        if !cancelled && !saw_cycle {
+        if !cancelled && min_cycle_depth > my_depth {
             self.class_variance_cache
                 .insert(symbol, Some(masks.clone()));
+            return (Some(masks), usize::MAX);
         }
-        (Some(masks), saw_cycle)
+        (Some(masks), min_cycle_depth)
     }
 
     fn tally_signature_children(
         signature: &FunctionSignature,
-        variance: Variance,
+        variance: TallyVariance,
         bivariant_parameters: bool,
-        children: &mut Vec<(TypeId, Variance)>,
+        children: &mut Vec<(TypeId, TallyVariance)>,
     ) {
+        let parameter_variance = if bivariant_parameters {
+            TallyVariance::Bivariant
+        } else {
+            variance.flipped()
+        };
         for parameter in signature.parameters() {
-            if bivariant_parameters {
-                children.push((parameter.type_id(), variance));
-            }
-            children.push((parameter.type_id(), variance.flipped()));
+            children.push((parameter.type_id(), parameter_variance));
         }
         children.push((signature.return_type(), variance));
     }
@@ -214,8 +249,8 @@ impl<'table> InferenceContext<'table> {
     fn tally_method_member_children(
         &self,
         type_id: TypeId,
-        variance: Variance,
-        children: &mut Vec<(TypeId, Variance)>,
+        variance: TallyVariance,
+        children: &mut Vec<(TypeId, TallyVariance)>,
     ) {
         match self.table.get(type_id) {
             Type::Function(signature) => {
@@ -233,12 +268,11 @@ impl<'table> InferenceContext<'table> {
     fn tally_object_children(
         &self,
         object: &ObjectType,
-        variance: Variance,
-        class_member_methods_bivariant: bool,
-        children: &mut Vec<(TypeId, Variance)>,
+        variance: TallyVariance,
+        children: &mut Vec<(TypeId, TallyVariance)>,
     ) {
         for property in &object.properties {
-            if class_member_methods_bivariant && property.is_method() {
+            if property.is_method() {
                 self.tally_method_member_children(property.type_id(), variance, children);
             } else {
                 children.push((property.type_id(), variance));
@@ -260,14 +294,14 @@ impl<'table> InferenceContext<'table> {
             children.push((generator_return, variance));
         }
         if let Some(iterator) = &object.iterator_property {
-            if class_member_methods_bivariant && iterator.is_method() {
+            if iterator.is_method() {
                 self.tally_method_member_children(iterator.type_id(), variance, children);
             } else {
                 children.push((iterator.type_id(), variance));
             }
         }
         if let Some(iterator) = &object.async_iterator_property {
-            if class_member_methods_bivariant && iterator.is_method() {
+            if iterator.is_method() {
                 self.tally_method_member_children(iterator.type_id(), variance, children);
             } else {
                 children.push((iterator.type_id(), variance));
@@ -279,16 +313,19 @@ impl<'table> InferenceContext<'table> {
         &mut self,
         target: VarianceTarget,
         arguments: &[TypeId],
-        variance: Variance,
+        variance: TallyVariance,
         target_stack: &mut Vec<VarianceTarget>,
-        saw_cycle: &mut bool,
-    ) -> Vec<(TypeId, Variance)> {
+        min_cycle_depth: &mut usize,
+    ) -> Vec<(TypeId, TallyVariance)> {
         let mut children = Vec::new();
-        let nested_masks = if target_stack.contains(&target) {
-            *saw_cycle = true;
+        let nested_masks = if let Some(cycle_depth) = target_stack
+            .iter()
+            .position(|candidate| *candidate == target)
+        {
+            *min_cycle_depth = (*min_cycle_depth).min(cycle_depth);
             None
         } else {
-            let (masks, nested_saw_cycle) = match target {
+            let (masks, nested_cycle_depth) = match target {
                 VarianceTarget::Alias(symbol) => {
                     self.alias_parameter_variances(symbol, target_stack)
                 }
@@ -296,17 +333,29 @@ impl<'table> InferenceContext<'table> {
                     self.class_parameter_variances(symbol, target_stack)
                 }
             };
-            *saw_cycle |= nested_saw_cycle;
+            *min_cycle_depth = (*min_cycle_depth).min(nested_cycle_depth);
             masks
         };
         match nested_masks {
             Some(nested_masks) if nested_masks.len() == arguments.len() => {
                 for (argument, mask) in arguments.iter().zip(nested_masks.iter()) {
-                    if mask & OCCURS_COVARIANT != 0 {
-                        children.push((*argument, variance));
+                    if variance == TallyVariance::Bivariant {
+                        if mask & (OCCURS_COVARIANT | OCCURS_CONTRAVARIANT | OCCURS_BIVARIANT) != 0
+                        {
+                            children.push((*argument, TallyVariance::Bivariant));
+                        }
+                        continue;
                     }
-                    if mask & OCCURS_CONTRAVARIANT != 0 {
-                        children.push((*argument, variance.flipped()));
+                    let strict = mask & (OCCURS_COVARIANT | OCCURS_CONTRAVARIANT);
+                    if strict != 0 {
+                        if strict & OCCURS_COVARIANT != 0 {
+                            children.push((*argument, variance));
+                        }
+                        if strict & OCCURS_CONTRAVARIANT != 0 {
+                            children.push((*argument, variance.flipped()));
+                        }
+                    } else if mask & OCCURS_BIVARIANT != 0 {
+                        children.push((*argument, TallyVariance::Bivariant));
                     }
                 }
             }
@@ -326,13 +375,12 @@ impl<'table> InferenceContext<'table> {
     fn tally_alias_occurrences(
         &mut self,
         type_id: TypeId,
-        variance: Variance,
-        class_root: bool,
+        variance: TallyVariance,
         parameters: &[SymbolId],
         masks: &mut [u8],
-        visiting: &mut HashSet<(TypeId, Variance, bool)>,
+        visiting: &mut HashSet<(TypeId, TallyVariance)>,
         target_stack: &mut Vec<VarianceTarget>,
-        saw_cycle: &mut bool,
+        min_cycle_depth: &mut usize,
     ) {
         if self
             .cancel
@@ -341,11 +389,10 @@ impl<'table> InferenceContext<'table> {
         {
             return;
         }
-        if !visiting.insert((type_id, variance, class_root)) {
+        if !visiting.insert((type_id, variance)) {
             return;
         }
-        let mut children: Vec<(TypeId, Variance)> = Vec::new();
-        let mut preserve_class_root = false;
+        let mut children: Vec<(TypeId, TallyVariance)> = Vec::new();
         let nested_target = match self.table.get(type_id) {
             Type::AppliedAlias {
                 symbol: nested_symbol,
@@ -363,7 +410,7 @@ impl<'table> InferenceContext<'table> {
                 &arguments,
                 variance,
                 target_stack,
-                saw_cycle,
+                min_cycle_depth,
             ));
         } else {
             match self.table.get(type_id) {
@@ -371,8 +418,9 @@ impl<'table> InferenceContext<'table> {
                     if let Some(index) = parameters.iter().position(|candidate| candidate == symbol)
                     {
                         masks[index] |= match variance {
-                            Variance::Covariant => OCCURS_COVARIANT,
-                            Variance::Contravariant => OCCURS_CONTRAVARIANT,
+                            TallyVariance::Covariant => OCCURS_COVARIANT,
+                            TallyVariance::Contravariant => OCCURS_CONTRAVARIANT,
+                            TallyVariance::Bivariant => OCCURS_BIVARIANT,
                         };
                     }
                 }
@@ -388,13 +436,12 @@ impl<'table> InferenceContext<'table> {
                     }
                 }
                 Type::Union(members) | Type::Intersection(members) => {
-                    preserve_class_root = class_root;
                     for member in members {
                         children.push((*member, variance));
                     }
                 }
                 Type::ObjectType(object) => {
-                    self.tally_object_children(object, variance, class_root, &mut children);
+                    self.tally_object_children(object, variance, &mut children);
                 }
                 Type::Function(signature) => {
                     Self::tally_signature_children(signature, variance, false, &mut children);
@@ -441,12 +488,11 @@ impl<'table> InferenceContext<'table> {
             self.tally_alias_occurrences(
                 child,
                 child_variance,
-                preserve_class_root,
                 parameters,
                 masks,
                 visiting,
                 target_stack,
-                saw_cycle,
+                min_cycle_depth,
             );
         }
     }

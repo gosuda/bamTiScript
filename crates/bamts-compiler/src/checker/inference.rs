@@ -200,12 +200,14 @@ struct InferenceCandidate {
     priority: InferencePriority,
     source: u32,
     freshness: CandidateFreshness,
+    bivariant_method: bool,
 }
 /// The variance of the position currently being walked.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Variance {
     Covariant,
     Contravariant,
+    BivariantMethod,
 }
 
 impl Variance {
@@ -213,15 +215,18 @@ impl Variance {
         match self {
             Self::Covariant => Self::Contravariant,
             Self::Contravariant => Self::Covariant,
+            Self::BivariantMethod => Self::BivariantMethod,
         }
     }
 }
 
-/// Occurrence bits tallied for one alias type parameter: set when the
-/// parameter occurs in a covariant (resp. contravariant) position of the
-/// alias template. Both bits set means the position is invariant.
+/// Occurrence bits tallied for one alias or class/interface type parameter:
+/// strict covariant/contravariant positions set the first two bits (both set
+/// means invariant), while bivariant method parameters set `OCCURS_BIVARIANT`
+/// so strict occurrences still govern mixed types.
 const OCCURS_COVARIANT: u8 = 1;
 const OCCURS_CONTRAVARIANT: u8 = 2;
+const OCCURS_BIVARIANT: u8 = 4;
 
 /// One resolved type argument for one type parameter, with provenance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1212,6 +1217,7 @@ impl<'table> InferenceContext<'table> {
         symbol: SymbolId,
         type_id: TypeId,
         priority: InferencePriority,
+        bivariant_method: bool,
         freshness: CandidateFreshness,
         source: u32,
     ) {
@@ -1225,6 +1231,7 @@ impl<'table> InferenceContext<'table> {
                 priority,
                 freshness,
                 source,
+                bivariant_method,
             });
         }
     }
@@ -1313,12 +1320,20 @@ impl<'table> InferenceContext<'table> {
         let (parameter, argument_type) = self.inference_views(pair, alias_key);
         match parameter {
             Type::Named(symbol) if self.is_inference_symbol(symbol) => {
-                let priority = match variance {
-                    Variance::Contravariant => InferencePriority::Low,
-                    Variance::Covariant if naked => InferencePriority::Top,
-                    Variance::Covariant => InferencePriority::Middle,
+                let (priority, bivariant_method) = match variance {
+                    Variance::Contravariant => (InferencePriority::Low, false),
+                    Variance::BivariantMethod => (InferencePriority::Low, true),
+                    Variance::Covariant if naked => (InferencePriority::Top, false),
+                    Variance::Covariant => (InferencePriority::Middle, false),
                 };
-                self.add_candidate(symbol, argument_type, priority, freshness, source);
+                self.add_candidate(
+                    symbol,
+                    argument_type,
+                    priority,
+                    bivariant_method,
+                    freshness,
+                    source,
+                );
             }
             Type::Array(parameter_element) => match self.table.get(argument_type).clone() {
                 Type::Array(argument_element) => {
@@ -1872,6 +1887,7 @@ impl<'table> InferenceContext<'table> {
         let fresh_literal = included
             .iter()
             .any(|candidate| candidate.freshness.fresh_primitive_literal());
+        let all_included_bivariant = included.iter().all(|candidate| candidate.bivariant_method);
         let mut tier: Vec<&InferenceCandidate> = Vec::new();
         for candidate in included {
             if !tier
@@ -1904,9 +1920,25 @@ impl<'table> InferenceContext<'table> {
         match (best_priority, best) {
             (_, Some(best)) => Some((best, widen_literal_union, fresh_literal)),
             // Contravariant candidates with no common subtype keep the first
-            // candidate in encounter order; intersection types are not modeled.
+            // candidate in encounter order (intersection types are not modeled),
+            // except when every included candidate came from a bivariant method
+            // parameter across distinct arguments, where their union is accepted
+            // by every argument's bivariant method check.
             (InferencePriority::Low, None) => {
-                Some((tier[0].type_id, widen_literal_union, fresh_literal))
+                let all_bivariant = all_included_bivariant;
+                let same_source = tier
+                    .iter()
+                    .all(|candidate| candidate.source == tier[0].source);
+                if all_bivariant && !same_source {
+                    Some((
+                        self.table
+                            .union(&tier.iter().map(|c| c.type_id).collect::<Vec<_>>()),
+                        widen_literal_union,
+                        fresh_literal,
+                    ))
+                } else {
+                    Some((tier[0].type_id, widen_literal_union, fresh_literal))
+                }
             }
             // Covariant candidates from the same argument position must agree;
             // with no common supertype, keep the first candidate so the call
