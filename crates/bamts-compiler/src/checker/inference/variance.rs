@@ -1,14 +1,58 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     CandidateFreshness, FunctionSignature, InferenceContext, OCCURS_BIVARIANT,
     OCCURS_CONTRAVARIANT, OCCURS_COVARIANT, ObjectType, SymbolId, Type, TypeId, Variance,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum VarianceTarget {
     Alias(SymbolId),
     Class(SymbolId),
+}
+
+enum Visit {
+    Enter(VarianceTarget, Option<VarianceTarget>),
+    Finish(VarianceTarget),
+}
+
+#[derive(Default)]
+struct VarianceGraph {
+    users: HashMap<VarianceTarget, Vec<VarianceTarget>>,
+    masks: HashMap<VarianceTarget, Vec<u8>>,
+    finished: Vec<VarianceTarget>,
+    component: HashMap<VarianceTarget, usize>,
+}
+
+impl VarianceGraph {
+    fn merge_evidence(&mut self, target: VarianceTarget, evidence: Vec<u8>) -> bool {
+        let masks = self
+            .masks
+            .get_mut(&target)
+            .expect("discovered variance target");
+        let mut changed = false;
+        for (mask, incoming) in masks.iter_mut().zip(evidence) {
+            let merged = *mask | incoming;
+            changed |= merged != *mask;
+            *mask = merged;
+        }
+        changed
+    }
+
+    fn default_unobserved(&mut self, component: &[VarianceTarget]) -> bool {
+        let mut defaulted = false;
+        for target in component {
+            let masks = self
+                .masks
+                .get_mut(target)
+                .expect("discovered variance target");
+            for mask in masks.iter_mut().filter(|mask| **mask == 0) {
+                *mask = OCCURS_COVARIANT;
+                defaulted = true;
+            }
+        }
+        defaulted
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -66,9 +110,7 @@ impl<'table> InferenceContext<'table> {
         if parameters.is_empty() || parameters.len() != parameter_arguments.len() {
             return false;
         }
-        let mut target_stack = Vec::new();
-        let (Some(masks), _) = self.alias_parameter_variances(parameter_symbol, &mut target_stack)
-        else {
+        let Some(masks) = self.alias_parameter_variances(parameter_symbol) else {
             return false;
         };
         for ((parameter_argument, argument_argument), mask) in parameter_arguments
@@ -103,7 +145,7 @@ impl<'table> InferenceContext<'table> {
                     *parameter_argument,
                     *argument_argument,
                     false,
-                    Variance::BivariantMethod,
+                    variance.method_input(parameter_type, argument_type),
                     freshness,
                     source,
                 );
@@ -112,121 +154,148 @@ impl<'table> InferenceContext<'table> {
         true
     }
 
-    /// Tallies covariant, contravariant, and method-bivariant occurrences of
-    /// one alias's type parameters in its template. Nested alias and generic
-    /// interface/class applications compose the nested parameter's tally with
-    /// the position variance; a recursive back-edge tallies its arguments at
-    /// the current position and records the ancestor depth on `target_stack`.
-    /// Tallies with `min_cycle_depth > my_depth` have no path back to `symbol`
-    /// or any open ancestor above it, so memoizing them keeps acyclic wrappers
-    /// (including diamond graphs over recursive leaves) linear without caching
-    /// entry-point-dependent cycle members.
-    pub(super) fn alias_parameter_variances(
-        &mut self,
-        symbol: SymbolId,
-        target_stack: &mut Vec<VarianceTarget>,
-    ) -> (Option<Vec<u8>>, usize) {
-        if let Some(cached) = self.alias_variance_cache.get(&symbol) {
-            return (cached.clone(), usize::MAX);
-        }
-        let parameters = self.table.alias_type_parameters(symbol).to_vec();
-        if parameters.is_empty() {
-            self.alias_variance_cache.insert(symbol, None);
-            return (None, usize::MAX);
-        }
-        let Some(template) = self.table.alias_variance_template_raw(symbol) else {
-            self.alias_variance_cache.insert(symbol, None);
-            return (None, usize::MAX);
-        };
-        if matches!(self.table.get(template), Type::Error) {
-            self.alias_variance_cache.insert(symbol, None);
-            return (None, usize::MAX);
-        }
-
-        let my_depth = target_stack.len();
-        let mut masks = vec![0_u8; parameters.len()];
-        let mut visiting = HashSet::new();
-        let mut min_cycle_depth = usize::MAX;
-        target_stack.push(VarianceTarget::Alias(symbol));
-        self.tally_alias_occurrences(
-            template,
-            TallyVariance::Covariant,
-            &parameters,
-            &mut masks,
-            &mut visiting,
-            target_stack,
-            &mut min_cycle_depth,
-        );
-        target_stack.pop();
-        for mask in &mut masks {
-            if *mask == 0 {
-                *mask = OCCURS_COVARIANT;
+    pub(super) fn alias_parameter_variances(&mut self, symbol: SymbolId) -> Option<Vec<u8>> {
+        let root = VarianceTarget::Alias(symbol);
+        if !self.variance_cache.contains_key(&root) {
+            let mut graph = self.discover_variances(root)?;
+            let components = self.variance_components(&mut graph)?;
+            for component in components.iter().rev() {
+                self.propagate_variances(component, &mut graph)?;
+                if graph.default_unobserved(component) {
+                    self.propagate_variances(component, &mut graph)?;
+                }
             }
+            self.check_variance_cancel()?;
+            self.variance_cache.extend(
+                graph
+                    .masks
+                    .into_iter()
+                    .map(|(target, masks)| (target, Some(masks))),
+            );
         }
-        let cancelled = self
-            .cancel
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled());
-        if !cancelled && min_cycle_depth > my_depth {
-            self.alias_variance_cache
-                .insert(symbol, Some(masks.clone()));
-            return (Some(masks), usize::MAX);
-        }
-        (Some(masks), min_cycle_depth)
+        self.variance_cache[&root].clone()
     }
 
-    pub(super) fn class_parameter_variances(
-        &mut self,
-        symbol: SymbolId,
-        target_stack: &mut Vec<VarianceTarget>,
-    ) -> (Option<Vec<u8>>, usize) {
-        if let Some(cached) = self.class_variance_cache.get(&symbol) {
-            return (cached.clone(), usize::MAX);
-        }
-        let parameters = self.table.class_type_parameters(symbol).to_vec();
-        if parameters.is_empty() {
-            self.class_variance_cache.insert(symbol, None);
-            return (None, usize::MAX);
-        }
-        let Some(template) = self.table.class_template_raw(symbol) else {
-            self.class_variance_cache.insert(symbol, None);
-            return (None, usize::MAX);
+    fn variance_template(&self, target: VarianceTarget) -> Option<(TypeId, &[SymbolId])> {
+        let (template, parameters) = match target {
+            VarianceTarget::Alias(symbol) => (
+                self.table.alias_variance_template_raw(symbol)?,
+                self.table.alias_type_parameters(symbol),
+            ),
+            VarianceTarget::Class(symbol) => (
+                self.table.class_template_raw(symbol)?,
+                self.table.class_type_parameters(symbol),
+            ),
         };
-        if matches!(self.table.get(template), Type::Error) {
-            self.class_variance_cache.insert(symbol, None);
-            return (None, usize::MAX);
-        }
+        (!parameters.is_empty() && !matches!(self.table.get(template), Type::Error))
+            .then_some((template, parameters))
+    }
 
-        let my_depth = target_stack.len();
-        let mut masks = vec![0_u8; parameters.len()];
-        let mut visiting = HashSet::new();
-        let mut min_cycle_depth = usize::MAX;
-        target_stack.push(VarianceTarget::Class(symbol));
-        self.tally_alias_occurrences(
-            template,
-            TallyVariance::Covariant,
-            &parameters,
-            &mut masks,
-            &mut visiting,
-            target_stack,
-            &mut min_cycle_depth,
-        );
-        target_stack.pop();
-        for mask in &mut masks {
-            if *mask == 0 {
-                *mask = OCCURS_COVARIANT;
+    fn check_variance_cancel(&self) -> Option<()> {
+        if let Some(token) = &self.cancel {
+            token.check().ok()?;
+        }
+        Some(())
+    }
+
+    fn discover_variances(&mut self, root: VarianceTarget) -> Option<VarianceGraph> {
+        let mut graph = VarianceGraph::default();
+        let mut visits = vec![Visit::Enter(root, None)];
+        while let Some(visit) = visits.pop() {
+            self.check_variance_cancel()?;
+            let (target, user) = match visit {
+                Visit::Finish(target) => {
+                    graph.finished.push(target);
+                    continue;
+                }
+                Visit::Enter(target, user) => (target, user),
+            };
+            if self.variance_cache.contains_key(&target) {
+                continue;
+            }
+            if let Some(user) = user {
+                graph.users.entry(target).or_default().push(user);
+            }
+            if graph.masks.contains_key(&target) {
+                continue;
+            }
+            let Some((template, parameters)) = self.variance_template(target) else {
+                self.variance_cache.insert(target, None);
+                continue;
+            };
+            graph.masks.insert(target, vec![0; parameters.len()]);
+            visits.push(Visit::Finish(target));
+            self.walk_variance_template(template, &[], |nested| {
+                visits.push(Visit::Enter(nested, Some(target)));
+                None
+            })?;
+            #[cfg(test)]
+            {
+                self.variance_template_visits += 1;
             }
         }
-        let cancelled = self
-            .cancel
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled());
-        if !cancelled && min_cycle_depth > my_depth {
-            self.class_variance_cache
-                .insert(symbol, Some(masks.clone()));
-            return (Some(masks), usize::MAX);
+        Some(graph)
+    }
+
+    fn variance_components(&self, graph: &mut VarianceGraph) -> Option<Vec<Vec<VarianceTarget>>> {
+        let mut components = Vec::new();
+        while let Some(start) = graph.finished.pop() {
+            if graph.component.contains_key(&start) {
+                continue;
+            }
+            let mut members = Vec::new();
+            let mut pending = vec![start];
+            while let Some(target) = pending.pop() {
+                self.check_variance_cancel()?;
+                if graph.component.contains_key(&target) {
+                    continue;
+                }
+                graph.component.insert(target, components.len());
+                members.push(target);
+                if let Some(users) = graph.users.get(&target) {
+                    pending.extend_from_slice(users);
+                }
+            }
+            components.push(members);
         }
-        (Some(masks), min_cycle_depth)
+        Some(components)
+    }
+
+    fn propagate_variances(
+        &mut self,
+        component: &[VarianceTarget],
+        graph: &mut VarianceGraph,
+    ) -> Option<()> {
+        let mut pending = component.to_vec();
+        let mut queued: HashSet<_> = component.iter().copied().collect();
+        while let Some(target) = pending.pop() {
+            queued.remove(&target);
+            self.check_variance_cancel()?;
+            #[cfg(test)]
+            {
+                self.variance_template_visits += 1;
+            }
+            let (template, parameters) = self.variance_template(target)?;
+            let evidence = self.walk_variance_template(template, parameters, |nested| {
+                if let Some(masks) = graph.masks.get(&nested) {
+                    Some(masks.as_slice())
+                } else {
+                    self.variance_cache[&nested].as_deref()
+                }
+            })?;
+            if !graph.merge_evidence(target, evidence) {
+                continue;
+            }
+            let Some(users) = graph.users.get(&target) else {
+                continue;
+            };
+            for &user in users {
+                if graph.component[&user] == graph.component[&target] && queued.insert(user) {
+                    pending.push(user);
+                }
+            }
+        }
+        Some(())
     }
 
     fn tally_signature_children(
@@ -310,190 +379,131 @@ impl<'table> InferenceContext<'table> {
     }
 
     fn nested_target_argument_children(
-        &mut self,
-        target: VarianceTarget,
+        nested_masks: Option<&[u8]>,
         arguments: &[TypeId],
         variance: TallyVariance,
-        target_stack: &mut Vec<VarianceTarget>,
-        min_cycle_depth: &mut usize,
-    ) -> Vec<(TypeId, TallyVariance)> {
-        let mut children = Vec::new();
-        let nested_masks = if let Some(cycle_depth) = target_stack
-            .iter()
-            .position(|candidate| *candidate == target)
-        {
-            *min_cycle_depth = (*min_cycle_depth).min(cycle_depth);
-            None
-        } else {
-            let (masks, nested_cycle_depth) = match target {
-                VarianceTarget::Alias(symbol) => {
-                    self.alias_parameter_variances(symbol, target_stack)
-                }
-                VarianceTarget::Class(symbol) => {
-                    self.class_parameter_variances(symbol, target_stack)
-                }
-            };
-            *min_cycle_depth = (*min_cycle_depth).min(nested_cycle_depth);
-            masks
+        children: &mut Vec<(TypeId, TallyVariance)>,
+    ) {
+        let Some(masks) = nested_masks.filter(|masks| masks.len() == arguments.len()) else {
+            children.extend(arguments.iter().map(|&argument| (argument, variance)));
+            return;
         };
-        match nested_masks {
-            Some(nested_masks) if nested_masks.len() == arguments.len() => {
-                for (argument, mask) in arguments.iter().zip(nested_masks.iter()) {
-                    if variance == TallyVariance::Bivariant {
-                        if mask & (OCCURS_COVARIANT | OCCURS_CONTRAVARIANT | OCCURS_BIVARIANT) != 0
-                        {
-                            children.push((*argument, TallyVariance::Bivariant));
-                        }
-                        continue;
-                    }
-                    let strict = mask & (OCCURS_COVARIANT | OCCURS_CONTRAVARIANT);
-                    if strict != 0 {
-                        if strict & OCCURS_COVARIANT != 0 {
-                            children.push((*argument, variance));
-                        }
-                        if strict & OCCURS_CONTRAVARIANT != 0 {
-                            children.push((*argument, variance.flipped()));
-                        }
-                    } else if mask & OCCURS_BIVARIANT != 0 {
-                        children.push((*argument, TallyVariance::Bivariant));
-                    }
-                }
+        for (&argument, &mask) in arguments.iter().zip(masks) {
+            if mask == 0 {
+                continue;
             }
-            _ => {
-                for argument in arguments {
-                    children.push((*argument, variance));
-                }
+            let strict = mask & (OCCURS_COVARIANT | OCCURS_CONTRAVARIANT);
+            if variance == TallyVariance::Bivariant || strict == 0 {
+                children.push((argument, TallyVariance::Bivariant));
+                continue;
+            }
+            if strict & OCCURS_COVARIANT != 0 {
+                children.push((argument, variance));
+            }
+            if strict & OCCURS_CONTRAVARIANT != 0 {
+                children.push((argument, variance.flipped()));
             }
         }
-        children
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "recursive variance walk carries explicit tally state and cycle tracking"
-    )]
-    fn tally_alias_occurrences(
-        &mut self,
-        type_id: TypeId,
-        variance: TallyVariance,
+    fn walk_variance_template<'m>(
+        &self,
+        template: TypeId,
         parameters: &[SymbolId],
-        masks: &mut [u8],
-        visiting: &mut HashSet<(TypeId, TallyVariance)>,
-        target_stack: &mut Vec<VarianceTarget>,
-        min_cycle_depth: &mut usize,
-    ) {
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
-        {
-            return;
-        }
-        if !visiting.insert((type_id, variance)) {
-            return;
-        }
-        let mut children: Vec<(TypeId, TallyVariance)> = Vec::new();
-        let nested_target = match self.table.get(type_id) {
-            Type::AppliedAlias {
-                symbol: nested_symbol,
-                arguments,
-            } => Some((VarianceTarget::Alias(*nested_symbol), arguments.clone())),
-            Type::AppliedClass {
-                symbol: nested_symbol,
-                arguments,
-            } => Some((VarianceTarget::Class(*nested_symbol), arguments.clone())),
-            _ => None,
-        };
-        if let Some((target, arguments)) = nested_target {
-            children.extend(self.nested_target_argument_children(
-                target,
-                &arguments,
-                variance,
-                target_stack,
-                min_cycle_depth,
-            ));
-        } else {
+        mut nested_masks: impl FnMut(VarianceTarget) -> Option<&'m [u8]>,
+    ) -> Option<Vec<u8>> {
+        let mut masks = vec![0; parameters.len()];
+        let mut visited = HashSet::new();
+        let mut children = vec![(template, TallyVariance::Covariant)];
+        while let Some((type_id, variance)) = children.pop() {
+            self.check_variance_cancel()?;
+            if !visited.insert((type_id, variance)) {
+                continue;
+            }
             match self.table.get(type_id) {
-                Type::Named(symbol) => {
-                    if let Some(index) = parameters.iter().position(|candidate| candidate == symbol)
-                    {
-                        masks[index] |= match variance {
-                            TallyVariance::Covariant => OCCURS_COVARIANT,
-                            TallyVariance::Contravariant => OCCURS_CONTRAVARIANT,
-                            TallyVariance::Bivariant => OCCURS_BIVARIANT,
-                        };
-                    }
-                }
-                Type::Array(element) => children.push((*element, variance)),
-                Type::Tuple(shape) => {
-                    for element in shape
-                        .prefix
-                        .iter()
-                        .chain(shape.rest.iter())
-                        .chain(shape.suffix.iter())
-                    {
-                        children.push((*element, variance));
-                    }
-                }
-                Type::Union(members) | Type::Intersection(members) => {
-                    for member in members {
-                        children.push((*member, variance));
-                    }
-                }
-                Type::ObjectType(object) => {
-                    self.tally_object_children(object, variance, &mut children);
-                }
-                Type::Function(signature) => {
-                    Self::tally_signature_children(signature, variance, false, &mut children);
-                }
-                Type::Record {
-                    key,
-                    value,
-                    optional_value,
-                } => {
-                    children.push((*key, variance.flipped()));
-                    children.push((*value, variance));
-                    if let Some(optional_value) = optional_value {
-                        children.push((*optional_value, variance));
-                    }
-                }
-                Type::Keyof(inner) => children.push((*inner, variance.flipped())),
-                Type::IndexedAccess { object, index } => {
-                    children.push((*object, variance));
-                    children.push((*index, variance));
-                }
-                Type::TypeQuery {
-                    arguments, target, ..
-                } => {
-                    for argument in arguments {
-                        children.push((*argument, variance));
-                    }
-                    children.push((*target, variance));
-                }
-                Type::ConstructorType {
+                Type::AppliedAlias { symbol, arguments } => Self::nested_target_argument_children(
+                    nested_masks(VarianceTarget::Alias(*symbol)),
                     arguments,
-                    structural,
-                    ..
-                } => {
-                    for argument in arguments {
-                        children.push((*argument, variance));
-                    }
-                    children.push((*structural, variance));
+                    variance,
+                    &mut children,
+                ),
+                Type::AppliedClass { symbol, arguments } => Self::nested_target_argument_children(
+                    nested_masks(VarianceTarget::Class(*symbol)),
+                    arguments,
+                    variance,
+                    &mut children,
+                ),
+                Type::Named(symbol) => {
+                    let Some(index) = parameters.iter().position(|candidate| candidate == symbol)
+                    else {
+                        continue;
+                    };
+                    masks[index] |= match variance {
+                        TallyVariance::Covariant => OCCURS_COVARIANT,
+                        TallyVariance::Contravariant => OCCURS_CONTRAVARIANT,
+                        TallyVariance::Bivariant => OCCURS_BIVARIANT,
+                    };
                 }
-                Type::This { constraint, .. } => children.push((*constraint, variance)),
-                _ => {}
+                ty => self.tally_structural_children(ty, variance, &mut children),
             }
         }
-        for (child, child_variance) in children {
-            self.tally_alias_occurrences(
-                child,
-                child_variance,
-                parameters,
-                masks,
-                visiting,
-                target_stack,
-                min_cycle_depth,
-            );
+        Some(masks)
+    }
+
+    fn tally_structural_children(
+        &self,
+        ty: &Type,
+        variance: TallyVariance,
+        children: &mut Vec<(TypeId, TallyVariance)>,
+    ) {
+        match ty {
+            Type::Array(element) => children.push((*element, variance)),
+            Type::Tuple(shape) => {
+                for element in shape
+                    .prefix
+                    .iter()
+                    .chain(shape.rest.iter())
+                    .chain(shape.suffix.iter())
+                {
+                    children.push((*element, variance));
+                }
+            }
+            Type::Union(members) | Type::Intersection(members) => {
+                children.extend(members.iter().map(|&member| (member, variance)));
+            }
+            Type::ObjectType(object) => self.tally_object_children(object, variance, children),
+            Type::Function(signature) => {
+                Self::tally_signature_children(signature, variance, false, children);
+            }
+            Type::Record {
+                key,
+                value,
+                optional_value,
+            } => {
+                children.push((*key, variance.flipped()));
+                children.push((*value, variance));
+                if let Some(optional_value) = optional_value {
+                    children.push((*optional_value, variance));
+                }
+            }
+            Type::Keyof(inner) => children.push((*inner, variance.flipped())),
+            Type::IndexedAccess { object, index } => {
+                children.push((*object, variance));
+                children.push((*index, variance));
+            }
+            Type::TypeQuery {
+                arguments, target, ..
+            }
+            | Type::ConstructorType {
+                arguments,
+                structural: target,
+                ..
+            } => {
+                children.extend(arguments.iter().map(|&argument| (argument, variance)));
+                children.push((*target, variance));
+            }
+            Type::This { constraint, .. } => children.push((*constraint, variance)),
+            _ => {}
         }
     }
 }
