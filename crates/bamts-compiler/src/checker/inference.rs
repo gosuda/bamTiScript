@@ -1036,6 +1036,8 @@ pub struct InferenceContext<'table> {
     substitute_candidate_symbols: HashSet<SymbolId>,
     /// Memoized completed alias parameter variance masks within this inference session.
     alias_variance_cache: HashMap<SymbolId, Option<Vec<u8>>>,
+    /// Memoized completed class/interface parameter variance masks within this inference session.
+    class_variance_cache: HashMap<SymbolId, Option<Vec<u8>>>,
     /// Cooperative cancellation signal. `None` for the non-cancellable path.
     cancel: Option<bamts_cancel::CancellationToken>,
 }
@@ -1071,6 +1073,7 @@ impl<'table> InferenceContext<'table> {
             active_aliases: HashSet::new(),
             substitute_candidate_symbols: HashSet::new(),
             alias_variance_cache: HashMap::new(),
+            class_variance_cache: HashMap::new(),
             cancel,
         }
     }
@@ -1648,7 +1651,7 @@ impl<'table> InferenceContext<'table> {
             }
             let Some(declared_parameter) = declared_parameters.get(index) else {
                 break;
-            };
+            }
             let Type::Named(symbol) = self.table.get(parameter.type_id()) else {
                 continue;
             };
