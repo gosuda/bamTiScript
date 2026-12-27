@@ -191,7 +191,7 @@ impl<'table> InferenceContext<'table> {
         let Some(template) = self.table.class_template_raw(symbol) else {
             self.class_variance_cache.insert(symbol, None);
             return (None, usize::MAX);
-        }
+        };
         if matches!(self.table.get(template), Type::Error) {
             self.class_variance_cache.insert(symbol, None);
             return (None, usize::MAX);
