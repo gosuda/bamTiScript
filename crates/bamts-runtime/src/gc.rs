@@ -141,6 +141,34 @@ impl<'a, H: Host> Machine<'a, H> {
         result
     }
 
+    /// Appends `root` to the active native root frame at `depth`.
+    pub(crate) fn append_native_root(&mut self, depth: usize, root: Value) {
+        assert_eq!(
+            depth + 1,
+            self.native_roots.len(),
+            "native root depth mismatch"
+        );
+        self.native_roots
+            .last_mut()
+            .expect("a matching native root frame exists")
+            .push(root);
+    }
+
+    /// Runs `body` with a persistent native root frame pre-seeded with `roots`,
+    /// passing the frame's `depth` so `body` can append newly discovered roots
+    /// in amortized O(1) time without cloning earlier entries.
+    pub(crate) fn with_extendable_native_roots<T>(
+        &mut self,
+        roots: &[Value],
+        body: impl FnOnce(&mut Self, usize) -> T,
+    ) -> T {
+        let depth = self.native_roots.len();
+        self.push_native_roots(depth, roots);
+        let result = body(self, depth);
+        self.pop_native_roots(depth);
+        result
+    }
+
     pub(crate) fn refresh_native_roots(&mut self, depth: usize, roots: &[Value]) {
         self.refresh_native_roots_with(depth, |frame| frame.extend_from_slice(roots));
     }
