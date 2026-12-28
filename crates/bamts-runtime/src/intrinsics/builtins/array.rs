@@ -1663,7 +1663,7 @@ pub(super) fn includes<H: Host>(
         }
         let Some(start) = start_index(machine, argument(args, 1), length)? else {
             return Ok(false);
-        }
+        };
         if start >= length {
             return Ok(false);
         }
