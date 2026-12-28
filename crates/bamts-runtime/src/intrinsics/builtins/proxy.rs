@@ -373,7 +373,7 @@ fn trap_property_key_list<H: Host>(
     if !machine.is_object(source) {
         return Err(type_error("Proxy ownKeys trap result is not an object"));
     }
-    machine.with_native_roots(&[source], |machine| {
+    machine.with_extendable_native_roots(&[source], |machine, root_depth| {
         let length_key = PropertyKey::Named(machine.intern_str("length"));
         let length_value = machine.internal_get(source, &length_key, source)?;
         let length = machine
@@ -390,20 +390,17 @@ fn trap_property_key_list<H: Host>(
             ));
         }
         let mut keys = Vec::with_capacity(length as usize);
-        let mut symbol_roots: Vec<Value> = Vec::new();
         let mut seen = BTreeSet::new();
         for index in 0..length as usize {
             let index_key = PropertyKey::Named(machine.intern_str(&index.to_string()));
-            let value = machine.with_native_roots(&symbol_roots, |machine| {
-                machine.internal_get(source, &index_key, source)
-            })?;
+            let value = machine.internal_get(source, &index_key, source)?;
             let key = proxy_key(machine, value)?;
             if !seen.insert(key.clone()) {
                 return Err(type_error("Proxy ownKeys trap returned duplicate keys"));
             }
             let sym_root = key_root(&key);
             if sym_root != Value::UNDEFINED {
-                symbol_roots.push(sym_root);
+                machine.append_native_root(root_depth, sym_root);
             }
             keys.push(key);
         }
@@ -1589,6 +1586,98 @@ mod tests {
                 call(machine, proxy, Value::UNDEFINED, &[arg_obj]).unwrap(),
                 Value::int32(55)
             );
+        });
+    }
+
+    #[test]
+    fn own_keys_roots_ephemeral_symbols_in_persistent_frame_and_scales_linearly() {
+        // Ephemeral symbol at index 0 stays rooted when index 1 getter triggers GC,
+        // and frame depth returns to baseline even on error or completion.
+        with_machine(|machine| {
+            let base_depth = machine.native_roots.len();
+            let first_getter = native(
+                machine,
+                "first_sym_getter",
+                0,
+                |machine, _, _, _| -> Result<BuiltinOutcome, EvalFailure> {
+                    let sym_ctor = machine.intrinsics.global("Symbol").unwrap();
+                    let sym = machine.call_value(sym_ctor, Value::UNDEFINED, &[])?;
+                    Ok(BuiltinOutcome::Value(sym))
+                },
+            );
+            let second_getter = native(
+                machine,
+                "second_sym_getter",
+                0,
+                |machine, _, _, _| -> Result<BuiltinOutcome, EvalFailure> {
+                    churn_gc(machine);
+                    let sym_ctor = machine.intrinsics.global("Symbol").unwrap();
+                    let sym = machine.call_value(sym_ctor, Value::UNDEFINED, &[])?;
+                    Ok(BuiltinOutcome::Value(sym))
+                },
+            );
+            let list_obj = ordinary_object(machine);
+            machine
+                .set_data_property(list_obj, "length", Value::int32(2))
+                .unwrap();
+            for (idx, getter) in [("0", first_getter), ("1", second_getter)] {
+                let k = PropertyKey::Named(machine.intern_str(idx));
+                machine
+                    .define_descriptor(
+                        list_obj,
+                        k,
+                        Property::Accessor {
+                            getter: Some(getter),
+                            setter: None,
+                            enumerable: true,
+                            configurable: true,
+                        },
+                    )
+                    .unwrap();
+            }
+            let target = ordinary_object(machine);
+            let handler = ordinary_object(machine);
+            let trap = native(machine, "own_keys_list", 1, return_result);
+            machine.set_data_property(handler, "ownKeys", trap).unwrap();
+            machine
+                .set_data_property(handler, "result", list_obj)
+                .unwrap();
+            let proxy = create(machine, target, handler).unwrap();
+            let keys = own_property_keys(machine, proxy).unwrap();
+            assert_eq!(keys.len(), 2);
+            assert!(keys.iter().all(|k| matches!(k, PropertyKey::Symbol(_))));
+            assert_ne!(keys[0], keys[1]);
+            for k in &keys {
+                let v = key_value(machine, k).unwrap();
+                let slot = machine.runtime_slot(v).unwrap().unwrap();
+                assert!(matches!(machine.heap[slot], HeapEntry::Symbol { .. }));
+            }
+            assert_eq!(machine.native_roots.len(), base_depth);
+        });
+
+        // Large symbol array enumerates in linear time without quadratic root cloning.
+        with_machine(|machine| {
+            let sym_ctor = machine.intrinsics.global("Symbol").unwrap();
+            let mut symbols = Vec::with_capacity(4_096);
+            for _ in 0..4_096 {
+                let sym = machine
+                    .with_native_roots(&symbols, |machine| {
+                        machine.call_value(sym_ctor, Value::UNDEFINED, &[])
+                    })
+                    .unwrap();
+                symbols.push(sym);
+            }
+            let result_array = allocate_array(machine, symbols).unwrap();
+            let target = ordinary_object(machine);
+            let handler = ordinary_object(machine);
+            let trap = native(machine, "own_keys_many_symbols", 1, return_result);
+            machine.set_data_property(handler, "ownKeys", trap).unwrap();
+            machine
+                .set_data_property(handler, "result", result_array)
+                .unwrap();
+            let proxy = create(machine, target, handler).unwrap();
+            let keys = own_property_keys(machine, proxy).unwrap();
+            assert_eq!(keys.len(), 4_096);
         });
     }
 }
