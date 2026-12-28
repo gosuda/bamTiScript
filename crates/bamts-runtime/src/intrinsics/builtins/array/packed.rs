@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use bamts_bytecode::EcmaStringBuilder;
 use bamts_native::{Decoded, Value};
 
@@ -138,6 +140,57 @@ fn format_int32_stack(value: i32) -> ([u8; 11], u8) {
     (buffer, len as u8)
 }
 
+/// Bottom-up stable merge sort over `0..length` that checks cooperative host
+/// cancellation before each pass, on every comparison, and before returning.
+fn cancellable_stable_sort_indices<H: Host>(
+    machine: &Machine<'_, H>,
+    length: usize,
+    mut compare: impl FnMut(usize, usize) -> Ordering,
+) -> Result<Vec<usize>, EvalFailure> {
+    let mut indices = Vec::new();
+    indices.try_reserve_exact(length).map_err(|_| {
+        EvalFailure::Runtime(RuntimeErrorKind::HeapByteLimitExceeded {
+            limit: machine.limits.max_heap_bytes,
+        })
+    })?;
+    indices.extend(0..length);
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(length).map_err(|_| {
+        EvalFailure::Runtime(RuntimeErrorKind::HeapByteLimitExceeded {
+            limit: machine.limits.max_heap_bytes,
+        })
+    })?;
+    let mut width = 1usize;
+    while width < length {
+        machine.check_cancel().map_err(EvalFailure::Runtime)?;
+        scratch.clear();
+        let step = width.saturating_mul(2);
+        let mut start = 0usize;
+        while start < length {
+            let middle = start.saturating_add(width).min(length);
+            let end = start.saturating_add(step).min(length);
+            let (mut left, mut right) = (start, middle);
+            while left < middle && right < end {
+                machine.check_cancel().map_err(EvalFailure::Runtime)?;
+                if compare(indices[left], indices[right]) == Ordering::Greater {
+                    scratch.push(indices[right]);
+                    right += 1;
+                } else {
+                    scratch.push(indices[left]);
+                    left += 1;
+                }
+            }
+            scratch.extend_from_slice(&indices[left..middle]);
+            scratch.extend_from_slice(&indices[right..end]);
+            start = end;
+        }
+        std::mem::swap(&mut indices, &mut scratch);
+        width = step;
+    }
+    machine.check_cancel().map_err(EvalFailure::Runtime)?;
+    Ok(indices)
+}
+
 /// Stably sorts the first `length` packed numeric elements of `slot` by
 /// ECMAScript default lexicographic (`Number::toString`) code-unit order.
 /// Because `Number::toString` emits pure ASCII, UTF-8 byte order equals UTF-16
@@ -148,6 +201,7 @@ pub(super) fn packed_default_sorted_values<H: Host>(
     kind: ArrayElementKind,
     length: usize,
 ) -> Result<Vec<Value>, EvalFailure> {
+    machine.check_cancel().map_err(EvalFailure::Runtime)?;
     if length <= 1 {
         let HeapEntry::Array { elements, .. } = &machine.heap[slot] else {
             unreachable!("packed numeric slot is an array");
@@ -176,17 +230,19 @@ pub(super) fn packed_default_sorted_values<H: Host>(
                 keyed.push((buf, len, elem));
             }
         }
-        machine.check_cancel().map_err(EvalFailure::Runtime)?;
-        keyed.sort_by(|left, right| {
+        let order = cancellable_stable_sort_indices(machine, length, |left_idx, right_idx| {
+            let left = &keyed[left_idx];
+            let right = &keyed[right_idx];
             left.0[..usize::from(left.1)].cmp(&right.0[..usize::from(right.1)])
-        });
+        })?;
         let mut sorted = Vec::new();
         sorted.try_reserve_exact(length).map_err(|_| {
             EvalFailure::Runtime(RuntimeErrorKind::HeapByteLimitExceeded {
                 limit: machine.limits.max_heap_bytes,
             })
         })?;
-        sorted.extend(keyed.into_iter().map(|(_, _, elem)| elem));
+        sorted.extend(order.into_iter().map(|idx| keyed[idx].2));
+        machine.check_cancel().map_err(EvalFailure::Runtime)?;
         return Ok(sorted);
     }
 
@@ -215,15 +271,20 @@ pub(super) fn packed_default_sorted_values<H: Host>(
             keyed.push((text, elem));
         }
     }
-    machine.check_cancel().map_err(EvalFailure::Runtime)?;
-    keyed.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    let order = cancellable_stable_sort_indices(machine, length, |left_idx, right_idx| {
+        keyed[left_idx]
+            .0
+            .as_bytes()
+            .cmp(keyed[right_idx].0.as_bytes())
+    })?;
     let mut sorted = Vec::new();
     sorted.try_reserve_exact(length).map_err(|_| {
         EvalFailure::Runtime(RuntimeErrorKind::HeapByteLimitExceeded {
             limit: machine.limits.max_heap_bytes,
         })
     })?;
-    sorted.extend(keyed.into_iter().map(|(_, elem)| elem));
+    sorted.extend(order.into_iter().map(|idx| keyed[idx].1));
+    machine.check_cancel().map_err(EvalFailure::Runtime)?;
     Ok(sorted)
 }
 
@@ -447,7 +508,11 @@ mod tests {
     use super::super::super::test_support::{TestHost, blank_program, ordinary_object};
     use super::super::super::{allocate_array, allocate_string};
     use super::super::{get_index, value_number};
-    use crate::{ArrayElementKind, EvalFailure, HeapEntry, Limits, Machine, RuntimeErrorKind};
+    use super::cancellable_stable_sort_indices;
+    use crate::{
+        ArrayElementKind, CancellationToken, EvalFailure, HeapEntry, Limits, Machine,
+        RuntimeErrorKind,
+    };
 
     fn stored_kind(machine: &Machine<'_, TestHost>, value: Value) -> Option<ArrayElementKind> {
         let slot = machine.runtime_slot(value).ok().flatten()?;
@@ -725,5 +790,73 @@ mod tests {
         let second_zero = get_index(&mut machine, sorted_zeros, 1).unwrap();
         assert!(value_number(first_zero).is_sign_negative());
         assert!(value_number(second_zero).is_sign_positive());
+    }
+
+    #[test]
+    fn packed_numeric_sorting_checks_cancellation_during_merge_and_aborts_cleanly() {
+        let module = blank_program("<test>");
+        let mut host = TestHost;
+        let token = CancellationToken::new();
+        let machine =
+            Machine::new_with_cancel(&module, &mut host, Limits::default(), token.clone());
+
+        let reverse_keys: Vec<u32> = (0..64).rev().collect();
+        let mut comparisons = 0usize;
+        let token_in_cmp = token.clone();
+        let outcome = cancellable_stable_sort_indices(&machine, reverse_keys.len(), |a, b| {
+            comparisons += 1;
+            if comparisons == 12 {
+                token_in_cmp.cancel();
+            }
+            reverse_keys[a].cmp(&reverse_keys[b])
+        });
+        assert!(matches!(
+            outcome,
+            Err(EvalFailure::Runtime(RuntimeErrorKind::Cancelled))
+        ));
+        assert_eq!(comparisons, 12);
+
+        let mut host2 = TestHost;
+        let token2 = CancellationToken::new();
+        let mut machine2 =
+            Machine::new_with_cancel(&module, &mut host2, Limits::default(), token2.clone());
+        let ints = allocate_array(
+            &mut machine2,
+            vec![
+                Value::int32(10),
+                Value::int32(2),
+                Value::int32(1),
+                Value::int32(20),
+            ],
+        )
+        .unwrap();
+        let nums = allocate_array(
+            &mut machine2,
+            vec![
+                Value::number(10.5),
+                Value::number(-0.0),
+                Value::int32(0),
+                Value::number(2.25),
+            ],
+        )
+        .unwrap();
+        token2.cancel();
+        for (arr, method) in [
+            (ints, "toSorted"),
+            (ints, "sort"),
+            (nums, "toSorted"),
+            (nums, "sort"),
+        ] {
+            assert!(matches!(
+                invoke(&mut machine2, arr, method, &[]),
+                Err(EvalFailure::Runtime(RuntimeErrorKind::Cancelled))
+            ));
+        }
+        assert_eq!(get_index(&mut machine2, ints, 0).unwrap(), Value::int32(10));
+        assert_eq!(get_index(&mut machine2, ints, 1).unwrap(), Value::int32(2));
+        assert_eq!(
+            get_index(&mut machine2, nums, 0).unwrap(),
+            Value::number(10.5)
+        );
     }
 }
