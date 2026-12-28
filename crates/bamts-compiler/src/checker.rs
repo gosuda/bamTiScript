@@ -1046,6 +1046,7 @@ pub fn check_program_with_options_and_cancel(
     for _ in 0..source_ids.len() {
         cancel.check()?;
         let mut member_cache: HashMap<SourceId, Vec<(EcmaString, TypeId)>> = HashMap::new();
+        let mut fp_cache = Binder::new_fingerprint_cache();
         let mut rebound = Vec::new();
         for &source_id in &worklist {
             cancel.check()?;
@@ -1074,12 +1075,12 @@ pub fn check_program_with_options_and_cancel(
             for item in &imported {
                 imported_sig.push((
                     item.symbol,
-                    Binder::imported_binding_fingerprint(item, &cancel)?,
+                    fp_cache.imported_binding_fingerprint(item, &cancel)?,
                 ));
             }
             let mut sibling_sig = Vec::with_capacity(sibling_scripts.len());
             for &sibling in &sibling_scripts {
-                sibling_sig.push(Binder::sibling_script_fingerprint(sibling, &cancel)?);
+                sibling_sig.push(fp_cache.sibling_script_fingerprint(sibling, &cancel)?);
             }
             let sig = (imported_sig, sibling_sig);
             if prev_imported.get(&source_id) == Some(&sig) {

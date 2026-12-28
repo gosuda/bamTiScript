@@ -1068,3 +1068,134 @@ fn wide_parameter_alias_tallies_variance_in_linear_time() {
     let codes = checker_codes(&src);
     assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
 }
+
+#[test]
+fn sibling_script_conditional_typeof_generic_function_materializes_type_parameters() {
+    let script_fn = parse(scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new("declare function select<A, B, C, D>(a: A, b: B, c: C, d: D): A;")
+                .expect("script_fn fits"),
+        ),
+    ));
+    let script_alias = parse(scan(
+        SourceId::new(1),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "type Selected<T> = { fn: T extends unknown ? typeof select : never; sink: T extends unknown ? (x: T) => void : never };",
+            )
+            .expect("script_alias fits"),
+        ),
+    ));
+    let script_empty = parse(scan(
+        SourceId::new(2),
+        ScriptKind::TypeScript,
+        Arc::new(SourceText::new(";").expect("script_empty fits")),
+    ));
+    let script_consumer = parse(scan(
+        SourceId::new(3),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "declare function chooseSelected<U>(x: Selected<U>, y: Selected<U>): U;\n\
+                 declare const wideSel: Selected<number>;\n\
+                 declare const narrowSel: Selected<1>;\n\
+                 const okSel: 1 = chooseSelected(wideSel, narrowSel);\n\
+                 const badSel: \"no\" = chooseSelected(wideSel, narrowSel);",
+            )
+            .expect("script_consumer fits"),
+        ),
+    ));
+    let files = [script_fn, script_alias, script_empty, script_consumer];
+    let checked = check_program(
+        ProgramCheckInput {
+            files: &files,
+            edges: &[],
+        },
+        &LintTable::new(LintProfile::Default),
+    );
+    let codes: Vec<String> = checked
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.code().as_str().starts_with("BAMTS-C"))
+        .map(|diag| diag.code().as_str().to_owned())
+        .collect();
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn many_imported_generic_aliases_fingerprint_and_install_in_linear_time() {
+    let alias_count = 2048_usize;
+    let mut mod_a_src = String::new();
+    let mut specs = Vec::with_capacity(alias_count);
+    for idx in 0..alias_count {
+        if idx % 2 == 0 {
+            mod_a_src.push_str(&format!("export type A{idx}<T> = number;\n"));
+        } else {
+            mod_a_src.push_str(&format!(
+                "export type A{idx}<T> = {{ fn: T extends unknown ? (x: T) => void : never }};\n"
+            ));
+        }
+        specs.push(format!("A{idx}"));
+    }
+    let mod_b_src = format!(
+        "import type {{ {} }} from \"./a\";\n\
+         declare function chooseA1<U>(x: A1<U>, y: A1<U>): U;\n\
+         declare const w1: A1<number>;\n\
+         declare const n1: A1<1>;\n\
+         export const ok: 1 = chooseA1(w1, n1);\n\
+         export const bad: \"no\" = chooseA1(w1, n1);",
+        specs.join(", ")
+    );
+    let mod_a = parse(scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(SourceText::new(mod_a_src.as_str()).expect("mod_a fits")),
+    ));
+    let mod_b = parse(scan(
+        SourceId::new(1),
+        ScriptKind::TypeScript,
+        Arc::new(SourceText::new(mod_b_src.as_str()).expect("mod_b fits")),
+    ));
+    let files = [mod_a, mod_b];
+    let edges = [super::ResolvedModuleEdge {
+        from: SourceId::new(1),
+        specifier: files[1].product().statements()[0].id(),
+        to: SourceId::new(0),
+    }];
+    let started = Instant::now();
+    let checked = check_program(
+        ProgramCheckInput {
+            files: &files,
+            edges: &edges,
+        },
+        &LintTable::new(LintProfile::Default),
+    );
+    assert!(
+        started.elapsed().as_secs() < 15,
+        "many-alias import check should stay linear, took {:?}",
+        started.elapsed()
+    );
+    let codes: Vec<String> = checked
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.code().as_str().starts_with("BAMTS-C"))
+        .map(|diag| diag.code().as_str().to_owned())
+        .collect();
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+
+    let token = bamts_cancel::CancellationToken::new();
+    token.cancel();
+    let cancelled = super::check_program_with_options_and_cancel(
+        ProgramCheckInput {
+            files: &files,
+            edges: &edges,
+        },
+        &LintTable::new(LintProfile::Default),
+        super::ProgramCheckOptions::standard(),
+        token,
+    );
+    assert!(cancelled.is_err());
+}
