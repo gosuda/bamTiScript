@@ -1249,7 +1249,7 @@ pub(crate) fn collection_lookup<H: Host>(
             return Some(candidate);
         }
     }
-    return None;
+    None
 }
 
 fn collection_key_hash<H: Host>(machine: &mut Machine<'_, H>, key: Value) -> u64 {
