@@ -477,6 +477,38 @@ fn object_type_alias_methods_preserve_bivariance_directly_and_nested() {
 }
 
 #[test]
+fn overloaded_alias_methods_join_literals_in_both_orders_but_callable_properties_stay_strict() {
+    let source = "type Listener<T> = { on(x: T): void; on(x: T, flag: boolean): void };
+         declare function choose<T>(a: Listener<T>, b: Listener<T>): T;
+         declare const one: Listener<1>;
+         declare const two: Listener<2>;
+         const forward = choose(one, two);
+         const reverse = choose(two, one);
+         const joined: 1 | 2 = forward;
+         const joinedReverse: 1 | 2 = reverse;
+
+         type Strict<T> = { on: { (x: T): void; (x: T, flag: boolean): void } };
+         declare function chooseStrict<T>(a: Strict<T>, b: Strict<T>): T;
+         declare const wide: Strict<number>;
+         declare const narrow: Strict<1>;
+         const strictForward: 1 = chooseStrict(wide, narrow);
+         const strictReverse: 1 = chooseStrict(narrow, wide);";
+    let codes = checker_codes(source);
+    assert!(codes.is_empty(), "unexpected diagnostics: {codes:?}");
+
+    for result in ["forward", "reverse"] {
+        for literal in [1, 2] {
+            let probe = format!("{source}\nconst rejected: {literal} = {result};");
+            assert_eq!(
+                checker_codes(&probe),
+                vec![TYPE_NOT_ASSIGNABLE.as_str()],
+                "{result} must not narrow to {literal}"
+            );
+        }
+    }
+}
+
+#[test]
 fn conditional_variance_pass_recovers_diagnostics_inside_statement_blocks() {
     let codes = checker_codes(
         "{

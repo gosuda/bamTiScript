@@ -415,8 +415,10 @@ impl<'table> InferenceContext<'table> {
         }
 
         for &target in component {
-            let param_len = graph.targets[&target].masks.len();
-            for idx in 0..param_len {
+            let state = graph.targets.get_mut(&target).expect("component target");
+            state.visited = HashSet::new();
+            state.parameter_indices = HashMap::new();
+            for (idx, _) in state.masks.iter().enumerate() {
                 graph.param_edges.remove(&(target, idx));
             }
         }
@@ -673,6 +675,11 @@ impl<'table> InferenceContext<'table> {
         match self.table.get(type_id) {
             Type::Function(signature) => {
                 Self::tally_signature_children(signature, variance, true, children);
+            }
+            Type::ObjectType(object) if self.table.overload_signatures(type_id).is_some() => {
+                for signature in &object.call_signatures {
+                    Self::tally_signature_children(signature, variance, true, children);
+                }
             }
             Type::Intersection(members) | Type::Union(members) => {
                 for &member in members {
