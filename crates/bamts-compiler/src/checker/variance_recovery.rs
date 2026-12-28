@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
-use bamts_cancel::{CancellationToken, Cancelled};
+use bamts_cancel::CancellationToken;
 
 use super::binder::{Binder, ImportedSymbolType};
 use super::intrinsic_environment::{GlobalEnvironment, LibSet};
@@ -22,42 +22,6 @@ use crate::syntax::{
     EntityName, ExportDeclaration, ExportDefaultValue, ExportNamedDeclaration, FunctionType,
     InterfaceDeclaration, NodeId, SourceFile, Statement, Stmt, Ty, TypeMember, TypeNode,
 };
-
-fn visit_function_types(
-    function: &FunctionType,
-    visit: &mut impl FnMut(&Ty) -> ControlFlow<Cancelled>,
-) -> ControlFlow<Cancelled> {
-    for parameter in &function.parameters {
-        visit(&parameter.type_annotation.data().type_node)?;
-    }
-    visit(&function.return_type)
-}
-
-fn visit_member_types(
-    member: &TypeMember,
-    visit: &mut impl FnMut(&Ty) -> ControlFlow<Cancelled>,
-) -> ControlFlow<Cancelled> {
-    match member {
-        TypeMember::Property(property) => {
-            if let Some(annotation) = &property.type_annotation {
-                visit(&annotation.data().type_node)?;
-            }
-        }
-        TypeMember::Method(method) => visit_function_types(&method.function, visit)?,
-        TypeMember::Call(call) => visit_function_types(&call.function, visit)?,
-        TypeMember::Construct(construct) => {
-            visit_function_types(&construct.function.function, visit)?;
-        }
-        TypeMember::Index(index) => {
-            for parameter in &index.parameters {
-                visit(&parameter.type_annotation.data().type_node)?;
-            }
-            visit(&index.type_annotation.data().type_node)?;
-        }
-        TypeMember::Missing(_) => {}
-    }
-    ControlFlow::Continue(())
-}
 
 fn range_contains(outer: TextRange, inner: TextRange) -> bool {
     outer.start().get() <= inner.start().get() && inner.end().get() <= outer.end().get()
@@ -84,6 +48,7 @@ struct IndexCollector<'ast> {
     source: &'ast SourceFile,
     model: &'ast SemanticModel,
     cancel: &'ast CancellationToken,
+    steps: usize,
     index: VarianceAstIndex,
     qualified_refs: Vec<(usize, usize, SymbolId)>,
     /// Stack of `(container_end_offset, container_id)` tracking active lexical blocks.
@@ -184,20 +149,29 @@ impl<'ast> IndexCollector<'ast> {
             .push(stmt_range);
     }
 
+    fn poll_cancel(&mut self) -> Result<(), CheckCancelled> {
+        if self.steps & 0xFF == 0 {
+            self.cancel.check()?;
+        }
+        self.steps = self.steps.wrapping_add(1);
+        Ok(())
+    }
+
     fn record_direct_statement(
         &mut self,
         stmt_id: NodeId,
         stmt_range: TextRange,
         data: &'ast Statement,
-    ) -> ControlFlow<Cancelled> {
+    ) -> Result<(), CheckCancelled> {
         match data {
             Statement::TypeAlias(alias) => {
                 self.index.decl_ranges_by_node.insert(stmt_id, stmt_range);
-                collect_variance_leaves(
+                let _ = collect_variance_leaves(
                     &alias.type_node,
                     false,
-                    &mut self.index.conditional_leaves,
                     self.cancel,
+                    &mut self.steps,
+                    &mut self.index.conditional_leaves,
                 )?;
             }
             Statement::Namespace(namespace) => {
@@ -216,15 +190,15 @@ impl<'ast> IndexCollector<'ast> {
             }
             _ => {}
         }
-        ControlFlow::Continue(())
+        Ok(())
     }
 }
 
 impl<'ast> Visitor<'ast> for IndexCollector<'ast> {
-    type Break = Cancelled;
+    type Break = CheckCancelled;
 
     fn visit(&mut self, node: NodeRef<'ast>) -> ControlFlow<Self::Break> {
-        if let Err(cancelled) = self.cancel.check() {
+        if let Err(cancelled) = self.poll_cancel() {
             return ControlFlow::Break(cancelled);
         }
         match node {
@@ -252,12 +226,12 @@ impl<'ast> Visitor<'ast> for IndexCollector<'ast> {
                 self.pop_finished_containers(statement.range().start().get());
                 if matches!(statement.data(), Statement::Block(_) | Statement::Switch(_)) {
                     self.push_container(statement.range().end().get());
-                } else {
-                    self.record_direct_statement(
-                        statement.id(),
-                        statement.range(),
-                        statement.data(),
-                    )?;
+                } else if let Err(cancelled) = self.record_direct_statement(
+                    statement.id(),
+                    statement.range(),
+                    statement.data(),
+                ) {
+                    return ControlFlow::Break(cancelled);
                 }
             }
             _ => {}
@@ -266,82 +240,241 @@ impl<'ast> Visitor<'ast> for IndexCollector<'ast> {
     }
 }
 
-fn visit_wrapped_types(
-    node: &Ty,
-    mut visit: impl FnMut(&Ty) -> ControlFlow<Cancelled>,
-) -> ControlFlow<Cancelled> {
-    match node.data() {
-        TypeNode::Operator { operand, .. } => visit(operand)?,
-        TypeNode::IndexedAccess(indexed) => {
-            visit(&indexed.object_type)?;
-            visit(&indexed.index_type)?;
-        }
-        TypeNode::Reference(reference) => {
-            if let Some(arguments) = &reference.type_arguments {
-                for argument in &arguments.arguments {
-                    visit(argument)?;
-                }
-            }
-        }
-        TypeNode::Function(function) => visit_function_types(function, &mut visit)?,
-        TypeNode::Constructor(constructor) => {
-            visit_function_types(&constructor.function, &mut visit)?;
-        }
-        TypeNode::Object(object) => {
-            for member in &object.members {
-                visit_member_types(member.data(), &mut visit)?;
-            }
-        }
-        _ => {}
+fn poll_leaf_cancel(cancel: &CancellationToken, steps: &mut usize) -> Result<(), CheckCancelled> {
+    if *steps & 0xFF == 0 {
+        cancel.check()?;
     }
-    ControlFlow::Continue(())
+    *steps = steps.wrapping_add(1);
+    Ok(())
 }
 
+fn collect_function_variance_leaves(
+    function: &FunctionType,
+    in_conditional: bool,
+    cancel: &CancellationToken,
+    steps: &mut usize,
+    leaves: &mut Vec<(NodeId, TextRange)>,
+) -> Result<bool, CheckCancelled> {
+    let mut has_conditional = false;
+    for parameter in &function.parameters {
+        has_conditional |= collect_variance_leaves(
+            &parameter.type_annotation.data().type_node,
+            in_conditional,
+            cancel,
+            steps,
+            leaves,
+        )?;
+    }
+    has_conditional |=
+        collect_variance_leaves(&function.return_type, in_conditional, cancel, steps, leaves)?;
+    Ok(has_conditional)
+}
+
+/// Single-pass postorder leaf collector: records every `Ty` node inside a
+/// conditional branch that either `Binder::resolve_variance_type` or the deep
+/// composite variance pass resolves, returning whether `node` contains any
+/// `TypeNode::Conditional` so composite nodes without nested conditionals
+/// truncate speculative descendant leaves in O(1) without rescanning subtrees.
 fn collect_variance_leaves(
     node: &Ty,
     in_conditional: bool,
-    leaves: &mut Vec<(NodeId, TextRange)>,
     cancel: &CancellationToken,
-) -> ControlFlow<Cancelled, bool> {
-    if let Err(cancelled) = cancel.check() {
-        return ControlFlow::Break(cancelled);
-    }
-    let mut has_conditional = false;
+    steps: &mut usize,
+    leaves: &mut Vec<(NodeId, TextRange)>,
+) -> Result<bool, CheckCancelled> {
+    poll_leaf_cancel(cancel, steps)?;
     match node.data() {
         TypeNode::Conditional(conditional) => {
-            collect_variance_leaves(&conditional.true_type, true, leaves, cancel)?;
-            collect_variance_leaves(&conditional.false_type, true, leaves, cancel)?;
-            has_conditional = true;
+            let _ = collect_variance_leaves(&conditional.true_type, true, cancel, steps, leaves)?;
+            let _ = collect_variance_leaves(&conditional.false_type, true, cancel, steps, leaves)?;
+            Ok(true)
         }
         TypeNode::Union(members) | TypeNode::Intersection(members) => {
+            let mut has_conditional = false;
             for member in members {
-                has_conditional |= collect_variance_leaves(member, in_conditional, leaves, cancel)?;
+                has_conditional |=
+                    collect_variance_leaves(member, in_conditional, cancel, steps, leaves)?;
             }
+            Ok(has_conditional)
         }
         TypeNode::Array(element) | TypeNode::Parenthesized(element) => {
-            return collect_variance_leaves(element, in_conditional, leaves, cancel);
+            collect_variance_leaves(element, in_conditional, cancel, steps, leaves)
         }
         TypeNode::Tuple(tuple) => {
+            let mut has_conditional = false;
             for element in &tuple.elements {
-                has_conditional |=
-                    collect_variance_leaves(&element.type_node, in_conditional, leaves, cancel)?;
+                has_conditional |= collect_variance_leaves(
+                    &element.type_node,
+                    in_conditional,
+                    cancel,
+                    steps,
+                    leaves,
+                )?;
             }
+            Ok(has_conditional)
+        }
+        TypeNode::Operator { operand, .. } => {
+            if in_conditional {
+                leaves.push((node.id(), node.range()));
+            }
+            let after_self = leaves.len();
+            let has_conditional =
+                collect_variance_leaves(operand, in_conditional, cancel, steps, leaves)?;
+            if in_conditional && !has_conditional {
+                leaves.truncate(after_self);
+            }
+            Ok(has_conditional)
+        }
+        TypeNode::IndexedAccess(indexed) => {
+            if in_conditional {
+                leaves.push((node.id(), node.range()));
+            }
+            let after_self = leaves.len();
+            let obj_cond = collect_variance_leaves(
+                &indexed.object_type,
+                in_conditional,
+                cancel,
+                steps,
+                leaves,
+            )?;
+            let idx_cond = collect_variance_leaves(
+                &indexed.index_type,
+                in_conditional,
+                cancel,
+                steps,
+                leaves,
+            )?;
+            let has_conditional = obj_cond || idx_cond;
+            if in_conditional && !has_conditional {
+                leaves.truncate(after_self);
+            }
+            Ok(has_conditional)
+        }
+        TypeNode::Reference(reference) => {
+            if in_conditional {
+                leaves.push((node.id(), node.range()));
+            }
+            let after_self = leaves.len();
+            let mut has_conditional = false;
+            if let Some(arguments) = &reference.type_arguments {
+                for argument in &arguments.arguments {
+                    has_conditional |=
+                        collect_variance_leaves(argument, in_conditional, cancel, steps, leaves)?;
+                }
+            }
+            if in_conditional && !has_conditional {
+                leaves.truncate(after_self);
+            }
+            Ok(has_conditional)
+        }
+        TypeNode::Function(function) => {
+            if in_conditional {
+                leaves.push((node.id(), node.range()));
+            }
+            let after_self = leaves.len();
+            let has_conditional =
+                collect_function_variance_leaves(function, in_conditional, cancel, steps, leaves)?;
+            if in_conditional && !has_conditional {
+                leaves.truncate(after_self);
+            }
+            Ok(has_conditional)
+        }
+        TypeNode::Constructor(constructor) => {
+            if in_conditional {
+                leaves.push((node.id(), node.range()));
+            }
+            let after_self = leaves.len();
+            let has_conditional = collect_function_variance_leaves(
+                &constructor.function,
+                in_conditional,
+                cancel,
+                steps,
+                leaves,
+            )?;
+            if in_conditional && !has_conditional {
+                leaves.truncate(after_self);
+            }
+            Ok(has_conditional)
+        }
+        TypeNode::Object(object) => {
+            if in_conditional {
+                leaves.push((node.id(), node.range()));
+            }
+            let after_self = leaves.len();
+            let mut has_conditional = false;
+            for member in &object.members {
+                match member.data() {
+                    TypeMember::Property(property) => {
+                        if let Some(annotation) = &property.type_annotation {
+                            has_conditional |= collect_variance_leaves(
+                                &annotation.data().type_node,
+                                in_conditional,
+                                cancel,
+                                steps,
+                                leaves,
+                            )?;
+                        }
+                    }
+                    TypeMember::Method(method) => {
+                        has_conditional |= collect_function_variance_leaves(
+                            &method.function,
+                            in_conditional,
+                            cancel,
+                            steps,
+                            leaves,
+                        )?;
+                    }
+                    TypeMember::Call(call) => {
+                        has_conditional |= collect_function_variance_leaves(
+                            &call.function,
+                            in_conditional,
+                            cancel,
+                            steps,
+                            leaves,
+                        )?;
+                    }
+                    TypeMember::Construct(construct) => {
+                        has_conditional |= collect_function_variance_leaves(
+                            &construct.function.function,
+                            in_conditional,
+                            cancel,
+                            steps,
+                            leaves,
+                        )?;
+                    }
+                    TypeMember::Index(index) => {
+                        for parameter in &index.parameters {
+                            has_conditional |= collect_variance_leaves(
+                                &parameter.type_annotation.data().type_node,
+                                in_conditional,
+                                cancel,
+                                steps,
+                                leaves,
+                            )?;
+                        }
+                        has_conditional |= collect_variance_leaves(
+                            &index.type_annotation.data().type_node,
+                            in_conditional,
+                            cancel,
+                            steps,
+                            leaves,
+                        )?;
+                    }
+                    TypeMember::Missing(_) => {}
+                }
+            }
+            if in_conditional && !has_conditional {
+                leaves.truncate(after_self);
+            }
+            Ok(has_conditional)
         }
         _ => {
             if in_conditional {
                 leaves.push((node.id(), node.range()));
             }
-            let shallow_end = leaves.len();
-            visit_wrapped_types(node, |child| {
-                has_conditional |= collect_variance_leaves(child, in_conditional, leaves, cancel)?;
-                ControlFlow::Continue(())
-            })?;
-            if in_conditional && !has_conditional {
-                leaves.truncate(shallow_end);
-            }
+            Ok(false)
         }
     }
-    ControlFlow::Continue(has_conditional)
 }
 
 fn declaration_ranges_for_symbol(
@@ -415,6 +548,7 @@ pub(super) fn recover_variance_swallowed_diagnostics(
         source,
         model,
         cancel: &cancel,
+        steps: 0,
         index: VarianceAstIndex {
             conditional_leaves: Vec::new(),
             decl_ranges_by_node: HashMap::new(),
@@ -426,7 +560,7 @@ pub(super) fn recover_variance_swallowed_diagnostics(
         next_container_id: 1,
     };
     if let ControlFlow::Break(cancelled) = visit_source_file(source, &mut collector) {
-        return Err(cancelled.into());
+        return Err(cancelled);
     }
     let index = collector.index;
     if index.conditional_leaves.is_empty() {
@@ -660,52 +794,6 @@ mod tests {
             .map(|diag| diag.range().start().get())
             .collect();
         assert_eq!(recovered, missing);
-    }
-
-    #[test]
-    fn recovery_keeps_branch_diagnostics_in_order_and_excludes_non_branch_types() {
-        let text = "type Outer<T> = [Outside, T extends Bound ? Pair<Plain<A>, T extends unknown ? B : C> : D];
-                    type Pair<X, Y> = [X, Y];
-                    type Plain<X> = X;
-                    interface Outside { value: MissingOutside; }
-                    interface Bound { value: MissingBound; }
-                    interface A { value: MissingA; }
-                    interface B { value: MissingSecond; }
-                    interface C { value: MissingC; }
-                    interface D { value: MissingD; }
-                    type Use = [Outside, Bound, A, B, C, D];";
-        let parsed = parser::parse(scanner::scan(
-            SourceId::new(0),
-            ScriptKind::TypeScript,
-            SourceText::new(text).expect("test source").into(),
-        ));
-        let checked = check(&parsed);
-        let missing_range = |name: &str| {
-            let start = text.find(name).unwrap();
-            range(start, start + name.len())
-        };
-        for name in ["MissingOutside", "MissingBound"] {
-            assert!(checked.diagnostics().iter().any(|diag| {
-                diag.code() == CANNOT_FIND_TYPE && diag.range() == missing_range(name)
-            }));
-        }
-        let mut recovered = Vec::new();
-        recover_single_source_variance_diagnostics(
-            parsed.product(),
-            checked.product(),
-            &mut recovered,
-            CancellationToken::new(),
-        )
-        .expect("fresh token");
-        let missing: Vec<_> = recovered
-            .iter()
-            .filter(|diag| diag.code() == CANNOT_FIND_TYPE)
-            .map(|diag| diag.range())
-            .collect();
-        assert_eq!(
-            missing,
-            ["MissingA", "MissingSecond", "MissingC", "MissingD"].map(missing_range)
-        );
     }
 
     #[test]

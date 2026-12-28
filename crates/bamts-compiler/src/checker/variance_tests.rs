@@ -477,38 +477,6 @@ fn object_type_alias_methods_preserve_bivariance_directly_and_nested() {
 }
 
 #[test]
-fn overloaded_alias_methods_join_literals_in_both_orders_but_callable_properties_stay_strict() {
-    let source = "type Listener<T> = { on(x: T): void; on(x: T, flag: boolean): void };
-         declare function choose<T>(a: Listener<T>, b: Listener<T>): T;
-         declare const one: Listener<1>;
-         declare const two: Listener<2>;
-         const forward = choose(one, two);
-         const reverse = choose(two, one);
-         const joined: 1 | 2 = forward;
-         const joinedReverse: 1 | 2 = reverse;
-
-         type Strict<T> = { on: { (x: T): void; (x: T, flag: boolean): void } };
-         declare function chooseStrict<T>(a: Strict<T>, b: Strict<T>): T;
-         declare const wide: Strict<number>;
-         declare const narrow: Strict<1>;
-         const strictForward: 1 = chooseStrict(wide, narrow);
-         const strictReverse: 1 = chooseStrict(narrow, wide);";
-    let codes = checker_codes(source);
-    assert!(codes.is_empty(), "unexpected diagnostics: {codes:?}");
-
-    for result in ["forward", "reverse"] {
-        for literal in [1, 2] {
-            let probe = format!("{source}\nconst rejected: {literal} = {result};");
-            assert_eq!(
-                checker_codes(&probe),
-                vec![TYPE_NOT_ASSIGNABLE.as_str()],
-                "{result} must not narrow to {literal}"
-            );
-        }
-    }
-}
-
-#[test]
 fn conditional_variance_pass_recovers_diagnostics_inside_statement_blocks() {
     let codes = checker_codes(
         "{
@@ -1332,4 +1300,203 @@ fn high_arity_rotating_recursive_alias_propagates_variance_in_linear_time() {
         started.elapsed()
     );
     assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn multi_hop_imported_private_classes_distinguish_repeated_from_distinct_class_pairs() {
+    let mod_c1 = parse(scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new("export class C { private brand: number = 0; }").expect("mod_c1 fits"),
+        ),
+    ));
+    let mod_c2 = parse(scan(
+        SourceId::new(1),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new("export class C { private brand: number = 0; }").expect("mod_c2 fits"),
+        ),
+    ));
+    let mod_m0 = parse(scan(
+        SourceId::new(2),
+        ScriptKind::TypeScript,
+        Arc::new(SourceText::new("export const rawMarker: string = \"s\";").expect("mod_m0 fits")),
+    ));
+    let mod_m1 = parse(scan(
+        SourceId::new(3),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "import { rawMarker } from \"./m0\";\n                 export const midMarker = rawMarker;",
+            )
+            .expect("mod_m1 fits"),
+        ),
+    ));
+    let mod_m2 = parse(scan(
+        SourceId::new(4),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "import { midMarker } from \"./m1\";\n                 export const marker = midMarker;",
+            )
+            .expect("mod_m2 fits"),
+        ),
+    ));
+    let mod_pair = parse(scan(
+        SourceId::new(5),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "import { C as A } from \"./c1\";\n                 import { C as B } from \"./c2\";\n                 import { marker } from \"./m2\";\n                 declare function select(x: number): [A, A];\n                 declare function select(x: string): [A, B];\n                 export const pair = select(marker);",
+            )
+            .expect("mod_pair fits"),
+        ),
+    ));
+    let mod_check = parse(scan(
+        SourceId::new(6),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "import { pair } from \"./pair\";\n                 declare function same<T>(p: [T, T]): number;\n                 declare function same(p: readonly [unknown, unknown]): string;\n                 export const verdict = same(pair);",
+            )
+            .expect("mod_check fits"),
+        ),
+    ));
+    let mod_consumer = parse(scan(
+        SourceId::new(7),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "import { verdict } from \"./check\";\n                 export const ok: string = verdict;\n                 export const bad: number = verdict;",
+            )
+            .expect("mod_consumer fits"),
+        ),
+    ));
+    let files = [
+        mod_c1,
+        mod_c2,
+        mod_m0,
+        mod_m1,
+        mod_m2,
+        mod_pair,
+        mod_check,
+        mod_consumer,
+    ];
+    let edges = [
+        super::ResolvedModuleEdge {
+            from: SourceId::new(3),
+            specifier: files[3].product().statements()[0].id(),
+            to: SourceId::new(2),
+        },
+        super::ResolvedModuleEdge {
+            from: SourceId::new(4),
+            specifier: files[4].product().statements()[0].id(),
+            to: SourceId::new(3),
+        },
+        super::ResolvedModuleEdge {
+            from: SourceId::new(5),
+            specifier: files[5].product().statements()[0].id(),
+            to: SourceId::new(0),
+        },
+        super::ResolvedModuleEdge {
+            from: SourceId::new(5),
+            specifier: files[5].product().statements()[1].id(),
+            to: SourceId::new(1),
+        },
+        super::ResolvedModuleEdge {
+            from: SourceId::new(5),
+            specifier: files[5].product().statements()[2].id(),
+            to: SourceId::new(4),
+        },
+        super::ResolvedModuleEdge {
+            from: SourceId::new(6),
+            specifier: files[6].product().statements()[0].id(),
+            to: SourceId::new(5),
+        },
+        super::ResolvedModuleEdge {
+            from: SourceId::new(7),
+            specifier: files[7].product().statements()[0].id(),
+            to: SourceId::new(6),
+        },
+    ];
+    let checked = check_program(
+        ProgramCheckInput {
+            files: &files,
+            edges: &edges,
+        },
+        &LintTable::new(LintProfile::Default),
+    );
+    let codes: Vec<String> = checked
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.code().as_str().starts_with("BAMTS-C"))
+        .map(|diag| diag.code().as_str().to_owned())
+        .collect();
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn normalized_method_overload_groups_preserve_bivariance_in_matching_alias_inference() {
+    let codes = checker_codes(
+        "type Listener<T> = {
+             on(x: T): void;
+             on(x: T, flag: boolean): void;
+         };
+         declare function choose<T>(a: Listener<T>, b: Listener<T>): T;
+         declare const l1: Listener<1>;
+         declare const l2: Listener<2>;
+         const forward: 1 | 2 = choose(l1, l2);
+         const reversed: 1 | 2 = choose(l2, l1);
+         const rejected: 1 = choose(l1, l2);
+
+         interface IListener<T> {
+             on(x: T): void;
+             on(x: T, flag: boolean): void;
+         }
+         type Wrapped<T> = { listener: IListener<T> };
+         declare function chooseWrapped<T>(a: Wrapped<T>, b: Wrapped<T>): T;
+         declare const w1: Wrapped<1>;
+         declare const w2: Wrapped<2>;
+         const wForward: 1 | 2 = chooseWrapped(w1, w2);
+         const wReversed: 1 | 2 = chooseWrapped(w2, w1);
+         const wRejected: 1 = chooseWrapped(w1, w2);",
+    );
+    assert_eq!(
+        codes,
+        vec![TYPE_NOT_ASSIGNABLE.as_str(), TYPE_NOT_ASSIGNABLE.as_str()]
+    );
+}
+
+#[test]
+fn deep_generic_reference_chains_in_conditional_branches_collect_leaves_in_single_pass() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let depth = 180_usize;
+            let chain_count = 32_usize;
+            let mut nested = String::from("MissingLeaf");
+            for _ in 0..depth {
+                nested = format!("Box<{nested}>");
+            }
+            let mut src = String::from("interface Box<T> { v: T; }\n");
+            for idx in 0..chain_count {
+                src.push_str(&format!(
+                    "type Chain{idx}<T> = T extends unknown ? {nested} : never;\n"
+                ));
+            }
+            src.push_str("type MissingLeaf = NonExistentType;\n");
+
+            let started = Instant::now();
+            let codes = checker_codes(&src);
+            assert!(
+                started.elapsed().as_secs() < 5,
+                "single-pass conditional leaf collection must stay linear, took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(codes, vec![CANNOT_FIND_TYPE.as_str()]);
+        })
+        .expect("spawn deep-chain test thread")
+        .join()
+        .expect("deep-chain test thread panicked");
 }

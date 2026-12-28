@@ -44,7 +44,6 @@ struct TargetState {
     template: TypeId,
     masks: Vec<u8>,
     parameter_indices: HashMap<SymbolId, usize>,
-    visited: HashSet<(TypeId, TallyVariance)>,
 }
 
 #[derive(Default)]
@@ -273,7 +272,6 @@ impl<'table> InferenceContext<'table> {
                     template,
                     masks: vec![0; parameters.len()],
                     parameter_indices: index_map,
-                    visited: HashSet::new(),
                 },
             );
             visits.push(Visit::Finish(target));
@@ -318,6 +316,8 @@ impl<'table> InferenceContext<'table> {
         component: &[VarianceTarget],
         graph: &mut VarianceGraph,
     ) -> Option<()> {
+        let mut component_visited: HashMap<VarianceTarget, HashSet<(TypeId, TallyVariance)>> =
+            HashMap::with_capacity(component.len());
         let mut node_queue: Vec<(VarianceTarget, TypeId, TallyVariance)> =
             Vec::with_capacity(component.len());
         let mut deferred_bivariant_nodes: Vec<(VarianceTarget, TypeId)> = Vec::new();
@@ -325,6 +325,7 @@ impl<'table> InferenceContext<'table> {
         let mut bivariant_params: Vec<(VarianceTarget, usize)> = Vec::new();
 
         for &target in component {
+            component_visited.insert(target, HashSet::new());
             let template = graph.targets[&target].template;
             node_queue.push((target, template, TallyVariance::Covariant));
             #[cfg(test)]
@@ -338,6 +339,7 @@ impl<'table> InferenceContext<'table> {
             comp_id,
             false,
             graph,
+            &mut component_visited,
             &mut node_queue,
             &mut deferred_bivariant_nodes,
             &mut strict_params,
@@ -364,6 +366,7 @@ impl<'table> InferenceContext<'table> {
             comp_id,
             true,
             graph,
+            &mut component_visited,
             &mut node_queue,
             &mut deferred_bivariant_nodes,
             &mut strict_params,
@@ -394,6 +397,7 @@ impl<'table> InferenceContext<'table> {
                 comp_id,
                 false,
                 graph,
+                &mut component_visited,
                 &mut node_queue,
                 &mut deferred_bivariant_nodes,
                 &mut strict_params,
@@ -407,6 +411,7 @@ impl<'table> InferenceContext<'table> {
                 comp_id,
                 true,
                 graph,
+                &mut component_visited,
                 &mut node_queue,
                 &mut deferred_bivariant_nodes,
                 &mut strict_params,
@@ -415,10 +420,8 @@ impl<'table> InferenceContext<'table> {
         }
 
         for &target in component {
-            let state = graph.targets.get_mut(&target).expect("component target");
-            state.visited = HashSet::new();
-            state.parameter_indices = HashMap::new();
-            for (idx, _) in state.masks.iter().enumerate() {
+            let param_len = graph.targets[&target].masks.len();
+            for idx in 0..param_len {
                 graph.param_edges.remove(&(target, idx));
             }
         }
@@ -431,6 +434,7 @@ impl<'table> InferenceContext<'table> {
         comp_id: usize,
         in_bivariant_phase: bool,
         graph: &mut VarianceGraph,
+        component_visited: &mut HashMap<VarianceTarget, HashSet<(TypeId, TallyVariance)>>,
         node_queue: &mut Vec<(VarianceTarget, TypeId, TallyVariance)>,
         deferred_bivariant_nodes: &mut Vec<(VarianceTarget, TypeId)>,
         strict_params: &mut Vec<(VarianceTarget, usize, u8)>,
@@ -440,11 +444,9 @@ impl<'table> InferenceContext<'table> {
         loop {
             while let Some((caller, type_id, variance)) = node_queue.pop() {
                 self.check_variance_cancel()?;
-                let already_visited = !graph
-                    .targets
+                let already_visited = !component_visited
                     .get_mut(&caller)
                     .expect("component target")
-                    .visited
                     .insert((type_id, variance));
                 if already_visited {
                     continue;
@@ -676,7 +678,7 @@ impl<'table> InferenceContext<'table> {
             Type::Function(signature) => {
                 Self::tally_signature_children(signature, variance, true, children);
             }
-            Type::ObjectType(object) if self.table.overload_signatures(type_id).is_some() => {
+            Type::ObjectType(object) if is_pure_callable_object(object) => {
                 for signature in &object.call_signatures {
                     Self::tally_signature_children(signature, variance, true, children);
                 }
@@ -790,4 +792,14 @@ impl<'table> InferenceContext<'table> {
             _ => {}
         }
     }
+}
+
+fn is_pure_callable_object(object: &ObjectType) -> bool {
+    !object.call_signatures.is_empty()
+        && object.properties.is_empty()
+        && object.construct_signatures.is_empty()
+        && object.index_signatures.is_empty()
+        && object.generator_return.is_none()
+        && object.iterator_property.is_none()
+        && object.async_iterator_property.is_none()
 }

@@ -1012,6 +1012,7 @@ pub fn check_program_with_options_and_cancel(
         .filter(|recovered| !source_is_module(recovered.product()))
         .map(|recovered| recovered.product().source_id())
         .collect();
+    let _program_origins_guard = Binder::enter_program_origins_scope();
     let mut files = BTreeMap::new();
     for recovered in input.files {
         cancel.check()?;
@@ -1103,6 +1104,7 @@ pub fn check_program_with_options_and_cancel(
             break;
         }
         for (source_id, model) in rebound {
+            Binder::evict_model_origins(files.get(&source_id));
             files.insert(source_id, model);
         }
     }

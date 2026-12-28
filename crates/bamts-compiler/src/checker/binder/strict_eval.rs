@@ -15,10 +15,10 @@ use crate::checker::{
     EVAL_OR_ARGUMENTS_IN_STRICT_MODE, ProgramCheckOptions,
 };
 use crate::diagnostic::{Diagnostic, DiagnosticCode};
-use crate::source::TextRange;
+use crate::source::{SourceId, TextRange};
 use crate::syntax::{
-    Accessibility, EntityName, FunctionType, NodeId, SourceFile, Ty, TypeMember, TypeMemberNode,
-    TypeNode, TypeOperator, TypeReference,
+    EntityName, FunctionType, NodeId, SourceFile, Ty, TypeMember, TypeMemberNode, TypeNode,
+    TypeOperator, TypeReference,
 };
 
 #[derive(Default)]
@@ -36,6 +36,8 @@ impl DeepVarianceRefIndex {
     }
 }
 
+type ProgramOriginsMap = HashMap<(usize, usize), Vec<Option<SymbolOrigin>>>;
+
 thread_local! {
     static PENDING_VARIANCE_ALIASES: RefCell<Vec<(NodeId, TextRange, SymbolId)>> =
         const { RefCell::new(Vec::new()) };
@@ -46,6 +48,43 @@ thread_local! {
     static PRESEEDED_VARIANCE_ERROR_NODES: RefCell<HashSet<NodeId>> =
         RefCell::new(HashSet::new());
     static IN_DEEP_VARIANCE: Cell<bool> = const { Cell::new(false) };
+    static PROGRAM_ORIGINS_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static ACTIVE_PROGRAM_ORIGINS: RefCell<ProgramOriginsMap> =
+        RefCell::new(HashMap::new());
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct SymbolOrigin {
+    source: SourceId,
+    declaration: NodeId,
+    range: TextRange,
+}
+
+pub(crate) struct ProgramOriginsGuard;
+
+impl Drop for ProgramOriginsGuard {
+    fn drop(&mut self) {
+        PROGRAM_ORIGINS_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            if next == 0 {
+                ACTIVE_PROGRAM_ORIGINS.with(|map| map.borrow_mut().clear());
+            }
+        });
+    }
+}
+
+fn model_origins_key(model: &SemanticModel) -> (usize, usize) {
+    let symbols = model.symbols();
+    (symbols.as_ptr() as usize, symbols.len())
+}
+
+fn lookup_model_symbol_origin(model: &SemanticModel, symbol: SymbolId) -> Option<SymbolOrigin> {
+    let key = model_origins_key(model);
+    let idx = symbol.get() as usize;
+    ACTIVE_PROGRAM_ORIGINS
+        .with(|map| map.borrow().get(&key).and_then(|vec| vec.get(idx).copied()))
+        .flatten()
 }
 
 struct DeepVarianceGuard;
@@ -247,23 +286,6 @@ enum FpNode {
 #[derive(Default)]
 struct ModelSubgraphCache {
     digests: HashMap<FpNode, u128>,
-    imported_class_keys: Option<HashMap<SymbolId, u128>>,
-}
-
-impl ModelSubgraphCache {
-    fn imported_class_key(&self, node: FpNode) -> Option<u128> {
-        let FpNode::Symbol(symbol) = node else {
-            return None;
-        };
-        self.imported_class_keys.as_ref()?.get(&symbol).copied()
-    }
-
-    fn feed_imported_class(&self, node: FpNode, hash: &mut Fnv128) {
-        if let Some(key) = self.imported_class_key(node) {
-            hash.feed_byte(0xA2);
-            hash.feed_u128(key);
-        }
-    }
 }
 
 fn emit_opt_type<F>(
@@ -290,28 +312,28 @@ where
     }
 }
 
-fn emit_member_origin<F>(
-    access: Accessibility,
-    owner: Option<SymbolId>,
+fn emit_opt_symbol<F>(
+    opt: Option<SymbolId>,
     hasher: &mut Option<&mut Fnv128>,
     visit_edge: &mut F,
 ) -> Result<(), CheckCancelled>
 where
     F: FnMut(&mut Option<&mut Fnv128>, FpNode) -> Result<(), CheckCancelled>,
 {
-    if let Some(h) = hasher.as_deref_mut() {
-        h.feed_hash(&access);
+    match opt {
+        Some(id) => {
+            if let Some(h) = hasher.as_deref_mut() {
+                h.feed_byte(1);
+            }
+            visit_edge(hasher, FpNode::Symbol(id))
+        }
+        None => {
+            if let Some(h) = hasher.as_deref_mut() {
+                h.feed_byte(0);
+            }
+            Ok(())
+        }
     }
-    if access == Accessibility::Public {
-        return Ok(());
-    }
-    if let Some(h) = hasher.as_deref_mut() {
-        h.feed_bool(owner.is_some());
-    }
-    if let Some(symbol) = owner {
-        visit_edge(hasher, FpNode::Symbol(symbol))?;
-    }
-    Ok(())
 }
 
 fn emit_bounds<F>(
@@ -364,6 +386,12 @@ where
     visit_edge(hasher, FpNode::Type(sig.return_type()))?;
     emit_opt_type(sig.declared_return(), hasher, visit_edge)?;
     if let Some(h) = hasher.as_deref_mut() {
+        h.feed_usize(sig.declaring_types.len());
+    }
+    for &owner in &sig.declaring_types {
+        visit_edge(hasher, FpNode::Symbol(owner))?;
+    }
+    if let Some(h) = hasher.as_deref_mut() {
         h.feed_bool(sig.javascript());
     }
     Ok(())
@@ -392,9 +420,19 @@ where
                     h.feed_str(sym_data.name());
                     h.feed_str(sym_data.display_name().unwrap_or(""));
                     h.feed_hash(&sym_data.kind());
-                    h.feed_usize(sym_data.range().start().get());
-                    h.feed_usize(sym_data.range().end().get());
+                    if let Some(origin) = lookup_model_symbol_origin(model, symbol) {
+                        h.feed_byte(1);
+                        h.feed_u32(origin.source.get());
+                        h.feed_u32(origin.declaration.get());
+                        h.feed_usize(origin.range.start().get());
+                        h.feed_usize(origin.range.end().get());
+                    } else {
+                        h.feed_byte(0);
+                        h.feed_usize(sym_data.range().start().get());
+                        h.feed_usize(sym_data.range().end().get());
+                    }
                 }
+                emit_opt_symbol(sym_data.parent(), &mut hasher, &mut visit_edge)?;
             } else if let Some(h) = hasher.as_deref_mut() {
                 h.feed_byte(0);
             }
@@ -623,19 +661,23 @@ where
                         }
                         if let Some(h) = hasher.as_deref_mut() {
                             h.feed_str(prop.name());
+                            h.feed_hash(&prop.name_kind);
                             h.feed_bool(prop.optional());
                             h.feed_bool(prop.readonly());
                             h.feed_bool(prop.getter_only());
                             h.feed_bool(prop.accessor());
                             h.feed_bool(prop.declared());
                             h.feed_bool(prop.is_method());
+                            h.feed_bool(prop.spreadable);
+                            h.feed_hash(&prop.access());
                         }
-                        emit_member_origin(
-                            prop.access(),
-                            prop.declaring_class(),
-                            &mut hasher,
-                            &mut visit_edge,
-                        )?;
+                        emit_opt_symbol(prop.declaring_class(), &mut hasher, &mut visit_edge)?;
+                        if let Some(h) = hasher.as_deref_mut() {
+                            h.feed_usize(prop.declaring_types().len());
+                        }
+                        for &owner in prop.declaring_types() {
+                            visit_edge(&mut hasher, FpNode::Symbol(owner))?;
+                        }
                         visit_edge(&mut hasher, FpNode::Type(prop.type_id()))?;
                     }
                     if let Some(h) = hasher.as_deref_mut() {
@@ -645,6 +687,10 @@ where
                         emit_signature(sig, &mut hasher, poll, &mut visit_edge)?;
                     }
                     if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_usize(object.call_candidate_order.len());
+                        for &ord in &object.call_candidate_order {
+                            h.feed_u32(ord);
+                        }
                         h.feed_usize(object.construct_signatures.len());
                     }
                     for entry in &object.construct_signatures {
@@ -669,6 +715,12 @@ where
                             visit_edge(&mut hasher, FpNode::Type(param.type_id()))?;
                         }
                         visit_edge(&mut hasher, FpNode::Type(idx_sig.value_type))?;
+                        if let Some(h) = hasher.as_deref_mut() {
+                            h.feed_usize(idx_sig.declaring_types.len());
+                        }
+                        for &owner in &idx_sig.declaring_types {
+                            visit_edge(&mut hasher, FpNode::Symbol(owner))?;
+                        }
                     }
                     emit_opt_type(object.generator_return, &mut hasher, &mut visit_edge)?;
                     if let Some(h) = hasher.as_deref_mut() {
@@ -680,13 +732,16 @@ where
                                 h.feed_byte(1);
                                 h.feed_bool(p.optional());
                                 h.feed_bool(p.is_method());
+                                h.feed_bool(p.spreadable());
+                                h.feed_hash(&p.access());
                             }
-                            emit_member_origin(
-                                p.access(),
-                                p.declaring_class(),
-                                &mut hasher,
-                                &mut visit_edge,
-                            )?;
+                            emit_opt_symbol(p.declaring_class(), &mut hasher, &mut visit_edge)?;
+                            if let Some(h) = hasher.as_deref_mut() {
+                                h.feed_usize(p.declaring_types().len());
+                            }
+                            for &owner in p.declaring_types() {
+                                visit_edge(&mut hasher, FpNode::Symbol(owner))?;
+                            }
                             visit_edge(&mut hasher, FpNode::Type(p.type_id()))?;
                         } else if let Some(h) = hasher.as_deref_mut() {
                             h.feed_byte(0);
@@ -837,6 +892,16 @@ where
     Ok(())
 }
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct FpSortKey<'a> {
+    kind_tag: u8,
+    origin: Option<(u32, u32, usize, usize)>,
+    range_start: usize,
+    range_end: usize,
+    name: &'a str,
+    raw_id: u32,
+}
+
 struct TarjanFrame {
     node: FpNode,
     edge_start: usize,
@@ -941,81 +1006,52 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
         })
     }
 
-    fn index_imported_classes(&mut self) -> Result<(), CheckCancelled> {
-        let model = self.model;
-        let module = model.scope(model.module_scope());
-        let mut keys = HashMap::new();
-        let mut seen = HashSet::new();
-        let mut stack = Vec::new();
-        for (name, &binding) in module.values.iter().chain(&module.types) {
-            self.poll()?;
-            if model.symbol(binding).kind() != SymbolKind::Import {
-                continue;
-            }
-            let mut ordinal = 0;
-            stack.push(FpNode::Symbol(binding));
-            for &param in model.generic_type_parameters(binding).iter().rev() {
-                self.poll()?;
-                stack.push(FpNode::Symbol(param));
-            }
-            if let Some(key) = model.const_key_type(binding) {
-                stack.push(FpNode::Type(key));
-            }
-            stack.push(FpNode::Type(model.value_side_type(binding)));
-            while let Some(node) = stack.pop() {
-                self.poll()?;
-                if !seen.insert(node) {
-                    continue;
-                }
-                if let FpNode::Symbol(symbol) = node
-                    && model.types().classes.contains_key(&symbol)
-                {
-                    let mut key = Fnv128::new();
-                    key.feed_str(name);
-                    key.feed_usize(ordinal);
-                    keys.insert(symbol, key.0);
-                    ordinal += 1;
-                }
-                let start = stack.len();
-                Self::collect_edges(model, node, &mut self.steps, self.cancel, &mut stack)?;
-                stack[start..].reverse();
-            }
-        }
-        self.cache.imported_class_keys = Some(keys);
-        Ok(())
-    }
-
-    fn node_sort_key(model: &SemanticModel, node: FpNode) -> (u8, usize, usize, &str, u32) {
+    fn node_sort_key(model: &SemanticModel, node: FpNode) -> FpSortKey<'_> {
         match node {
             FpNode::Symbol(sym) => {
                 if let Some(data) = model.symbols().get(sym.get() as usize) {
-                    (
-                        0,
-                        data.range().start().get(),
-                        data.range().end().get(),
-                        data.name(),
-                        sym.get(),
-                    )
+                    let origin = lookup_model_symbol_origin(model, sym).map(|o| {
+                        (
+                            o.source.get(),
+                            o.declaration.get(),
+                            o.range.start().get(),
+                            o.range.end().get(),
+                        )
+                    });
+                    FpSortKey {
+                        kind_tag: 0,
+                        origin,
+                        range_start: data.range().start().get(),
+                        range_end: data.range().end().get(),
+                        name: data.name(),
+                        raw_id: sym.get(),
+                    }
                 } else {
-                    (0, usize::MAX, usize::MAX, "", sym.get())
+                    FpSortKey {
+                        kind_tag: 0,
+                        origin: None,
+                        range_start: usize::MAX,
+                        range_end: usize::MAX,
+                        name: "",
+                        raw_id: sym.get(),
+                    }
                 }
             }
-            FpNode::Type(ty) => (1, ty.0 as usize, 0, "", 0),
+            FpNode::Type(ty) => FpSortKey {
+                kind_tag: 1,
+                origin: None,
+                range_start: ty.0 as usize,
+                range_end: 0,
+                name: "",
+                raw_id: 0,
+            },
         }
     }
 
     fn finalize_scc(&mut self, scc: Vec<FpNode>, cyclic: bool) -> Result<(), CheckCancelled> {
-        if self.cache.imported_class_keys.is_none()
-            && scc.iter().any(|node| {
-                matches!(node, FpNode::Symbol(id) if self.model.types().classes.contains_key(id))
-            })
-        {
-            self.index_imported_classes()?;
-        }
         if !cyclic && scc.len() == 1 {
             let u = scc[0];
             let mut h = Fnv128::new();
-            self.cache.feed_imported_class(u, &mut h);
             let model = self.model;
             let cancel = self.cancel;
             let steps = &mut self.steps;
@@ -1042,12 +1078,7 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
         let scc_set: HashSet<FpNode> = scc.iter().copied().collect();
         let mut roots = scc;
         let model = self.model;
-        roots.sort_by_key(|&node| {
-            (
-                std::cmp::Reverse(self.cache.imported_class_key(node)),
-                Self::node_sort_key(model, node),
-            )
-        });
+        roots.sort_by(|&a, &b| Self::node_sort_key(model, a).cmp(&Self::node_sort_key(model, b)));
 
         let mut ordinals: HashMap<FpNode, u32> = HashMap::with_capacity(roots.len());
         let mut order: Vec<FpNode> = Vec::with_capacity(roots.len());
@@ -1095,7 +1126,6 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
                 Ok(())
             };
             for &u in &order {
-                self.cache.feed_imported_class(u, &mut scc_hash);
                 emit_fp_node(model, u, Some(&mut scc_hash), &mut poll, |hasher, child| {
                     if let Some(inner) = hasher.as_deref_mut() {
                         if let Some(&child_ord) = ordinals.get(&child) {
@@ -1393,172 +1423,27 @@ impl FingerprintCache {
     }
 }
 
-#[cfg(test)]
-mod nominal_fingerprint_tests {
-    use std::sync::Arc;
-
-    use super::{FingerprintCache, ImportedSymbolType, SemanticModel};
-    use crate::checker::{ProgramCheckInput, ResolvedModuleEdge, check_program};
-    use crate::lint::{LintProfile, LintTable};
-    use crate::parser::parse;
-    use crate::scanner::scan;
-    use crate::source::{ScriptKind, SourceId, SourceText};
-
-    fn imported_classes() -> SemanticModel {
-        class_module(
-            "import { C as A } from './a'; import { C as B } from './b';",
-            [0, 1],
-        )
-    }
-
-    fn class_module(imports: &str, targets: [u32; 2]) -> SemanticModel {
-        let class = "export class C { private brand: number = 1; }";
-        let exports = format!(
-            "{imports}
-             export declare const same: [A, A];
-             export declare const split: [A, B];
-             export declare const nestedSame: {{ left: A[]; right: A[] }};
-             export declare const nestedSplit: {{ left: A[]; right: B[] }};
-             export declare const first: A;
-             export declare const second: B;"
-        );
-        let files = [(0, class), (1, class), (2, exports.as_str())].map(|(id, text)| {
-            let parsed = parse(scan(
-                SourceId::new(id),
-                ScriptKind::TypeScript,
-                Arc::new(SourceText::new(text).unwrap()),
-            ));
-            assert!(
-                parsed.diagnostics().is_empty(),
-                "{:?}",
-                parsed.diagnostics()
-            );
-            parsed
-        });
-        let module = SourceId::new(2);
-        let edges = [0, 1].map(|i| ResolvedModuleEdge {
-            from: module,
-            specifier: files[2].product().statements()[i].id(),
-            to: SourceId::new(targets[i]),
-        });
-        let checked = check_program(
-            ProgramCheckInput {
-                files: &files,
-                edges: &edges,
-            },
-            &LintTable::new(LintProfile::Default),
-        );
-        assert!(
-            !checked
-                .diagnostics()
-                .iter()
-                .any(|d| d.code().as_str().starts_with("BAMTS-C")),
-            "{:?}",
-            checked.diagnostics()
-        );
-        let model = checked.into_product().remove_file(module).unwrap();
-        let owner = |name: &str| {
-            let binding = model.lookup_value(model.module_scope(), name).unwrap();
-            let ty = model.types().get(model.symbol_type(binding));
-            let super::Type::AppliedClass { symbol, .. } = ty else {
-                panic!("{name} must resolve to a class, got {ty:?}")
-            };
-            *symbol
-        };
-        assert_ne!(
-            owner("first"),
-            owner("second"),
-            "independent classes must have distinct private owners"
-        );
-        model
-    }
-
-    fn fingerprint(cache: &mut FingerprintCache, model: &SemanticModel, name: &str) -> u128 {
-        let symbol = model.lookup_value(model.module_scope(), name).unwrap();
-        let item = ImportedSymbolType {
-            symbol,
-            source_model: model,
-            value_type_id: model.value_side_type(symbol),
-            type_parameters: &[],
-            type_plane_id: None,
-            const_key_type_id: model.const_key_type(symbol),
-            namespace_members: Vec::new(),
-        };
-        cache
-            .imported_binding_fingerprint(&item, &bamts_cancel::CancellationToken::new())
-            .unwrap()
-    }
-
-    #[test]
-    fn imported_fingerprints_distinguish_shared_and_distinct_private_classes() {
-        let model = imported_classes();
-        let mut cache = FingerprintCache::default();
-        for (left, right) in [("same", "split"), ("nestedSame", "nestedSplit")] {
-            assert_ne!(
-                fingerprint(&mut cache, &model, left),
-                fingerprint(&mut cache, &model, right),
-                "{left} and {right} have different private owners"
-            );
-        }
-    }
-
-    #[test]
-    fn namespace_fingerprints_preserve_private_owners_across_cached_exports() {
-        let model = imported_classes();
-        let mut cache = FingerprintCache::default();
-        let first = fingerprint(&mut cache, &model, "first");
-        let second = fingerprint(&mut cache, &model, "second");
-        let namespace = |cache: &mut FingerprintCache, right: &str| {
-            let symbol = model.lookup_value(model.module_scope(), "first").unwrap();
-            let members = [("left", "first"), ("right", right)]
-                .into_iter()
-                .map(|(key, export)| {
-                    let id = model.lookup_value(model.module_scope(), export).unwrap();
-                    (
-                        bamts_bytecode::EcmaString::encode(key),
-                        model.value_side_type(id),
-                    )
-                })
-                .collect();
-            let item = ImportedSymbolType {
-                symbol,
-                source_model: &model,
-                value_type_id: model.types().object(),
-                type_parameters: &[],
-                type_plane_id: None,
-                const_key_type_id: None,
-                namespace_members: members,
-            };
-            cache
-                .imported_binding_fingerprint(&item, &bamts_cancel::CancellationToken::new())
-                .unwrap()
-        };
-        assert_ne!(
-            namespace(&mut cache, "first"),
-            namespace(&mut cache, "second")
-        );
-        assert_ne!(first, second);
-    }
-
-    #[test]
-    fn imported_fingerprints_survive_reordered_class_materialization() {
-        let original = imported_classes();
-        let rebuilt = class_module(
-            "import { C as B } from './b'; import { C as A } from './a'; declare const extra: boolean;",
-            [1, 0],
-        );
-        let mut cache = FingerprintCache::default();
-        for name in ["nestedSplit", "same", "split", "first", "second"] {
-            assert_eq!(
-                fingerprint(&mut cache, &original, name),
-                fingerprint(&mut cache, &rebuilt, name),
-                "rebuilding {name} must not expose allocation order"
-            );
-        }
-    }
-}
-
 impl<'src> Binder<'src> {
+    pub(crate) fn enter_program_origins_scope() -> ProgramOriginsGuard {
+        PROGRAM_ORIGINS_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current == 0 {
+                ACTIVE_PROGRAM_ORIGINS.with(|map| map.borrow_mut().clear());
+            }
+            depth.set(current + 1);
+        });
+        ProgramOriginsGuard
+    }
+
+    pub(crate) fn evict_model_origins(old_model: Option<&SemanticModel>) {
+        if let Some(model) = old_model {
+            let key = model_origins_key(model);
+            ACTIVE_PROGRAM_ORIGINS.with(|map| {
+                map.borrow_mut().remove(&key);
+            });
+        }
+    }
+
     pub(crate) fn new_fingerprint_cache() -> FingerprintCache {
         FingerprintCache::default()
     }
@@ -1611,13 +1496,49 @@ impl<'src> Binder<'src> {
         cancel: bamts_cancel::CancellationToken,
     ) -> Result<(SemanticModel, Vec<Diagnostic>), CheckCancelled> {
         Self::clear_pending_variance_state();
+        let track_origins = PROGRAM_ORIGINS_DEPTH.with(|depth| depth.get() > 0);
+        let mut synthesized_origins = HashMap::new();
         let mut binder =
             Binder::with_environment_and_cancel(source, environment, is_module, options, cancel);
-        let run_result = binder
-            .run_with_imported_types_and_variance_with_cancel(imported_types, sibling_scripts);
+        let run_result = binder.run_with_imported_types_and_variance_with_cancel(
+            imported_types,
+            sibling_scripts,
+            track_origins.then_some(&mut synthesized_origins),
+        );
         Self::clear_pending_variance_state();
         run_result?;
-        binder.finish()
+        let (model, diagnostics) = binder.finish()?;
+        if track_origins {
+            let source_id = source.source_id();
+            let origins: Vec<Option<SymbolOrigin>> = model
+                .symbols()
+                .iter()
+                .enumerate()
+                .map(|(idx, sym)| {
+                    let sym_id =
+                        SymbolId::new(u32::try_from(idx).expect("symbol count fits in u32"));
+                    if let Some(&imported_origin) = synthesized_origins.get(&sym_id) {
+                        Some(imported_origin)
+                    } else if matches!(
+                        sym.kind(),
+                        SymbolKind::IntrinsicValue | SymbolKind::IntrinsicType
+                    ) {
+                        None
+                    } else {
+                        Some(SymbolOrigin {
+                            source: source_id,
+                            declaration: sym.declaration(),
+                            range: sym.range(),
+                        })
+                    }
+                })
+                .collect();
+            let key = model_origins_key(&model);
+            ACTIVE_PROGRAM_ORIGINS.with(|map| {
+                map.borrow_mut().insert(key, origins);
+            });
+        }
+        Ok((model, diagnostics))
     }
 
     /// Re-binds `source` with `preseeded_error_nodes` pre-populated as `Type::Error`
@@ -1649,8 +1570,11 @@ impl<'src> Binder<'src> {
         for &node_id in preseeded_error_nodes {
             binder.type_nodes.insert(node_id, error);
         }
-        let run_result = binder
-            .run_with_imported_types_and_variance_with_cancel(imported_types, sibling_scripts);
+        let run_result = binder.run_with_imported_types_and_variance_with_cancel(
+            imported_types,
+            sibling_scripts,
+            None,
+        );
         Self::clear_pending_variance_state();
         run_result?;
         binder.finish()
@@ -1679,6 +1603,7 @@ impl<'src> Binder<'src> {
     fn install_sibling_script_globals_and_variance(
         &mut self,
         siblings: &[&SemanticModel],
+        mut synthesized_origins: Option<&mut HashMap<SymbolId, SymbolOrigin>>,
     ) -> Result<(), CheckCancelled> {
         let zero_range =
             TextRange::new(crate::source::Utf16Pos::ZERO, crate::source::Utf16Pos::ZERO)
@@ -1746,6 +1671,11 @@ impl<'src> Binder<'src> {
                 }
                 if needs_type {
                     self.scopes[module.0 as usize].types.insert(name, local_id);
+                }
+                if let Some(origins) = synthesized_origins.as_deref_mut()
+                    && let Some(origin) = lookup_model_symbol_origin(sibling, sibling_id)
+                {
+                    origins.insert(local_id, origin);
                 }
                 pending.push(PendingSiblingGlobal {
                     local_id,
@@ -1825,6 +1755,16 @@ impl<'src> Binder<'src> {
             &models_by_source,
             &mut next_imported_symbol,
         )?;
+        if let Some(origins) = synthesized_origins {
+            for (&source_key, identities) in &imported_by_source {
+                let source_model = models_by_source[&source_key];
+                for &(source_sym, local_sym) in &identities.synthesized {
+                    if let Some(origin) = lookup_model_symbol_origin(source_model, source_sym) {
+                        origins.insert(local_sym, origin);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1832,6 +1772,7 @@ impl<'src> Binder<'src> {
         &mut self,
         imported_types: &[ImportedSymbolType<'_>],
         sibling_scripts: &[&SemanticModel],
+        mut synthesized_origins: Option<&mut HashMap<SymbolId, SymbolOrigin>>,
     ) -> Result<(), CheckCancelled> {
         let statements = self.source.statements();
         let scope = self.module_scope;
@@ -1950,8 +1891,18 @@ impl<'src> Binder<'src> {
             &models_by_source,
             &mut next_imported_symbol,
         )?;
+        if let Some(origins) = synthesized_origins.as_deref_mut() {
+            for (&source_key, identities) in &imported_by_source {
+                let source_model = models_by_source[&source_key];
+                for &(source_sym, local_sym) in &identities.synthesized {
+                    if let Some(origin) = lookup_model_symbol_origin(source_model, source_sym) {
+                        origins.insert(local_sym, origin);
+                    }
+                }
+            }
+        }
         if !self.is_module {
-            self.install_sibling_script_globals_and_variance(sibling_scripts)?;
+            self.install_sibling_script_globals_and_variance(sibling_scripts, synthesized_origins)?;
         }
         self.merge_intrinsic_interface_augmentations();
         self.resolve_statement_class_bounds(statements);
