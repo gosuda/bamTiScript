@@ -45,14 +45,14 @@ use std::fmt;
 use bamts_bytecode::EcmaString;
 use bamts_cancel::{CancellationToken, Cancelled};
 
+pub(crate) use binder::{
+    Binder, EnumBindingView, ImportedSymbolType, bind_source_with_cancel,
+    bind_source_with_environment_and_cancel, bind_source_with_environment_and_imports_with_cancel,
+    is_numeric_enum_initializer, source_is_module,
+};
 pub use binder::{
     DeclarationOccurrence, PropertyType, Scope, ScopeId, ScopeKind, SemanticModel, Symbol,
     SymbolId, SymbolKind, Type, TypeId, TypeTable,
-};
-pub(crate) use binder::{
-    EnumBindingView, ImportedSymbolType, bind_source_with_cancel,
-    bind_source_with_environment_and_cancel, bind_source_with_environment_and_imports_with_cancel,
-    is_numeric_enum_initializer, source_is_module,
 };
 pub use inference::{
     InferenceContext, InferenceParameter, InferencePriority, InferenceProvenance,
@@ -570,8 +570,22 @@ pub fn check_source_with_lints_with_cancel(
     levels: &LintTable,
     cancel: CancellationToken,
 ) -> Result<Recovered<SemanticModel>, CheckCancelled> {
+    let _ = (
+        bind_source_with_cancel,
+        bind_source_with_environment_and_cancel,
+        bind_source_with_environment_and_imports_with_cancel,
+    );
     cancel.check()?;
-    let (mut model, mut diagnostics) = bind_source_with_cancel(source_file, cancel.clone())?;
+    Binder::clear_pending_variance_state();
+    let bind_res = Binder::bind_source_with_variance_and_cancel(source_file, cancel.clone());
+    Binder::clear_pending_variance_state();
+    let (mut model, mut diagnostics) = bind_res?;
+    variance_recovery::recover_single_source_variance_diagnostics(
+        source_file,
+        &model,
+        &mut diagnostics,
+        cancel.clone(),
+    )?;
     model.replace_facts(crate::rules::semantic::collect_facts(source_file, &model));
     diagnostics.extend(analyze_warnings(source_file, levels));
     diagnostics.extend(crate::rules::analyze_semantic(
@@ -998,11 +1012,13 @@ pub fn check_program_with_options_and_cancel(
         .filter(|recovered| !source_is_module(recovered.product()))
         .map(|recovered| recovered.product().source_id())
         .collect();
+    let _program_origins_guard = Binder::enter_program_origins_scope();
     let mut files = BTreeMap::new();
     for recovered in input.files {
         cancel.check()?;
         let source = recovered.product();
-        let (model, _) = bind_source_with_environment_and_cancel(
+        Binder::clear_pending_variance_state();
+        let (model, _) = Binder::bind_source_with_environment_and_variance_with_cancel(
             source,
             options.environment(),
             source_is_module(source),
@@ -1025,17 +1041,20 @@ pub fn check_program_with_options_and_cancel(
             (source.source_id(), source)
         })
         .collect();
-    type ImportSig = Vec<(SymbolId, String, Option<String>, Option<String>)>;
+    type ImportSig = (Vec<(SymbolId, u128)>, Vec<u128>);
     let mut prev_imported: HashMap<SourceId, ImportSig> = HashMap::new();
     let worklist: Vec<SourceId> = source_ids.clone();
     for _ in 0..source_ids.len() {
         cancel.check()?;
         let mut member_cache: HashMap<SourceId, Vec<(EcmaString, TypeId)>> = HashMap::new();
+        let mut fp_cache = Binder::new_fingerprint_cache();
         let mut rebound = Vec::new();
         for &source_id in &worklist {
+            cancel.check()?;
             let Some(&source) = source_by_id.get(&source_id) else {
                 continue;
             };
+            let is_module = source_is_module(source);
             let tables = CrossFileImportTables {
                 imports: &imports,
                 exports: &exports,
@@ -1045,44 +1064,47 @@ pub fn check_program_with_options_and_cancel(
             };
             let imported =
                 collect_imported_types_for_source(source_id, source, &tables, &mut member_cache);
-            if imported.is_empty() {
+            let sibling_scripts = if is_module {
+                Vec::new()
+            } else {
+                sibling_script_models(&files, &script_ids, source_id)
+            };
+            if imported.is_empty() && sibling_scripts.is_empty() {
                 continue;
             }
-            if script_ids.is_empty() {
-                let sig: ImportSig = imported
-                    .iter()
-                    .map(|item| {
-                        (
-                            item.symbol,
-                            render_type(item.source_model, item.value_type_id),
-                            item.type_plane_id
-                                .map(|id| render_type(item.source_model, id)),
-                            item.const_key_type_id
-                                .map(|id| render_type(item.source_model, id)),
-                        )
-                    })
-                    .collect();
-                if prev_imported.get(&source_id) == Some(&sig) {
-                    continue;
-                }
-                prev_imported.insert(source_id, sig);
+            let mut imported_sig = Vec::with_capacity(imported.len());
+            for item in &imported {
+                imported_sig.push((
+                    item.symbol,
+                    fp_cache.imported_binding_fingerprint(item, &cancel)?,
+                ));
             }
-            let sibling_scripts = sibling_script_models(&files, &script_ids, source_id);
-            let (model, _) = bind_source_with_environment_and_imports_with_cancel(
-                source,
-                options.environment(),
-                source_is_module(source),
-                options,
-                &imported,
-                &sibling_scripts,
-                cancel.clone(),
-            )?;
+            let mut sibling_sig = Vec::with_capacity(sibling_scripts.len());
+            for &sibling in &sibling_scripts {
+                sibling_sig.push(fp_cache.sibling_script_fingerprint(sibling, &cancel)?);
+            }
+            let sig = (imported_sig, sibling_sig);
+            if prev_imported.get(&source_id) == Some(&sig) {
+                continue;
+            }
+            prev_imported.insert(source_id, sig);
+            let (model, _) =
+                Binder::bind_source_with_environment_and_imports_and_variance_with_cancel(
+                    source,
+                    options.environment(),
+                    is_module,
+                    options,
+                    &imported,
+                    &sibling_scripts,
+                    cancel.clone(),
+                )?;
             rebound.push((source_id, model));
         }
         if rebound.is_empty() {
             break;
         }
         for (source_id, model) in rebound {
+            Binder::evict_model_origins(files.get(&source_id));
             files.insert(source_id, model);
         }
     }
@@ -1104,15 +1126,29 @@ pub fn check_program_with_options_and_cancel(
         let imported =
             collect_imported_types_for_source(source_id, source, &tables, &mut member_cache);
         let sibling_scripts = sibling_script_models(&files, &script_ids, source_id);
-        let (mut model, core_diagnostics) = bind_source_with_environment_and_imports_with_cancel(
-            source,
-            options.environment(),
-            source_is_module(source),
-            options,
-            &imported,
-            &sibling_scripts,
-            cancel.clone(),
-        )?;
+        let (mut model, mut core_diagnostics) =
+            Binder::bind_source_with_environment_and_imports_and_variance_with_cancel(
+                source,
+                options.environment(),
+                source_is_module(source),
+                options,
+                &imported,
+                &sibling_scripts,
+                cancel.clone(),
+            )?;
+        if checked_sources.contains(&source_id) {
+            variance_recovery::recover_variance_swallowed_diagnostics(
+                source,
+                &model,
+                &mut core_diagnostics,
+                options.environment(),
+                source_is_module(source),
+                options,
+                &imported,
+                &sibling_scripts,
+                cancel.clone(),
+            )?;
+        }
         model.replace_facts(crate::rules::semantic::collect_facts(source, &model));
         if checked_sources.contains(&source_id) {
             diagnostics.extend(core_diagnostics);
@@ -1178,5 +1214,9 @@ pub fn check_program_with_options_and_cancel(
 mod imports;
 use self::imports::*;
 
+mod variance_recovery;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod variance_tests;

@@ -425,7 +425,17 @@ pub(super) fn build_imported_symbol_type<'a>(
             // the helper owns that rule for every reader.
             let value_type_id = source_model.value_side_type(linked.symbol);
             let value_type = source_model.types().get(value_type_id);
-            if matches!(value_type, Type::Error | Type::Any | Type::Unknown) {
+            let has_variance_template = symbol_kind == SymbolKind::TypeAlias
+                && !source_model
+                    .generic_type_parameters(linked.symbol)
+                    .is_empty()
+                && source_model
+                    .types()
+                    .alias_variance_template_raw(linked.symbol)
+                    .is_some_and(|tpl| !matches!(source_model.types().get(tpl), Type::Error));
+            if matches!(value_type, Type::Error | Type::Any | Type::Unknown)
+                && !has_variance_template
+            {
                 return None;
             }
             let type_plane_id = match (symbol_kind, value_type) {

@@ -1129,14 +1129,6 @@ fn lsp_position_byte(text: &str, target_line: u32, target_char: u32) -> Option<u
                 current_line += 1;
                 line_start_byte = idx;
             }
-            0xE2 if idx + 2 < bytes.len()
-                && bytes[idx + 1] == 0x80
-                && (bytes[idx + 2] == 0xA8 || bytes[idx + 2] == 0xA9) =>
-            {
-                idx += 3;
-                current_line += 1;
-                line_start_byte = idx;
-            }
             _ => idx += 1,
         }
     }
@@ -1145,8 +1137,8 @@ fn lsp_position_byte(text: &str, target_line: u32, target_char: u32) -> Option<u
         if utf16_col == target_char {
             return Some(line_start_byte + rel_byte);
         }
-        if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
-            return None;
+        if matches!(ch, '\r' | '\n') {
+            return Some(line_start_byte + rel_byte);
         }
         let width = u32::try_from(ch.len_utf16()).ok()?;
         utf16_col = utf16_col.checked_add(width)?;
@@ -1154,7 +1146,7 @@ fn lsp_position_byte(text: &str, target_line: u32, target_char: u32) -> Option<u
             return None;
         }
     }
-    (utf16_col == target_char).then_some(text.len())
+    (utf16_col <= target_char).then_some(text.len())
 }
 
 fn line_leading_indent(text: &str, target_line: usize) -> &str {

@@ -39,9 +39,10 @@
 //!   the first candidate in encounter order that every other tier candidate
 //!   structurally subtypes. With no such candidate the tier resolves to the
 //!   normalized union of its candidates.
-//! - The lower-bound tier (`Low`) picks the *best common subtype* — the first
-//!   candidate that subtypes every other. With no such candidate the first
-//!   candidate in encounter order wins; intersection types are not modeled.
+//! - Strict inputs in the `Low` tier prefer a common subtype. Method inputs
+//!   prefer a common supertype or a cross-argument union, but can also accept
+//!   a narrower candidate compatible with every method, strict input and
+//!   declared constraint.
 //!
 //! A parameter with no candidates falls back to its declared default, then to
 //! its `extends` constraint, then to `unknown`. An inferred candidate that is
@@ -57,6 +58,8 @@ use super::binder::{
     ObjectType, PropertyType, SymbolId, TupleShape, Type, TypeId, TypeParameterBounds, TypeTable,
 };
 use super::relations::TypeRelations;
+
+mod variance;
 
 /// The tier of one inference candidate, deciding which candidates a type
 /// parameter resolves from. Ordered `Low < Middle < Top`; see the module
@@ -198,13 +201,59 @@ struct InferenceCandidate {
     priority: InferencePriority,
     source: u32,
     freshness: CandidateFreshness,
+    method: Option<MethodRelation>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct MethodRelation {
+    parameter: TypeId,
+    argument: TypeId,
+    contravariant: bool,
+}
+
+struct ListenerBounds<'a> {
+    symbol: SymbolId,
+    earlier: &'a [InferredTypeArgument],
+    later: &'a [InferredTypeArgument],
+    constraint: Option<TypeId>,
+}
+
 /// The variance of the position currently being walked.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Variance {
     Covariant,
     Contravariant,
+    BivariantMethod(MethodRelation),
 }
+
+impl Variance {
+    fn flipped(self) -> Self {
+        match self {
+            Self::Covariant => Self::Contravariant,
+            Self::Contravariant => Self::Covariant,
+            Self::BivariantMethod(_) => self,
+        }
+    }
+
+    fn method_input(self, parameter: TypeId, argument: TypeId) -> Self {
+        match self {
+            Self::BivariantMethod(_) => self,
+            Self::Covariant | Self::Contravariant => Self::BivariantMethod(MethodRelation {
+                parameter,
+                argument,
+                contravariant: self == Self::Contravariant,
+            }),
+        }
+    }
+}
+
+/// Occurrence bits tallied for one alias or class/interface type parameter:
+/// strict covariant/contravariant positions set the first two bits (both set
+/// means invariant), while bivariant method parameters set `OCCURS_BIVARIANT`
+/// so strict occurrences still govern mixed types.
+const OCCURS_COVARIANT: u8 = 1;
+const OCCURS_CONTRAVARIANT: u8 = 2;
+const OCCURS_BIVARIANT: u8 = 4;
 
 /// One resolved type argument for one type parameter, with provenance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1017,6 +1066,9 @@ pub struct InferenceContext<'table> {
     /// candidate routes through the earlier resolution instead of leaking a
     /// dangling type-parameter occurrence out of the call.
     substitute_candidate_symbols: HashSet<SymbolId>,
+    variance_cache: HashMap<variance::VarianceTarget, Option<Vec<u8>>>,
+    #[cfg(test)]
+    variance_template_visits: usize,
     /// Cooperative cancellation signal. `None` for the non-cancellable path.
     cancel: Option<bamts_cancel::CancellationToken>,
 }
@@ -1051,6 +1103,9 @@ impl<'table> InferenceContext<'table> {
             active_pairs: HashSet::new(),
             active_aliases: HashSet::new(),
             substitute_candidate_symbols: HashSet::new(),
+            variance_cache: HashMap::new(),
+            #[cfg(test)]
+            variance_template_visits: 0,
             cancel,
         }
     }
@@ -1160,22 +1215,51 @@ impl<'table> InferenceContext<'table> {
     /// type for `U` rather than a bare `T` occurrence.
     #[must_use]
     pub fn resolve(mut self) -> InferredTypeArguments {
-        let mut resolved = Vec::with_capacity(self.parameters.len());
-        for index in 0..self.parameters.len() {
-            let state = &self.parameters[index];
-            let (parameter, candidates) = (state.parameter, state.candidates.clone());
-            let (type_id, provenance, widen_literal_union, fresh_literal) =
-                self.resolve_parameter(&parameter, &candidates, &resolved);
-            resolved.push(
-                InferredTypeArgument::new(parameter.symbol(), type_id, provenance)
-                    .with_widen_literal_union(widen_literal_union)
-                    .with_fresh_literal(fresh_literal),
-            );
+        let parameters = std::mem::take(&mut self.parameters);
+        let mut resolved = Vec::with_capacity(parameters.len());
+        for state in &parameters {
+            resolved.push(self.resolve_argument(state, &resolved, &[]));
+        }
+        let first_dependent = parameters
+            .iter()
+            .take(parameters.len().saturating_sub(1))
+            .position(|state| {
+                state.candidates.len() > 1
+                    && state
+                        .candidates
+                        .iter()
+                        .any(|candidate| candidate.method.is_some())
+                    && state
+                        .candidates
+                        .iter()
+                        .all(|candidate| candidate.priority == InferencePriority::Low)
+            });
+        if let Some(start) = first_dependent {
+            for (index, state) in parameters.iter().enumerate().skip(start) {
+                let (earlier, pending) = resolved.split_at_mut(index);
+                let (current, later) = pending
+                    .split_first_mut()
+                    .expect("one argument per parameter");
+                *current = self.resolve_argument(state, earlier, later);
+            }
         }
         InferredTypeArguments {
             arguments: resolved.into_boxed_slice(),
             this_receiver: None,
         }
+    }
+
+    fn resolve_argument(
+        &mut self,
+        state: &ParameterInference,
+        earlier: &[InferredTypeArgument],
+        later: &[InferredTypeArgument],
+    ) -> InferredTypeArgument {
+        let (type_id, provenance, widen_literal_union, fresh_literal) =
+            self.resolve_parameter(&state.parameter, &state.candidates, earlier, later);
+        InferredTypeArgument::new(state.parameter.symbol(), type_id, provenance)
+            .with_widen_literal_union(widen_literal_union)
+            .with_fresh_literal(fresh_literal)
     }
 
     fn is_inference_symbol(&self, symbol: SymbolId) -> bool {
@@ -1189,6 +1273,7 @@ impl<'table> InferenceContext<'table> {
         symbol: SymbolId,
         type_id: TypeId,
         priority: InferencePriority,
+        method: Option<MethodRelation>,
         freshness: CandidateFreshness,
         source: u32,
     ) {
@@ -1202,6 +1287,7 @@ impl<'table> InferenceContext<'table> {
                 priority,
                 freshness,
                 source,
+                method,
             });
         }
     }
@@ -1271,15 +1357,32 @@ impl<'table> InferenceContext<'table> {
             self.active_pairs.remove(&pair);
             return;
         }
+        if matches!(
+            alias_key,
+            Some(AliasInferenceKey::Pair(left, right)) if left == right
+        ) && self.infer_matching_alias_arguments(
+            parameter_type,
+            argument_type,
+            variance,
+            freshness,
+            source,
+        ) {
+            self.active_pairs.remove(&pair);
+            if let Some(key) = alias_key {
+                self.active_aliases.remove(&key);
+            }
+            return;
+        }
         let (parameter, argument_type) = self.inference_views(pair, alias_key);
         match parameter {
             Type::Named(symbol) if self.is_inference_symbol(symbol) => {
-                let priority = match variance {
-                    Variance::Contravariant => InferencePriority::Low,
-                    Variance::Covariant if naked => InferencePriority::Top,
-                    Variance::Covariant => InferencePriority::Middle,
+                let (priority, method) = match variance {
+                    Variance::Contravariant => (InferencePriority::Low, None),
+                    Variance::BivariantMethod(pair) => (InferencePriority::Low, Some(pair)),
+                    Variance::Covariant if naked => (InferencePriority::Top, None),
+                    Variance::Covariant => (InferencePriority::Middle, None),
                 };
-                self.add_candidate(symbol, argument_type, priority, freshness, source);
+                self.add_candidate(symbol, argument_type, priority, method, freshness, source);
             }
             Type::Array(parameter_element) => match self.table.get(argument_type).clone() {
                 Type::Array(argument_element) => {
@@ -1482,7 +1585,7 @@ impl<'table> InferenceContext<'table> {
                                         declared.type_id(),
                                         first.type_id(),
                                         false,
-                                        Variance::Contravariant,
+                                        variance.flipped(),
                                         freshness,
                                         source,
                                     );
@@ -1516,7 +1619,7 @@ impl<'table> InferenceContext<'table> {
                                         declared.type_id(),
                                         tuple,
                                         false,
-                                        Variance::Contravariant,
+                                        variance.flipped(),
                                         freshness,
                                         source,
                                     );
@@ -1532,7 +1635,7 @@ impl<'table> InferenceContext<'table> {
                             declared.type_id(),
                             actual.type_id(),
                             false,
-                            Variance::Contravariant,
+                            variance.flipped(),
                             freshness,
                             source,
                         );
@@ -1730,9 +1833,27 @@ impl<'table> InferenceContext<'table> {
         parameter: &InferenceParameter,
         candidates: &[InferenceCandidate],
         earlier: &[InferredTypeArgument],
+        later: &[InferredTypeArgument],
     ) -> (TypeId, InferenceProvenance, bool, bool) {
+        let listener_constraint = parameter
+            .constraint()
+            .filter(|_| {
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.method.is_some())
+                    && candidates
+                        .iter()
+                        .all(|candidate| candidate.priority == InferencePriority::Low)
+            })
+            .map(|bound| self.substitute_earlier_arguments(bound, earlier));
+        let listener = ListenerBounds {
+            symbol: parameter.symbol(),
+            earlier,
+            later,
+            constraint: listener_constraint,
+        };
         let Some((candidate, widen_literal_union, fresh_literal)) =
-            self.combine_candidates(candidates)
+            self.combine_candidates(candidates, listener)
         else {
             return if let Some(default) = parameter.default() {
                 (
@@ -1758,10 +1879,12 @@ impl<'table> InferenceContext<'table> {
             };
         };
         if let Some(constraint) = parameter.constraint()
-            && !TypeRelations::new(self.table).assignable(candidate, constraint)
+            && !TypeRelations::new(self.table)
+                .assignable(candidate, listener_constraint.unwrap_or(constraint))
         {
             return (
-                self.substitute_earlier_arguments(constraint, earlier),
+                listener_constraint
+                    .unwrap_or_else(|| self.substitute_earlier_arguments(constraint, earlier)),
                 InferenceProvenance::Constraint,
                 false,
                 false,
@@ -1803,26 +1926,10 @@ impl<'table> InferenceContext<'table> {
         InferredTypeArguments::new(earlier.to_vec()).instantiate(self.table, fallback)
     }
 
-    /// Combines the candidates of one parameter into a single type following
-    /// the documented priority tiers. Returns `None` with no candidates.
-    fn combine_candidates(
+    fn combine_upper_bound_tier(
         &mut self,
-        candidates: &[InferenceCandidate],
-    ) -> Option<(TypeId, bool, bool)> {
-        let best_priority = candidates
-            .iter()
-            .map(|candidate| candidate.priority)
-            .max()?;
-        // Naked and nested covariant evidence selects one common supertype.
-        // Low-priority contravariant evidence stays in its own tier.
-        let included: Vec<&InferenceCandidate> = candidates
-            .iter()
-            .filter(|candidate| {
-                candidate.priority == best_priority
-                    || (best_priority == InferencePriority::Top
-                        && candidate.priority == InferencePriority::Middle)
-            })
-            .collect();
+        included: &[&InferenceCandidate],
+    ) -> (TypeId, bool, bool) {
         // Fresh-literal evidence is ORed across every included candidate
         // before the type dedup below: the dedup keeps the first candidate
         // per type, and an earlier nonfresh duplicate must not hide a later
@@ -1834,7 +1941,7 @@ impl<'table> InferenceContext<'table> {
             .iter()
             .any(|candidate| candidate.freshness.fresh_primitive_literal());
         let mut tier: Vec<&InferenceCandidate> = Vec::new();
-        for candidate in included {
+        for &candidate in included {
             if !tier
                 .iter()
                 .any(|existing| existing.type_id == candidate.type_id)
@@ -1843,52 +1950,218 @@ impl<'table> InferenceContext<'table> {
             }
         }
         if tier.len() == 1 {
-            return Some((tier[0].type_id, widen_literal_union, fresh_literal));
+            return (tier[0].type_id, widen_literal_union, fresh_literal);
         }
         let best = {
             let relations = TypeRelations::new(self.table);
             let type_ids: Vec<TypeId> = tier.iter().map(|candidate| candidate.type_id).collect();
-            if best_priority == InferencePriority::Low {
-                type_ids.iter().copied().find(|candidate| {
-                    type_ids
-                        .iter()
-                        .all(|other| relations.subtype(*candidate, *other))
-                })
-            } else {
-                type_ids.iter().copied().find(|candidate| {
-                    type_ids
-                        .iter()
-                        .all(|other| relations.subtype(*other, *candidate))
-                })
-            }
-        };
-        match (best_priority, best) {
-            (_, Some(best)) => Some((best, widen_literal_union, fresh_literal)),
-            // Contravariant candidates with no common subtype keep the first
-            // candidate in encounter order; intersection types are not modeled.
-            (InferencePriority::Low, None) => {
-                Some((tier[0].type_id, widen_literal_union, fresh_literal))
-            }
-            // Covariant candidates from the same argument position must agree;
-            // with no common supertype, keep the first candidate so the call
-            // argument check reports the mismatch. Candidates from different
-            // arguments are unioned.
-            (_, None) => {
-                if tier
+            type_ids.iter().copied().find(|candidate| {
+                type_ids
                     .iter()
-                    .all(|candidate| candidate.source == tier[0].source)
-                {
-                    Some((tier[0].type_id, widen_literal_union, fresh_literal))
-                } else {
-                    Some((
-                        self.table
-                            .union(&tier.iter().map(|c| c.type_id).collect::<Vec<_>>()),
-                        widen_literal_union,
-                        fresh_literal,
-                    ))
-                }
+                    .all(|other| relations.subtype(*other, *candidate))
+            })
+        };
+        if let Some(best) = best {
+            return (best, widen_literal_union, fresh_literal);
+        }
+        if tier
+            .iter()
+            .all(|candidate| candidate.source == tier[0].source)
+        {
+            let type_id = if tier[0].method.is_some() {
+                self.common_subtype_or_first(&tier)
+            } else {
+                tier[0].type_id
+            };
+            (type_id, widen_literal_union, fresh_literal)
+        } else {
+            (
+                self.table
+                    .union(&tier.iter().map(|c| c.type_id).collect::<Vec<_>>()),
+                widen_literal_union,
+                fresh_literal,
+            )
+        }
+    }
+
+    fn combine_lower_bound_tier(&self, included: &[&InferenceCandidate]) -> (TypeId, bool, bool) {
+        let widen_literal_union = included
+            .iter()
+            .any(|candidate| candidate.freshness.fresh_array_literal());
+        let fresh_literal = included
+            .iter()
+            .any(|candidate| candidate.freshness.fresh_primitive_literal());
+        let mut tier: Vec<&InferenceCandidate> = Vec::new();
+        for &candidate in included {
+            if !tier
+                .iter()
+                .any(|existing| existing.type_id == candidate.type_id)
+            {
+                tier.push(candidate);
             }
         }
+        if tier.len() == 1 {
+            return (tier[0].type_id, widen_literal_union, fresh_literal);
+        }
+        (
+            self.common_subtype_or_first(&tier),
+            widen_literal_union,
+            fresh_literal,
+        )
+    }
+
+    fn common_subtype_or_first(&self, tier: &[&InferenceCandidate]) -> TypeId {
+        let relations = TypeRelations::new(self.table);
+        tier.iter()
+            .find(|candidate| {
+                tier.iter()
+                    .all(|other| relations.subtype(candidate.type_id, other.type_id))
+            })
+            .unwrap_or(&tier[0])
+            .type_id
+    }
+
+    /// Combines the candidates of one parameter into a single type following
+    /// the documented priority tiers. Returns `None` with no candidates.
+    fn combine_candidates(
+        &mut self,
+        candidates: &[InferenceCandidate],
+        listener: ListenerBounds<'_>,
+    ) -> Option<(TypeId, bool, bool)> {
+        let best_priority = candidates
+            .iter()
+            .map(|candidate| candidate.priority)
+            .max()?;
+        // Naked and nested covariant evidence selects one common supertype.
+        if best_priority != InferencePriority::Low {
+            let included: Vec<&InferenceCandidate> = candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.priority == best_priority
+                        || (best_priority == InferencePriority::Top
+                            && candidate.priority == InferencePriority::Middle)
+                })
+                .collect();
+            return Some(self.combine_upper_bound_tier(&included));
+        }
+
+        let mut bivariant = Vec::new();
+        let mut strict_contra = Vec::new();
+        for candidate in candidates {
+            if candidate.method.is_some() {
+                bivariant.push(candidate);
+            } else {
+                strict_contra.push(candidate);
+            }
+        }
+        if bivariant.is_empty() {
+            return Some(self.combine_lower_bound_tier(&strict_contra));
+        }
+        Some(self.combine_listener_inputs(&bivariant, &strict_contra, listener))
+    }
+
+    fn combine_listener_inputs(
+        &mut self,
+        bivariant: &[&InferenceCandidate],
+        strict_contra: &[&InferenceCandidate],
+        listener: ListenerBounds<'_>,
+    ) -> (TypeId, bool, bool) {
+        let (biv_type, biv_widen, biv_fresh) = self.combine_upper_bound_tier(bivariant);
+        if strict_contra.is_empty()
+            && bivariant
+                .iter()
+                .all(|candidate| candidate.type_id == biv_type)
+        {
+            return (biv_type, biv_widen, biv_fresh);
+        }
+        let widen = biv_widen
+            || strict_contra
+                .iter()
+                .any(|candidate| candidate.freshness.fresh_array_literal());
+        let fresh = biv_fresh
+            || strict_contra
+                .iter()
+                .any(|candidate| candidate.freshness.fresh_primitive_literal());
+        let fits_bounds = |ty: TypeId, relations: &TypeRelations<'_>| {
+            listener
+                .constraint
+                .is_none_or(|bound| relations.assignable(ty, bound))
+                && strict_contra
+                    .iter()
+                    .all(|strict| relations.subtype(ty, strict.type_id))
+        };
+        let mut methods: Vec<_> = bivariant
+            .iter()
+            .filter_map(|candidate| candidate.method)
+            .collect();
+        methods.dedup();
+        let in_bounds = fits_bounds(biv_type, &TypeRelations::new(self.table));
+        if in_bounds && self.fits_method_inputs(&methods, &listener, biv_type) {
+            return (biv_type, widen, fresh);
+        }
+
+        let relations = TypeRelations::new(self.table);
+        let narrower: Vec<_> = bivariant
+            .iter()
+            .copied()
+            .filter(|candidate| fits_bounds(candidate.type_id, &relations))
+            .collect();
+        let mut tried = HashSet::from([biv_type]);
+        if !narrower.is_empty() && narrower.len() < bivariant.len() {
+            let narrowed = self.combine_upper_bound_tier(&narrower).0;
+            let in_bounds = fits_bounds(narrowed, &TypeRelations::new(self.table));
+            if in_bounds
+                && tried.insert(narrowed)
+                && self.fits_method_inputs(&methods, &listener, narrowed)
+            {
+                return (narrowed, widen, fresh);
+            }
+        }
+        for candidate in narrower {
+            if tried.insert(candidate.type_id)
+                && self.fits_method_inputs(&methods, &listener, candidate.type_id)
+            {
+                return (candidate.type_id, widen, fresh);
+            }
+        }
+        if strict_contra.is_empty() {
+            (biv_type, biv_widen, biv_fresh)
+        } else {
+            self.combine_lower_bound_tier(strict_contra)
+        }
+    }
+
+    fn fits_method_inputs(
+        &mut self,
+        methods: &[MethodRelation],
+        listener: &ListenerBounds<'_>,
+        candidate: TypeId,
+    ) -> bool {
+        let mut arguments = Vec::with_capacity(listener.earlier.len() + 1 + listener.later.len());
+        arguments.extend_from_slice(listener.earlier);
+        arguments.push(InferredTypeArgument::new(
+            listener.symbol,
+            candidate,
+            InferenceProvenance::Inferred,
+        ));
+        arguments.extend_from_slice(listener.later);
+        let substitution = InferredTypeArguments::new(arguments);
+        methods.iter().all(|method| {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return false;
+            }
+            let parameter = substitution.instantiate(self.table, method.parameter);
+            let relations = TypeRelations::new_with_cancel(self.table, self.cancel.clone());
+            if method.contravariant {
+                relations.assignable(parameter, method.argument)
+            } else {
+                relations.assignable(method.argument, parameter)
+            }
+        })
     }
 }
 
@@ -1898,6 +2171,228 @@ mod tests {
 
     fn parameter(id: u32) -> SymbolId {
         SymbolId::new(id)
+    }
+
+    #[test]
+    fn recursive_alias_diamond_bounds_template_visits_and_preserves_identity() {
+        let mut table = TypeTable::new();
+        let root = parameter(0);
+        let layers = [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10], [11, 12]];
+        for id in 0..=12 {
+            table.declare_alias(parameter(id), vec![parameter(100 + id)]);
+        }
+        for (level, pair) in layers.iter().enumerate() {
+            for &id in pair {
+                let t = table.named(parameter(100 + id));
+                let body = if level == 0 {
+                    table.applied_alias(root, vec![t])
+                } else {
+                    let [left, right] = layers[level - 1]
+                        .map(|child| table.applied_alias(parameter(child), vec![t]));
+                    table.object_type(vec![
+                        PropertyType::new("left", false, left),
+                        PropertyType::new("right", false, right),
+                    ])
+                };
+                table.publish_alias_template(parameter(id), body);
+            }
+        }
+        let t = table.named(parameter(100));
+        let [left, right] = layers[5].map(|id| table.applied_alias(parameter(id), vec![t]));
+        let body = table.object_type(vec![
+            PropertyType::new("left", false, left),
+            PropertyType::new("right", false, right),
+        ]);
+        table.publish_alias_template(root, body);
+        let u = parameter(200);
+        let variable = table.named(u);
+        let wide = table.number();
+        let narrow = table.number_literal("1");
+        let pattern = table.applied_alias(root, vec![variable]);
+        let actuals = [wide, narrow].map(|value| table.applied_alias(root, vec![value]));
+        for order in [actuals, [actuals[1], actuals[0]]] {
+            let mut ctx = InferenceContext::new(&mut table, &[InferenceParameter::new(u)]);
+            ctx.infer_from_argument(pattern, order[0], 0);
+            ctx.infer_from_argument(pattern, order[1], 1);
+            assert_eq!(
+                ctx.alias_parameter_variances(root),
+                Some(vec![OCCURS_COVARIANT])
+            );
+            let visits = ctx.variance_template_visits;
+            assert!((13..=4 * 13).contains(&visits), "{visits} template visits");
+            assert_eq!(ctx.resolve().get(u), Some(wide));
+        }
+    }
+
+    #[test]
+    fn mixed_recursive_targets_propagate_strict_and_method_evidence_in_either_order() {
+        let mut table = TypeTable::new();
+        let alias = parameter(1);
+        let class = parameter(2);
+        let wrapper = parameter(3);
+        table.declare_alias(alias, vec![parameter(4), parameter(5)]);
+        table.declare_class(class, vec![parameter(6), parameter(7)]);
+        table.finish_class_bounds(class, vec![TypeParameterBounds::NONE; 2]);
+        table.declare_alias(wrapper, vec![parameter(8), parameter(9)]);
+        let args = [4, 5].map(|id| table.named(parameter(id)));
+        let link = table.applied_class(class, args.to_vec());
+        table.publish_alias_template(alias, link);
+        let [t, u] = [6, 7].map(|id| table.named(parameter(id)));
+        let next = table.applied_alias(alias, vec![t, u]);
+        let callback = table.function(vec![t], table.void());
+        let method = table.function(vec![t, u], table.void());
+        let body = table.object_type(vec![
+            PropertyType::new("next", false, next),
+            PropertyType::new("strict", false, callback),
+            PropertyType::new("listen", false, method).with_method(true),
+        ]);
+        table.publish_final_class_template(class, body);
+        let args = [8, 9].map(|id| table.named(parameter(id)));
+        let link = table.applied_class(class, args.to_vec());
+        let flipped = table.function(vec![link], table.void());
+        table.publish_alias_template(wrapper, flipped);
+
+        for order in [[alias, wrapper], [wrapper, alias]] {
+            let mut ctx = InferenceContext::new(&mut table, &[]);
+            for target in order {
+                let strict = if target == alias {
+                    OCCURS_CONTRAVARIANT
+                } else {
+                    OCCURS_COVARIANT
+                };
+                assert_eq!(
+                    ctx.alias_parameter_variances(target),
+                    Some(vec![strict, OCCURS_BIVARIANT])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_variance_walk_does_not_publish_incomplete_masks() {
+        let mut table = TypeTable::new();
+        let alias = parameter(1);
+        table.declare_alias(alias, vec![parameter(2)]);
+        let t = table.named(parameter(2));
+        let callback = table.function(vec![t], table.void());
+        table.publish_alias_template(alias, callback);
+        let token = bamts_cancel::CancellationToken::new();
+        token.cancel();
+        let mut ctx = InferenceContext::new_with_cancel(&mut table, &[], Some(token));
+        assert_eq!(ctx.alias_parameter_variances(alias), None);
+        ctx.cancel = None;
+        assert_eq!(
+            ctx.alias_parameter_variances(alias),
+            Some(vec![OCCURS_CONTRAVARIANT])
+        );
+    }
+
+    #[test]
+    fn grouped_method_inference_keeps_one_direction_per_object_input() {
+        let mut table = TypeTable::new();
+        let group = parameter(1);
+        let [x, y, z, tag] = [2, 3, 4, 5].map(|id| table.named(parameter(id)));
+        let string = table.string();
+        let a = table.object_type(vec![PropertyType::new("a", false, string)]);
+        let b = table.object_type(vec![PropertyType::new("b", false, string)]);
+        let both = table.object_type(vec![
+            PropertyType::new("a", false, string),
+            PropertyType::new("b", false, string),
+        ]);
+        let tagged = table.object_type(vec![
+            PropertyType::new("value", false, x),
+            PropertyType::new("tag", false, tag),
+        ]);
+        let alternatives = table.union(&[y, a, b]);
+        let first = table.function(vec![tagged], table.void());
+        let second = table.function(vec![alternatives], table.void());
+        let third = table.function(vec![z], table.void());
+        let body = table.object_type(vec![
+            PropertyType::new("first", false, first).with_method(true),
+            PropertyType::new("second", false, second).with_method(true),
+            PropertyType::new("third", false, third).with_method(true),
+        ]);
+        table.declare_alias(group, (2..=5).map(parameter).collect());
+        table.publish_alias_template(group, body);
+        let t = table.named(parameter(6));
+        let narrow = table.string_literal("a");
+        let target = table.applied_alias(group, vec![t, t, t, string]);
+        let actual = table.applied_alias(group, vec![a, b, both, narrow]);
+        let too_narrow = table.applied_alias(group, vec![both, both, both, string]);
+        assert!(!TypeRelations::new(&table).assignable(actual, too_narrow));
+
+        let mut ctx = InferenceContext::new(&mut table, &[InferenceParameter::new(parameter(6))]);
+        ctx.infer_from_argument(target, actual, 0);
+        let inferred = ctx.resolve();
+        assert_eq!(inferred.get(parameter(6)), Some(a));
+        let instantiated = inferred.instantiate(&mut table, target);
+        assert!(TypeRelations::new(&table).assignable(actual, instantiated));
+    }
+
+    #[test]
+    fn method_union_respects_strict_callback_in_either_argument_order() {
+        let mut table = TypeTable::new();
+        let group = parameter(1);
+        let [x, y, tag] = [2, 3, 4].map(|id| table.named(parameter(id)));
+        let number = table.number();
+        let string = table.string();
+        let boolean = table.boolean();
+        let tagged = table.object_type(vec![
+            PropertyType::new("value", false, x),
+            PropertyType::new("tag", false, tag),
+        ]);
+        let alternatives = table.union(&[y, number, string]);
+        let first = table.function(vec![tagged], table.void());
+        let second = table.function(vec![alternatives], table.void());
+        let body = table.object_type(vec![
+            PropertyType::new("first", false, first).with_method(true),
+            PropertyType::new("second", false, second).with_method(true),
+        ]);
+        table.declare_alias(group, (2..=4).map(parameter).collect());
+        table.publish_alias_template(group, body);
+        let t = table.named(parameter(5));
+        let narrow = table.string_literal("narrow");
+        let target = table.applied_alias(group, vec![t, t, narrow]);
+        let actual = table.applied_alias(group, vec![number, string, string]);
+        let check = table.function(vec![t], table.void());
+        let wide = table.union(&[number, boolean]);
+        for (input, accepted) in [(wide, true), (boolean, false)] {
+            let callback = table.function(vec![input], table.void());
+            let methods = (target, actual);
+            let strict = (check, callback);
+            for order in [[methods, strict], [strict, methods]] {
+                let mut ctx =
+                    InferenceContext::new(&mut table, &[InferenceParameter::new(parameter(5))]);
+                let [(first_target, first_actual), (second_target, second_actual)] = order;
+                ctx.infer_from_argument(first_target, first_actual, 0);
+                ctx.infer_from_argument(second_target, second_actual, 1);
+                let inferred = ctx.resolve();
+                assert_eq!(
+                    inferred.get(parameter(5)),
+                    Some(if accepted { number } else { boolean })
+                );
+                let instantiated = inferred.instantiate(&mut table, target);
+                let checked = inferred.instantiate(&mut table, check);
+                let relations = TypeRelations::new(&table);
+                assert!(relations.assignable(callback, checked));
+                assert_eq!(relations.assignable(actual, instantiated), accepted);
+            }
+        }
+        let u = table.named(parameter(6));
+        let generic_target = table.applied_alias(group, vec![t, t, u]);
+        let callback = table.function(vec![wide], table.void());
+        for symbols in [[5, 6], [6, 5]] {
+            let parameters = symbols.map(|id| InferenceParameter::new(parameter(id)));
+            let mut ctx = InferenceContext::new(&mut table, &parameters);
+            ctx.infer_from_argument(generic_target, actual, 0);
+            ctx.infer_from_argument(check, callback, 1);
+            ctx.infer_from_argument(u, narrow, 2);
+            let inferred = ctx.resolve();
+            assert_eq!(inferred.get(parameter(5)), Some(number));
+            assert_eq!(inferred.get(parameter(6)), Some(narrow));
+            let instantiated = inferred.instantiate(&mut table, generic_target);
+            assert!(TypeRelations::new(&table).assignable(actual, instantiated));
+        }
     }
 
     #[test]
