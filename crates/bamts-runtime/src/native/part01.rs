@@ -260,6 +260,7 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                     .exiting_exit_code(execution.outcome.exit_code);
             } else {
                 self.machine.borrow_mut().run_to_quiescence()?;
+                self.machine.borrow_mut().cancel_pending_timers_on_exit();
                 execution.outcome.exit_code = self
                     .machine
                     .borrow()
@@ -291,6 +292,7 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
             }
             Err(mut error) => {
                 self.machine.borrow_mut().enrich_uncaught_throw(&mut error);
+                self.machine.borrow_mut().cancel_pending_timers_on_exit();
                 Err(error)
             }
         }

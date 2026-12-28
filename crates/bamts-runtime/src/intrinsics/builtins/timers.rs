@@ -1,8 +1,9 @@
-//! Node-compatible `setTimeout`/`clearTimeout` and `setInterval`/`clearInterval`,
-//! installed only when the host exposes a [`crate::TimerProvider`]. The builtins
-//! validate and coerce their arguments; the machine owns the live timer table,
-//! ordering, and identifiers. An interval re-arms itself after each fire until
-//! its handle is cleared.
+//! Node-compatible `setTimeout`/`clearTimeout`, `setInterval`/`clearInterval`,
+//! and `%Timeout.prototype%` (`ref`, `unref`, `hasRef`), installed only when
+//! the host exposes a [`crate::TimerProvider`]. The builtins validate and
+//! coerce their arguments; the machine owns the live timer table, keepalive
+//! reference flags, ordering, and identifiers. An interval re-arms itself after
+//! each fire until its handle is cleared.
 
 use crate::heap::Heap;
 use std::collections::BTreeMap;
@@ -10,9 +11,9 @@ use std::collections::BTreeMap;
 use bamts_bytecode::EcmaString;
 use bamts_native::Value;
 
-use super::install_function;
-use crate::intrinsics::{BuiltinOutcome, BuiltinTable};
-use crate::{EvalFailure, Host, Machine, ThrowOrigin};
+use super::{define_data, install_function, push};
+use crate::intrinsics::{BuiltinHandler, BuiltinOutcome, BuiltinTable};
+use crate::{EvalFailure, HeapEntry, Host, Machine, PropertyMap, ThrowOrigin};
 
 pub(crate) fn install<H: Host>(
     heap: &mut Heap,
@@ -21,6 +22,42 @@ pub(crate) fn install<H: Host>(
     globals: &mut BTreeMap<EcmaString, Value>,
     builtins: &mut BuiltinTable<H>,
 ) {
+    let timeout_prototype = push(
+        heap,
+        HeapEntry::Object {
+            properties: PropertyMap::default(),
+            prototype: Some(builtins.object_prototype()),
+            extensible: true,
+            boxed_primitive: None,
+        },
+    );
+    for (name, handler) in [
+        ("ref", timeout_ref::<H> as BuiltinHandler<H>),
+        ("unref", timeout_unref::<H>),
+        ("hasRef", timeout_has_ref::<H>),
+    ] {
+        let method = install_function(
+            heap,
+            atoms,
+            shapes,
+            builtins,
+            crate::intrinsics::BuiltinDef {
+                name,
+                length: 0,
+                handler,
+            },
+        );
+        define_data(heap, atoms, shapes, timeout_prototype, name, method);
+    }
+    builtins.set_timeout_prototype(timeout_prototype);
+    let timeout_ref_brand = push(
+        heap,
+        HeapEntry::PrivateName {
+            description: EcmaString::encode("[[TimeoutRefed]]"),
+        },
+    );
+    builtins.set_timeout_ref_brand(timeout_ref_brand);
+
     let set_timeout = install_function(
         heap,
         atoms,
@@ -69,6 +106,68 @@ pub(crate) fn install<H: Host>(
         },
     );
     globals.insert(EcmaString::encode("clearInterval"), clear_interval);
+}
+
+fn timeout_ref<H: Host>(
+    machine: &mut Machine<'_, H>,
+    this: Value,
+    _args: &[Value],
+    constructing: bool,
+) -> Result<BuiltinOutcome, EvalFailure> {
+    if constructing {
+        return Err(EvalFailure::Throw(ThrowOrigin::TypeError {
+            operation: "ref is not a constructor",
+        }));
+    }
+    if this == Value::UNDEFINED || this == Value::NULL || !machine.is_object(this) {
+        return Err(EvalFailure::Throw(ThrowOrigin::TypeError {
+            operation: "Timeout.prototype.ref requires an object receiver",
+        }));
+    }
+    machine.set_timeout_ref(this, true)?;
+    Ok(BuiltinOutcome::Value(this))
+}
+
+fn timeout_unref<H: Host>(
+    machine: &mut Machine<'_, H>,
+    this: Value,
+    _args: &[Value],
+    constructing: bool,
+) -> Result<BuiltinOutcome, EvalFailure> {
+    if constructing {
+        return Err(EvalFailure::Throw(ThrowOrigin::TypeError {
+            operation: "unref is not a constructor",
+        }));
+    }
+    if this == Value::UNDEFINED || this == Value::NULL {
+        return Err(EvalFailure::Throw(ThrowOrigin::TypeError {
+            operation: "Timeout.prototype.unref requires a non-nullish receiver",
+        }));
+    }
+    machine.set_timeout_ref(this, false)?;
+    Ok(BuiltinOutcome::Value(this))
+}
+
+fn timeout_has_ref<H: Host>(
+    machine: &mut Machine<'_, H>,
+    this: Value,
+    _args: &[Value],
+    constructing: bool,
+) -> Result<BuiltinOutcome, EvalFailure> {
+    if constructing {
+        return Err(EvalFailure::Throw(ThrowOrigin::TypeError {
+            operation: "hasRef is not a constructor",
+        }));
+    }
+    if this == Value::UNDEFINED || this == Value::NULL {
+        return Err(EvalFailure::Throw(ThrowOrigin::TypeError {
+            operation: "Timeout.prototype.hasRef requires a non-nullish receiver",
+        }));
+    }
+    let value = machine
+        .timeout_has_ref(this)?
+        .map_or(Value::UNDEFINED, Value::boolean);
+    Ok(BuiltinOutcome::Value(value))
 }
 
 fn set_timeout<H: Host>(

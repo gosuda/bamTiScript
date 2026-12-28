@@ -269,15 +269,16 @@ impl NodeTimers {
 
 impl TimerProvider for NodeTimers {
     fn schedule(&mut self, id: u64, delay_ms: u32) -> Result<u64, TimerError> {
-        // Capture one absolute monotonic instant before touching the worker so
-        // startup or channel delay cannot shift the armed queue deadline away
-        // from the reported `deadline_ms`.
-        let (when, deadline_ms) = compute_deadline(self.base, TokioInstant::now(), delay_ms);
         let generation = self.next_generation;
         let next_generation = generation
             .checked_add(1)
             .ok_or_else(|| TimerError::new("timer generation exhausted"))?;
+        let base = self.base;
+        // Ensure the worker is running before sampling `now` so cold thread-spawn
+        // latency on the first `schedule` call does not separate back-to-back
+        // top-level timers, while `when` and `deadline_ms` still share one instant.
         let worker = self.worker()?;
+        let (when, deadline_ms) = compute_deadline(base, TokioInstant::now(), delay_ms);
         worker.send(Command::Schedule {
             id,
             deadline_ms,

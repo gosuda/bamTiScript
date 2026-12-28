@@ -703,3 +703,5 @@ pub fn run_linked_program_tiered<H: Host>(
 mod exit_code_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timeout_ref_tests;

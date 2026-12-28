@@ -2415,6 +2415,8 @@ struct TimerRecord {
     deadline_ms: u64,
     sequence: u64,
     generation: u64,
+    /// Whether this live timer currently keeps the automatic event loop alive.
+    refed: bool,
     /// `Some(delay)` marks a repeating `setInterval` timer that re-arms with
     /// `delay` milliseconds after each fire; `None` is a one-shot `setTimeout`.
     interval_delay: Option<u32>,
