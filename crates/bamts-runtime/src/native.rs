@@ -700,4 +700,6 @@ pub fn run_linked_program_tiered<H: Host>(
 }
 
 #[cfg(test)]
+mod exit_code_tests;
+#[cfg(test)]
 mod tests;
