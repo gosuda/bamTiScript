@@ -317,6 +317,7 @@ impl<'a, H: Host> Machine<'a, H> {
             }
             Err(mut error) => {
                 self.enrich_uncaught_throw(&mut error);
+                self.cancel_pending_timers_on_exit();
                 return Err(error);
             }
         };
@@ -332,8 +333,10 @@ impl<'a, H: Host> Machine<'a, H> {
                 return Ok(execution);
             }
             self.enrich_uncaught_throw(&mut error);
+            self.cancel_pending_timers_on_exit();
             return Err(error);
         }
+        self.cancel_pending_timers_on_exit();
         execution.outcome.exit_code = self.effective_exit_code(execution.outcome.exit_code);
         Ok(execution)
     }
@@ -422,7 +425,7 @@ impl<'a, H: Host> Machine<'a, H> {
             {
                 break;
             }
-            if !self.has_pending_timers() {
+            if !self.has_refed_timers() {
                 return Err(self.program_error(
                     entry,
                     RuntimeErrorKind::ModuleEvaluationStalled { module: entry },
@@ -574,19 +577,27 @@ impl<'a, H: Host> Machine<'a, H> {
                     }
                     Err(kind) => return Err(self.checkpoint_error(kind)),
                 };
-                match &mut self.heap[handle_index] {
+                let ref_key = self.intrinsics.builtins.timeout_ref_key();
+                let refed = match &mut self.heap[handle_index] {
                     HeapEntry::Timeout {
                         generation: handle_generation,
+                        properties,
                         ..
                     } => {
                         *handle_generation = generation;
+                        ref_key
+                            .as_ref()
+                            .and_then(|key| properties.get(&self.shapes, key))
+                            .is_none_or(|prop| {
+                                !matches!(prop, Property::Data { value, .. } if *value == Value::FALSE)
+                            })
                     }
                     _ => {
                         return Err(self.checkpoint_error(RuntimeErrorKind::InvalidValue {
                             value: timer.handle,
                         }));
                     }
-                }
+                };
                 self.timers.insert(
                     id,
                     TimerRecord {
@@ -597,6 +608,7 @@ impl<'a, H: Host> Machine<'a, H> {
                         deadline_ms,
                         sequence,
                         generation,
+                        refed,
                         interval_delay: Some(delay_ms),
                     },
                 );
@@ -666,6 +678,13 @@ impl<'a, H: Host> Machine<'a, H> {
         !self.timers.is_empty()
     }
 
+    /// Returns whether any machine-owned live refed timer remains to keep the
+    /// automatic event loop alive.
+    #[must_use]
+    pub fn has_refed_timers(&self) -> bool {
+        self.timers.values().any(|timer| timer.refed)
+    }
+
     /// Drives the automatic event loop to quiescence after synchronous
     /// evaluation.
     ///
@@ -688,7 +707,7 @@ impl<'a, H: Host> Machine<'a, H> {
             self.drain_microtasks_automatic()?;
             self.check_cancel()
                 .map_err(|kind| self.checkpoint_error(kind))?;
-            if self.has_pending_timers() {
+            if self.has_refed_timers() {
                 match self.wait_for_timer_expiry_state()? {
                     TimerWait::Ready => {}
                     TimerWait::Stale => continue,
@@ -784,11 +803,29 @@ impl<'a, H: Host> Machine<'a, H> {
                     message: error.to_string(),
                 })
             })?;
+        let prototype = self
+            .intrinsics
+            .builtins
+            .timeout_prototype()
+            .unwrap_or(self.intrinsics.object_prototype);
+        let mut properties = PropertyMap::default();
+        if let Some(ref_key) = self.intrinsics.builtins.timeout_ref_key() {
+            properties.insert(
+                &mut self.shapes,
+                ref_key,
+                Property::Data {
+                    value: Value::TRUE,
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                },
+            );
+        }
         let handle = match self.allocate(HeapEntry::Timeout {
             id,
             generation,
-            properties: PropertyMap::default(),
-            prototype: Some(self.intrinsics.object_prototype),
+            properties,
+            prototype: Some(prototype),
             extensible: true,
         }) {
             Ok(handle) => handle,
@@ -809,6 +846,7 @@ impl<'a, H: Host> Machine<'a, H> {
                 deadline_ms,
                 sequence,
                 generation,
+                refed: true,
                 interval_delay,
             },
         );
@@ -865,6 +903,80 @@ impl<'a, H: Host> Machine<'a, H> {
             })?;
         }
         Ok(())
+    }
+
+    pub(crate) fn set_timeout_ref(
+        &mut self,
+        handle: Value,
+        refed: bool,
+    ) -> Result<(), EvalFailure> {
+        let Some(Decoded::HeapRef(_)) = handle.decode() else {
+            return Ok(());
+        };
+        let Some(index) = self.runtime_slot(handle).map_err(EvalFailure::Runtime)? else {
+            return Ok(());
+        };
+        let ref_key = self.intrinsics.builtins.timeout_ref_key();
+        let (id, generation, needs_define) = match &mut self.heap[index] {
+            HeapEntry::Timeout {
+                id,
+                generation,
+                properties,
+                ..
+            } => {
+                let updated = if let Some(ref key) = ref_key
+                    && let Some(Property::Data { value, .. }) =
+                        properties.get_mut(&self.shapes, key)
+                {
+                    *value = Value::boolean(refed);
+                    true
+                } else {
+                    false
+                };
+                (*id, *generation, !updated)
+            }
+            _ => return Ok(()),
+        };
+        if needs_define && let Some(key) = ref_key {
+            self.define_descriptor(
+                handle,
+                key,
+                Property::Data {
+                    value: Value::boolean(refed),
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                },
+            )?;
+        }
+        if let Some(live_record) = self.timers.get_mut(&id)
+            && live_record.generation == generation
+        {
+            live_record.refed = refed;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn timeout_has_ref(&self, handle: Value) -> Result<Option<bool>, EvalFailure> {
+        let Some(Decoded::HeapRef(_)) = handle.decode() else {
+            return Ok(None);
+        };
+        let Some(index) = self.runtime_slot(handle).map_err(EvalFailure::Runtime)? else {
+            return Ok(None);
+        };
+        let ref_key = self.intrinsics.builtins.timeout_ref_key();
+        match &self.heap[index] {
+            HeapEntry::Timeout { properties, .. } => {
+                let is_refed = ref_key
+                    .as_ref()
+                    .and_then(|key| properties.get(&self.shapes, key))
+                    .is_none_or(|prop| {
+                        !matches!(prop, Property::Data { value, .. } if *value == Value::FALSE)
+                    });
+                Ok(Some(is_refed))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn poll_timer_expiries(&mut self) -> Result<(), RuntimeErrorKind> {

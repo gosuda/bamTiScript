@@ -625,6 +625,7 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                     .borrow_mut()
                     .run_to_quiescence()
                     .map_err(NativeError::Runtime)?;
+                self.machine.borrow_mut().cancel_pending_timers_on_exit();
                 outcome.exit_code = self.machine.borrow().effective_exit_code(outcome.exit_code);
             }
             Ok(outcome)
@@ -649,6 +650,9 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                 stdout: self.stdout.borrow().clone(),
                 exit_code,
             });
+        }
+        if result.is_err() {
+            self.machine.borrow_mut().cancel_pending_timers_on_exit();
         }
         if let Err(NativeError::Runtime(error)) = &result {
             let mut error = error.clone();
