@@ -112,6 +112,8 @@ pub(crate) struct BuiltinTable<H: Host> {
     sharedarraybuffer_constructor: Option<Value>,
     sharedarraybuffer_prototype: Option<Value>,
     wait_async_timeout: Option<Value>,
+    timeout_prototype: Option<Value>,
+    timeout_ref_brand: Option<Value>,
     disposable_stack_prototype: Option<Value>,
     async_disposable_stack_prototype: Option<Value>,
     date_prototype: Option<Value>,
@@ -197,6 +199,8 @@ impl<H: Host> BuiltinTable<H> {
             sharedarraybuffer_constructor: None,
             sharedarraybuffer_prototype: None,
             wait_async_timeout: None,
+            timeout_prototype: None,
+            timeout_ref_brand: None,
             disposable_stack_prototype: None,
             async_disposable_stack_prototype: None,
             date_prototype: None,
@@ -542,6 +546,19 @@ impl<H: Host> BuiltinTable<H> {
         self.wait_async_timeout
             .expect("Atomics installs before runtime execution")
     }
+    pub(crate) fn set_timeout_prototype(&mut self, prototype: Value) {
+        self.timeout_prototype = Some(prototype);
+    }
+    pub(crate) fn timeout_prototype(&self) -> Option<Value> {
+        self.timeout_prototype
+    }
+    pub(crate) fn set_timeout_ref_brand(&mut self, brand: Value) {
+        self.timeout_ref_brand = Some(brand);
+    }
+    pub(crate) fn timeout_ref_key(&self) -> Option<crate::PropertyKey> {
+        self.timeout_ref_brand
+            .map(|brand| crate::PropertyKey::Private(heap_index(brand) as u32))
+    }
     pub(crate) fn set_sharedarraybuffer_constructor(&mut self, constructor: Value) {
         self.sharedarraybuffer_constructor = Some(constructor);
     }
@@ -874,6 +891,8 @@ impl<H: Host> BuiltinTable<H> {
             sharedarraybuffer_constructor,
             sharedarraybuffer_prototype,
             wait_async_timeout,
+            timeout_prototype,
+            timeout_ref_brand,
             disposable_stack_prototype,
             async_disposable_stack_prototype,
             date_prototype,
@@ -953,6 +972,8 @@ impl<H: Host> BuiltinTable<H> {
             *sharedarraybuffer_constructor,
             *sharedarraybuffer_prototype,
             *wait_async_timeout,
+            *timeout_prototype,
+            *timeout_ref_brand,
             *disposable_stack_prototype,
             *async_disposable_stack_prototype,
             *date_prototype,
@@ -1571,7 +1592,7 @@ mod tests {
             Value::int32(5),
             Value::int32(6),
         );
-        let roots: Vec<Value> = (101..=144).map(Value::int32).collect();
+        let roots: Vec<Value> = (101..=146).map(Value::int32).collect();
         table.typedarray_constructor = Some(roots[0]);
         table.promise_capability_executor = Some(roots[1]);
         table.promise_finally_value = Some(roots[2]);
@@ -1596,6 +1617,8 @@ mod tests {
         }
         table.sharedarraybuffer_constructor = Some(roots[42]);
         table.wait_async_timeout = Some(roots[43]);
+        table.timeout_prototype = Some(roots[44]);
+        table.timeout_ref_brand = Some(roots[45]);
         let mut visited = Vec::new();
         table.for_each_value(|value| visited.push(value));
         for root in roots {
