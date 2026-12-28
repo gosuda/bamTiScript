@@ -315,8 +315,13 @@ fn parse<H: Host>(
     args: &[Value],
     _: bool,
 ) -> Result<BuiltinOutcome, EvalFailure> {
-    let source = machine.to_string(args.first().copied().unwrap_or(Value::UNDEFINED))?;
-    let root = parse_root(machine, &source)?;
+    let text_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let reviver_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let (source, root) = machine.with_native_roots(&[text_arg, reviver_arg], |machine| {
+        let source = machine.to_string(text_arg)?;
+        let root = parse_root(machine, &source)?;
+        Ok::<_, EvalFailure>((source, root))
+    })?;
     // The reviver is only classified after the text parses, matching
     // evaluation order: a SyntaxError in the input preempts reviver handling.
     let reviver = match args.get(1).copied() {
@@ -327,26 +332,35 @@ fn parse<H: Host>(
     let Some(reviver) = reviver else {
         return Ok(BuiltinOutcome::Value(root_value));
     };
-    let wrapper = machine
-        .allocate(HeapEntry::Object {
-            properties: PropertyMap::default(),
-            prototype: Some(machine.intrinsics.object_prototype),
-            extensible: true,
-            boxed_primitive: None,
-        })
-        .map_err(EvalFailure::Runtime)?;
-    let root_key = EcmaString::default();
-    let root_atom = PropertyKey::Named(machine.intern(root_key.clone()));
-    create_data_property(machine, wrapper, root_atom, root_value)?;
-    let result = walk_reviver(
-        machine,
-        wrapper,
-        root_key,
-        Some(&root),
-        reviver,
-        source.as_units(),
-        0,
-    )?;
+    let mut parse_roots = vec![root_value, reviver];
+    root.collect_heap_roots(&mut parse_roots);
+    let wrapper = machine.with_native_roots(&parse_roots, |machine| {
+        let wrapper = machine
+            .allocate(HeapEntry::Object {
+                properties: PropertyMap::default(),
+                prototype: Some(machine.intrinsics.object_prototype),
+                extensible: true,
+                boxed_primitive: None,
+            })
+            .map_err(EvalFailure::Runtime)?;
+        let root_atom = PropertyKey::Named(machine.intern(EcmaString::default()));
+        machine.with_native_roots(&[wrapper], |machine| {
+            create_data_property(machine, wrapper, root_atom, root_value)
+        })?;
+        Ok::<_, EvalFailure>(wrapper)
+    })?;
+    parse_roots.push(wrapper);
+    let result = machine.with_native_roots(&parse_roots, |machine| {
+        walk_reviver(
+            machine,
+            wrapper,
+            EcmaString::default(),
+            Some(&root),
+            reviver,
+            source.as_units(),
+            0,
+        )
+    })?;
     Ok(BuiltinOutcome::Value(result))
 }
 
@@ -406,6 +420,25 @@ impl JsonNode {
         match self {
             JsonNode::Primitive { source, .. } => Some(*source),
             _ => None,
+        }
+    }
+
+    fn collect_heap_roots(&self, roots: &mut Vec<Value>) {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            let value = node.value();
+            if matches!(value.decode(), Some(Decoded::HeapRef(_))) {
+                roots.push(value);
+            }
+            match node {
+                JsonNode::Primitive { .. } => {}
+                JsonNode::Array { children, .. } => {
+                    stack.extend(children.iter());
+                }
+                JsonNode::Object { children, .. } => {
+                    stack.extend(children.iter().map(|(_, child)| child));
+                }
+            }
         }
     }
 
@@ -507,90 +540,105 @@ fn walk_reviver<H: Host>(
     depth: usize,
 ) -> Result<Value, EvalFailure> {
     let property_key = PropertyKey::Named(machine.intern(key.clone()));
-    let live = machine.get_property_key(holder, &property_key)?;
+    let live = machine.with_native_roots(&[holder, reviver], |machine| {
+        machine.get_property_key(holder, &property_key)
+    })?;
     let matched = node.is_some_and(|node| node.value() == live);
     let matched_node = if matched { node } else { None };
-    if super::array::is_array(machine, live)? {
-        if json_nesting_overflows(machine, depth) {
-            return Err(json_depth_error());
-        }
-        let child_nodes: Option<&[JsonNode]> = match matched_node {
-            Some(JsonNode::Array { children, .. }) => Some(children.as_slice()),
-            _ => None,
-        };
-        // Spec walks the live holder: revivers may mutate `this` before a
-        // later sibling is visited, so the length snapshot and each lookup
-        // come from the holder. Nodes only supply source spans.
-        let length = length_of_array_like(machine, live)?;
-        for index in 0..length {
-            super::array::tick(machine)?;
-            let name = EcmaString::encode(&index.to_string());
-            let child_node = child_nodes.and_then(|children| children.get(index));
-            let child = walk_reviver(
-                machine,
-                live,
-                name.clone(),
-                child_node,
-                reviver,
-                source,
-                depth + 1,
-            )?;
-            let key = PropertyKey::Named(machine.intern(name));
-            if child == Value::UNDEFINED {
-                machine.internal_delete(live, &key)?;
-            } else {
-                create_data_property(machine, live, key, child)?;
+    machine.with_native_roots(&[holder, live, reviver], |machine| {
+        if super::array::is_array(machine, live)? {
+            if json_nesting_overflows(machine, depth) {
+                return Err(json_depth_error());
+            }
+            let child_nodes: Option<&[JsonNode]> = match matched_node {
+                Some(JsonNode::Array { children, .. }) => Some(children.as_slice()),
+                _ => None,
+            };
+            // Spec walks the live holder: revivers may mutate `this` before a
+            // later sibling is visited, so the length snapshot and each lookup
+            // come from the holder. Nodes only supply source spans.
+            let length = length_of_array_like(machine, live)?;
+            for index in 0..length {
+                super::array::tick(machine)?;
+                let name = EcmaString::encode(&index.to_string());
+                let child_node = child_nodes.and_then(|children| children.get(index));
+                let child = walk_reviver(
+                    machine,
+                    live,
+                    name.clone(),
+                    child_node,
+                    reviver,
+                    source,
+                    depth + 1,
+                )?;
+                let key = PropertyKey::Named(machine.intern(name));
+                if child == Value::UNDEFINED {
+                    machine.internal_delete(live, &key)?;
+                } else {
+                    machine.with_native_roots(&[child], |machine| {
+                        create_data_property(machine, live, key, child)
+                    })?;
+                }
+            }
+        } else if machine.is_object(live) {
+            if json_nesting_overflows(machine, depth) {
+                return Err(json_depth_error());
+            }
+            let child_nodes: Option<&[(EcmaString, JsonNode)]> = match matched_node {
+                Some(JsonNode::Object { children, .. }) => Some(children.as_slice()),
+                _ => None,
+            };
+            let names = machine.enumerable_keys(live)?;
+            for name in names {
+                super::array::tick(machine)?;
+                let child_node = child_nodes.and_then(|children| {
+                    children
+                        .iter()
+                        .find(|(candidate, _)| *candidate == name)
+                        .map(|(_, node)| node)
+                });
+                let child = walk_reviver(
+                    machine,
+                    live,
+                    name.clone(),
+                    child_node,
+                    reviver,
+                    source,
+                    depth + 1,
+                )?;
+                let key = PropertyKey::Named(machine.intern(name));
+                if child == Value::UNDEFINED {
+                    machine.internal_delete(live, &key)?;
+                } else {
+                    machine.with_native_roots(&[child], |machine| {
+                        create_data_property(machine, live, key, child)
+                    })?;
+                }
             }
         }
-    } else if machine.is_object(live) {
-        if json_nesting_overflows(machine, depth) {
-            return Err(json_depth_error());
-        }
-        let child_nodes: Option<&[(EcmaString, JsonNode)]> = match matched_node {
-            Some(JsonNode::Object { children, .. }) => Some(children.as_slice()),
-            _ => None,
-        };
-        let names = machine.enumerable_keys(live)?;
-        for name in names {
-            let child_node = child_nodes.and_then(|children| {
-                children
-                    .iter()
-                    .find(|(candidate, _)| *candidate == name)
-                    .map(|(_, node)| node)
-            });
-            let child = walk_reviver(
-                machine,
-                live,
-                name.clone(),
-                child_node,
-                reviver,
-                source,
-                depth + 1,
-            )?;
-            let key = PropertyKey::Named(machine.intern(name));
-            if child == Value::UNDEFINED {
-                machine.internal_delete(live, &key)?;
-            } else {
-                create_data_property(machine, live, key, child)?;
+        let context = machine
+            .allocate(HeapEntry::Object {
+                properties: PropertyMap::default(),
+                prototype: Some(machine.intrinsics.object_prototype),
+                extensible: true,
+                boxed_primitive: None,
+            })
+            .map_err(EvalFailure::Runtime)?;
+        machine.with_native_roots(&[context], |machine| {
+            if let Some(span) = matched_node.and_then(JsonNode::primitive_source) {
+                let text = EcmaString::from_units(&source[span.0..span.1]);
+                let text = allocate_string(machine, text)?;
+                let source_key = PropertyKey::Named(machine.intern_str("source"));
+                machine.with_native_roots(&[text], |machine| {
+                    create_data_property(machine, context, source_key, text)
+                })?;
             }
-        }
-    }
-    let context = machine
-        .allocate(HeapEntry::Object {
-            properties: PropertyMap::default(),
-            prototype: Some(machine.intrinsics.object_prototype),
-            extensible: true,
-            boxed_primitive: None,
+            let name = allocate_string(machine, key)?;
+            machine.with_native_roots(&[name], |machine| {
+                machine.call_value(reviver, holder, &[name, live, context])
+            })
         })
-        .map_err(EvalFailure::Runtime)?;
-    if let Some(span) = matched_node.and_then(JsonNode::primitive_source) {
-        let text = EcmaString::from_units(&source[span.0..span.1]);
-        let text = allocate_string(machine, text)?;
-        let source_key = PropertyKey::Named(machine.intern_str("source"));
-        create_data_property(machine, context, source_key, text)?;
-    }
-    let name = allocate_string(machine, key)?;
-    machine.call_value(reviver, holder, &[name, live, context])
+    })
 }
 
 /// Parses JSON module source text (for example a `… with { type: "json" }`
@@ -641,103 +689,109 @@ fn stringify<H: Host>(
     let replacer = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let space = args.get(2).copied().unwrap_or(Value::UNDEFINED);
 
-    // Step order is observable: the replacer is classified (and replacer
-    // arrays are fully enumerated) before `space` is unwrapped and coerced.
-    let mut replacer_function = None;
-    let mut property_list = None;
-    if machine.is_object(replacer) {
-        if machine.is_callable(replacer)? {
-            replacer_function = Some(replacer);
-        } else if super::array::is_array(machine, replacer)? {
-            let length = length_of_array_like(machine, replacer)?;
-            let mut seen: BTreeSet<EcmaString> = BTreeSet::new();
-            let mut list = Vec::new();
-            for index in 0..length {
-                super::array::tick(machine)?;
-                let key = PropertyKey::Named(machine.intern_str(&index.to_string()));
-                let item = machine.get_property_key(replacer, &key)?;
-                let primitive = machine.unbox_primitive_or_self(item)?;
-                let is_wrapper = machine.is_object(item) && primitive != item;
-                let item_key = match primitive.decode() {
-                    Some(Decoded::Int32(_) | Decoded::Number(_)) if is_wrapper => {
-                        Some(machine.coerce_string_observable(item)?)
-                    }
-                    Some(Decoded::Int32(number)) => {
-                        Some(EcmaString::encode(&(number as i32).to_string()))
-                    }
-                    Some(Decoded::Number(number)) => {
-                        Some(EcmaString::encode(&crate::format_number(number)))
-                    }
-                    Some(Decoded::HeapRef(_))
-                        if machine.string_value(primitive).is_some() && is_wrapper =>
+    machine.with_native_roots(&[value, replacer, space], |machine| {
+        // Step order is observable: the replacer is classified (and replacer
+        // arrays are fully enumerated) before `space` is unwrapped and coerced.
+        let mut replacer_function = None;
+        let mut property_list = None;
+        if machine.is_object(replacer) {
+            if machine.is_callable(replacer)? {
+                replacer_function = Some(replacer);
+            } else if super::array::is_array(machine, replacer)? {
+                let length = length_of_array_like(machine, replacer)?;
+                let mut seen: BTreeSet<EcmaString> = BTreeSet::new();
+                let mut list = Vec::new();
+                for index in 0..length {
+                    super::array::tick(machine)?;
+                    let key = PropertyKey::Named(machine.intern_str(&index.to_string()));
+                    let item = machine.get_property_key(replacer, &key)?;
+                    let item_key = machine.with_native_roots(&[item], |machine| {
+                        let primitive = machine.unbox_primitive_or_self(item)?;
+                        let is_wrapper = machine.is_object(item) && primitive != item;
+                        Ok::<_, EvalFailure>(match primitive.decode() {
+                            Some(Decoded::Int32(_) | Decoded::Number(_)) if is_wrapper => {
+                                Some(machine.coerce_string_observable(item)?)
+                            }
+                            Some(Decoded::Int32(number)) => {
+                                Some(EcmaString::encode(&(number as i32).to_string()))
+                            }
+                            Some(Decoded::Number(number)) => {
+                                Some(EcmaString::encode(&crate::format_number(number)))
+                            }
+                            Some(Decoded::HeapRef(_))
+                                if machine.string_value(primitive).is_some() && is_wrapper =>
+                            {
+                                Some(machine.coerce_string_observable(item)?)
+                            }
+                            Some(Decoded::HeapRef(_)) => machine.string_value(primitive),
+                            _ => None,
+                        })
+                    })?;
+                    if let Some(key) = item_key
+                        && seen.insert(key.clone())
                     {
-                        Some(machine.coerce_string_observable(item)?)
+                        list.push(key);
                     }
-                    Some(Decoded::HeapRef(_)) => machine.string_value(primitive),
-                    _ => None,
-                };
-                if let Some(key) = item_key
-                    && seen.insert(key.clone())
-                {
-                    list.push(key);
+                }
+                property_list = Some(list);
+            }
+        }
+
+        // Number wrapper -> observable ToNumber, String wrapper -> observable
+        // ToString; a plain object (or any other value) leaves the gap empty.
+        let primitive_space = machine.unbox_primitive_or_self(space)?;
+        let space_is_wrapper = machine.is_object(space) && primitive_space != space;
+        let gap = match primitive_space.decode() {
+            Some(Decoded::Int32(_)) | Some(Decoded::Number(_)) if space_is_wrapper => {
+                let number = machine.coerce_number_observable(space)?;
+                match number.decode() {
+                    Some(Decoded::Int32(number)) => gap_from_count(f64::from(number as i32)),
+                    Some(Decoded::Number(number)) => gap_from_count(number),
+                    _ => unreachable!("ToNumber returns a number"),
                 }
             }
-            property_list = Some(list);
-        }
-    }
-
-    // Number wrapper -> observable ToNumber, String wrapper -> observable
-    // ToString; a plain object (or any other value) leaves the gap empty.
-    let primitive_space = machine.unbox_primitive_or_self(space)?;
-    let space_is_wrapper = machine.is_object(space) && primitive_space != space;
-    let gap = match primitive_space.decode() {
-        Some(Decoded::Int32(_)) | Some(Decoded::Number(_)) if space_is_wrapper => {
-            let number = machine.coerce_number_observable(space)?;
-            match number.decode() {
-                Some(Decoded::Int32(number)) => gap_from_count(f64::from(number as i32)),
-                Some(Decoded::Number(number)) => gap_from_count(number),
-                _ => unreachable!("ToNumber returns a number"),
+            Some(Decoded::Int32(number)) => gap_from_count(f64::from(number as i32)),
+            Some(Decoded::Number(number)) => gap_from_count(number),
+            Some(Decoded::HeapRef(_))
+                if machine.string_value(primitive_space).is_some() && space_is_wrapper =>
+            {
+                gap_from_string(machine.coerce_string_observable(space)?)
             }
-        }
-        Some(Decoded::Int32(number)) => gap_from_count(f64::from(number as i32)),
-        Some(Decoded::Number(number)) => gap_from_count(number),
-        Some(Decoded::HeapRef(_))
-            if machine.string_value(primitive_space).is_some() && space_is_wrapper =>
-        {
-            gap_from_string(machine.coerce_string_observable(space)?)
-        }
-        Some(Decoded::HeapRef(_)) => machine
-            .string_value(primitive_space)
-            .map_or_else(EcmaString::default, gap_from_string),
-        _ => EcmaString::default(),
-    };
+            Some(Decoded::HeapRef(_)) => machine
+                .string_value(primitive_space)
+                .map_or_else(EcmaString::default, gap_from_string),
+            _ => EcmaString::default(),
+        };
 
-    let wrapper = machine
-        .allocate(HeapEntry::Object {
-            properties: PropertyMap::default(),
-            prototype: Some(machine.intrinsics.object_prototype),
-            extensible: true,
-            boxed_primitive: None,
+        let wrapper = machine
+            .allocate(HeapEntry::Object {
+                properties: PropertyMap::default(),
+                prototype: Some(machine.intrinsics.object_prototype),
+                extensible: true,
+                boxed_primitive: None,
+            })
+            .map_err(EvalFailure::Runtime)?;
+        machine.with_native_roots(&[wrapper], |machine| {
+            let root_key = EcmaString::default();
+            let root_atom = PropertyKey::Named(machine.intern(root_key.clone()));
+            create_data_property(machine, wrapper, root_atom, value)?;
+            let mut serializer = Serializer {
+                replacer: replacer_function,
+                property_list: property_list.as_deref(),
+                gap: &gap,
+                stack: HashSet::new(),
+                output: EcmaStringBuilder::new(),
+            };
+            match serializer.property(machine, wrapper, root_key, 0)? {
+                Serialized::Omitted => Ok(BuiltinOutcome::Value(Value::UNDEFINED)),
+                root => {
+                    serializer.write(machine, root, 0)?;
+                    let text = serializer.output.finish();
+                    Ok(BuiltinOutcome::Value(allocate_string(machine, text)?))
+                }
+            }
         })
-        .map_err(EvalFailure::Runtime)?;
-    let root_key = EcmaString::default();
-    let root_atom = PropertyKey::Named(machine.intern(root_key.clone()));
-    create_data_property(machine, wrapper, root_atom, value)?;
-    let mut serializer = Serializer {
-        replacer: replacer_function,
-        property_list: property_list.as_deref(),
-        gap: &gap,
-        stack: HashSet::new(),
-        output: EcmaStringBuilder::new(),
-    };
-    match serializer.property(machine, wrapper, root_key, 0)? {
-        Serialized::Omitted => Ok(BuiltinOutcome::Value(Value::UNDEFINED)),
-        root => {
-            serializer.write(machine, root, 0)?;
-            let text = serializer.output.finish();
-            Ok(BuiltinOutcome::Value(allocate_string(machine, text)?))
-        }
-    }
+    })
 }
 
 fn gap_from_count(number: f64) -> EcmaString {
@@ -770,69 +824,92 @@ impl Serializer<'_> {
         if json_nesting_overflows(machine, depth) {
             return Err(json_depth_error());
         }
+        let replacer_root = self.replacer.unwrap_or(Value::UNDEFINED);
         let property_key = PropertyKey::Named(machine.intern(key.clone()));
-        let mut value = machine.get_property_key(holder, &property_key)?;
+        let mut value = machine.with_native_roots(&[holder, replacer_root], |machine| {
+            machine.get_property_key(holder, &property_key)
+        })?;
         if machine.is_object(value) || super::bigint::is_bigint(machine, value)? {
-            let to_json = machine.get_named_property(value, "toJSON")?;
+            let to_json = machine
+                .with_native_roots(&[holder, value, replacer_root], |machine| {
+                    machine.get_named_property(value, "toJSON")
+                })?;
             if machine.is_callable(to_json)? {
-                let key_value = allocate_string(machine, key.clone())?;
-                value = machine.call_value(to_json, value, &[key_value])?;
+                value = machine.with_native_roots(
+                    &[holder, value, to_json, replacer_root],
+                    |machine| {
+                        let key_value = allocate_string(machine, key.clone())?;
+                        machine.with_native_roots(&[key_value], |machine| {
+                            machine.call_value(to_json, value, &[key_value])
+                        })
+                    },
+                )?;
             }
         }
         if let Some(replacer) = self.replacer {
-            let key_value = allocate_string(machine, key)?;
-            value = machine.call_value(replacer, holder, &[key_value, value])?;
+            value = machine.with_native_roots(&[holder, value, replacer], |machine| {
+                let key_value = allocate_string(machine, key)?;
+                machine.with_native_roots(&[key_value], |machine| {
+                    machine.call_value(replacer, holder, &[key_value, value])
+                })
+            })?;
         }
         let primitive = machine.unbox_primitive_or_self(value)?;
         let is_wrapper = machine.is_object(value) && primitive != value;
         let value = if is_wrapper {
-            match primitive.decode() {
-                Some(Decoded::Int32(_) | Decoded::Number(_)) => {
-                    machine.coerce_number_observable(value)?
-                }
-                Some(Decoded::Boolean(_)) => primitive,
-                Some(Decoded::HeapRef(_)) if machine.string_value(primitive).is_some() => {
-                    let coerced = machine.coerce_string_observable(value)?;
-                    allocate_string(machine, coerced)?
-                }
-                Some(Decoded::HeapRef(_)) => {
-                    super::bigint::json_reject(machine, primitive)?;
-                    value
-                }
-                _ => value,
-            }
+            machine.with_native_roots(&[holder, value, primitive, replacer_root], |machine| {
+                Ok::<_, EvalFailure>(match primitive.decode() {
+                    Some(Decoded::Int32(_) | Decoded::Number(_)) => {
+                        machine.coerce_number_observable(value)?
+                    }
+                    Some(Decoded::Boolean(_)) => primitive,
+                    Some(Decoded::HeapRef(_)) if machine.string_value(primitive).is_some() => {
+                        let coerced = machine.coerce_string_observable(value)?;
+                        allocate_string(machine, coerced)?
+                    }
+                    Some(Decoded::HeapRef(_)) => {
+                        super::bigint::json_reject(machine, primitive)?;
+                        value
+                    }
+                    _ => value,
+                })
+            })?
         } else {
             value
         };
-        super::bigint::json_reject(machine, value)?;
-        let text = |text: &str| Serialized::Text(EcmaString::encode(text));
-        Ok(match value.decode() {
-            Some(Decoded::Null) => text("null"),
-            Some(Decoded::Boolean(value)) => text(if value { "true" } else { "false" }),
-            Some(Decoded::Int32(value)) => text(&(value as i32).to_string()),
-            Some(Decoded::Number(value)) if value.is_finite() => text(&crate::format_number(value)),
-            Some(Decoded::Number(_)) => text("null"),
-            Some(Decoded::HeapRef(_)) => {
-                if let Some(string) = machine.string_value(value) {
-                    Serialized::Text(quote(&string))
-                } else if let Some(raw) = raw_json_text(machine, value) {
-                    Serialized::Text(raw)
-                } else if !machine.is_object(value) {
-                    Serialized::Omitted
-                } else {
-                    let is_array = super::array::is_array(machine, value)?;
-                    if machine.is_callable(value)? && !is_array {
+        machine.with_native_roots(&[holder, value, replacer_root], |machine| {
+            super::bigint::json_reject(machine, value)?;
+            let text = |text: &str| Serialized::Text(EcmaString::encode(text));
+            Ok(match value.decode() {
+                Some(Decoded::Null) => text("null"),
+                Some(Decoded::Boolean(value)) => text(if value { "true" } else { "false" }),
+                Some(Decoded::Int32(value)) => text(&(value as i32).to_string()),
+                Some(Decoded::Number(value)) if value.is_finite() => {
+                    text(&crate::format_number(value))
+                }
+                Some(Decoded::Number(_)) => text("null"),
+                Some(Decoded::HeapRef(_)) => {
+                    if let Some(string) = machine.string_value(value) {
+                        Serialized::Text(quote(&string))
+                    } else if let Some(raw) = raw_json_text(machine, value) {
+                        Serialized::Text(raw)
+                    } else if !machine.is_object(value) {
                         Serialized::Omitted
-                    } else if is_array {
-                        Serialized::Array(value)
                     } else {
-                        Serialized::Object(value)
+                        let is_array = super::array::is_array(machine, value)?;
+                        if machine.is_callable(value)? && !is_array {
+                            Serialized::Omitted
+                        } else if is_array {
+                            Serialized::Array(value)
+                        } else {
+                            Serialized::Object(value)
+                        }
                     }
                 }
-            }
-            Some(Decoded::Undefined | Decoded::Hole | Decoded::Uninitialized) | None => {
-                Serialized::Omitted
-            }
+                Some(Decoded::Undefined | Decoded::Hole | Decoded::Uninitialized) | None => {
+                    Serialized::Omitted
+                }
+            })
         })
     }
 
@@ -859,11 +936,13 @@ impl Serializer<'_> {
         if !self.stack.insert(container) {
             return Err(type_error("Converting circular structure to JSON"));
         }
-        let result = if is_array {
-            self.array(machine, container, depth)
-        } else {
-            self.object(machine, container, depth)
-        };
+        let result = machine.with_native_roots(&[container], |machine| {
+            if is_array {
+                self.array(machine, container, depth)
+            } else {
+                self.object(machine, container, depth)
+            }
+        });
         self.stack.remove(&container);
         result
     }
@@ -903,6 +982,7 @@ impl Serializer<'_> {
         self.output.push_unit(u16::from(b'{'));
         let mut empty = true;
         for key in keys {
+            super::array::tick(machine)?;
             let member = self.property(machine, object, key.clone(), depth + 1)?;
             if matches!(member, Serialized::Omitted) {
                 continue;

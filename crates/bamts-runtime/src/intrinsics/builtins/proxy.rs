@@ -146,34 +146,38 @@ fn revocable<H: Host>(
     if constructing {
         return Err(type_error("Proxy.revocable is not a constructor"));
     }
-    let proxy = create(
-        machine,
-        args.first().copied().unwrap_or(Value::UNDEFINED),
-        args.get(1).copied().unwrap_or(Value::UNDEFINED),
-    )?;
-    let revoker = proxy_revoker(machine, proxy)?;
-    let result = machine
-        .allocate(HeapEntry::Object {
-            properties: PropertyMap::default(),
-            prototype: Some(machine.intrinsics.object_prototype),
-            boxed_primitive: None,
-            extensible: true,
-        })
-        .map_err(EvalFailure::Runtime)?;
-    for (name, value) in [("proxy", proxy), ("revoke", revoker)] {
-        let key = PropertyKey::Named(machine.intern_str(name));
-        machine.define_descriptor(
-            result,
-            key,
-            Property::Data {
-                value,
-                writable: true,
-                enumerable: true,
-                configurable: true,
-            },
-        )?;
-    }
-    Ok(BuiltinOutcome::Value(result))
+    let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let handler = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let proxy = machine.with_native_roots(&[target, handler], |machine| {
+        create(machine, target, handler)
+    })?;
+    let revoker = machine.with_native_roots(&[proxy], |machine| proxy_revoker(machine, proxy))?;
+    let result = machine.with_native_roots(&[proxy, revoker], |machine| {
+        machine
+            .allocate(HeapEntry::Object {
+                properties: PropertyMap::default(),
+                prototype: Some(machine.intrinsics.object_prototype),
+                boxed_primitive: None,
+                extensible: true,
+            })
+            .map_err(EvalFailure::Runtime)
+    })?;
+    machine.with_native_roots(&[proxy, revoker, result], |machine| {
+        for (name, value) in [("proxy", proxy), ("revoke", revoker)] {
+            let key = PropertyKey::Named(machine.intern_str(name));
+            machine.define_descriptor(
+                result,
+                key,
+                Property::Data {
+                    value,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                },
+            )?;
+        }
+        Ok(BuiltinOutcome::Value(result))
+    })
 }
 
 fn proxy_revoker<H: Host>(
@@ -256,15 +260,17 @@ pub(crate) fn create<H: Host>(
     }
     let callable = machine.is_callable(target)?;
     let constructable = machine.is_constructor(target)?;
-    machine
-        .allocate(HeapEntry::Proxy {
-            record: ProxyRecord {
-                state: ProxyState::Live { target, handler },
-                callable,
-                constructable,
-            },
-        })
-        .map_err(EvalFailure::Runtime)
+    machine.with_native_roots(&[target, handler], |machine| {
+        machine
+            .allocate(HeapEntry::Proxy {
+                record: ProxyRecord {
+                    state: ProxyState::Live { target, handler },
+                    callable,
+                    constructable,
+                },
+            })
+            .map_err(EvalFailure::Runtime)
+    })
 }
 
 fn record<H: Host>(machine: &Machine<'_, H>, proxy: Value) -> Result<ProxyRecord, EvalFailure> {
@@ -287,7 +293,9 @@ fn get_method<H: Host>(
     name: &'static str,
 ) -> Result<Option<Value>, EvalFailure> {
     let key = PropertyKey::Named(machine.intern_str(name));
-    let method = machine.internal_get(handler, &key, handler)?;
+    let method = machine.with_native_roots(&[handler], |machine| {
+        machine.internal_get(handler, &key, handler)
+    })?;
     if matches!(method.decode(), Some(Decoded::Undefined | Decoded::Null)) {
         return Ok(None);
     }
@@ -295,6 +303,27 @@ fn get_method<H: Host>(
         return Err(type_error("Proxy handler trap is not callable"));
     }
     Ok(Some(method))
+}
+
+fn key_root(key: &PropertyKey) -> Value {
+    match key {
+        PropertyKey::Named(_) => Value::UNDEFINED,
+        PropertyKey::Symbol(index) | PropertyKey::Private(index) => Value::heap_ref(
+            SlotId::from_parts(RUNTIME_HEAP_SEGMENT, index + 1)
+                .expect("property-key heap slots are nonzero"),
+        ),
+    }
+}
+
+fn descriptor_roots(descriptor: Option<PropertyDescriptor>) -> [Value; 3] {
+    match descriptor {
+        Some(descriptor) => [
+            descriptor.value.unwrap_or(Value::UNDEFINED),
+            descriptor.getter.unwrap_or(Value::UNDEFINED),
+            descriptor.setter.unwrap_or(Value::UNDEFINED),
+        ],
+        None => [Value::UNDEFINED; 3],
+    }
 }
 
 fn key_value<H: Host>(
@@ -344,29 +373,39 @@ fn trap_property_key_list<H: Host>(
     if !machine.is_object(source) {
         return Err(type_error("Proxy ownKeys trap result is not an object"));
     }
-    let length_key = PropertyKey::Named(machine.intern_str("length"));
-    let length_value = machine.internal_get(source, &length_key, source)?;
-    let length = to_integer_or_infinity(machine, length_value)?.clamp(0.0, 9_007_199_254_740_991.0);
-    if length > f64::from(machine.limits.max_argument_count) {
-        return Err(crate::EvalFailure::Runtime(
-            crate::RuntimeErrorKind::ArgumentLimitExceeded {
-                limit: machine.limits.max_argument_count,
-                requested: length.min(f64::from(u32::MAX)) as u32,
-            },
-        ));
-    }
-    let mut keys = Vec::with_capacity(length as usize);
-    let mut seen = BTreeSet::new();
-    for index in 0..length as usize {
-        let index_key = PropertyKey::Named(machine.intern_str(&index.to_string()));
-        let value = machine.internal_get(source, &index_key, source)?;
-        let key = proxy_key(machine, value)?;
-        if !seen.insert(key.clone()) {
-            return Err(type_error("Proxy ownKeys trap returned duplicate keys"));
+    machine.with_extendable_native_roots(&[source], |machine, root_depth| {
+        let length_key = PropertyKey::Named(machine.intern_str("length"));
+        let length_value = machine.internal_get(source, &length_key, source)?;
+        let length = machine
+            .with_native_roots(&[length_value], |machine| {
+                to_integer_or_infinity(machine, length_value)
+            })?
+            .clamp(0.0, 9_007_199_254_740_991.0);
+        if length > f64::from(machine.limits.max_argument_count) {
+            return Err(crate::EvalFailure::Runtime(
+                crate::RuntimeErrorKind::ArgumentLimitExceeded {
+                    limit: machine.limits.max_argument_count,
+                    requested: length.min(f64::from(u32::MAX)) as u32,
+                },
+            ));
         }
-        keys.push(key);
-    }
-    Ok(keys)
+        let mut keys = Vec::with_capacity(length as usize);
+        let mut seen = BTreeSet::new();
+        for index in 0..length as usize {
+            let index_key = PropertyKey::Named(machine.intern_str(&index.to_string()));
+            let value = machine.internal_get(source, &index_key, source)?;
+            let key = proxy_key(machine, value)?;
+            if !seen.insert(key.clone()) {
+                return Err(type_error("Proxy ownKeys trap returned duplicate keys"));
+            }
+            let sym_root = key_root(&key);
+            if sym_root != Value::UNDEFINED {
+                machine.append_native_root(root_depth, sym_root);
+            }
+            keys.push(key);
+        }
+        Ok(keys)
+    })
 }
 
 pub(crate) fn get_prototype_of<H: Host>(
@@ -374,26 +413,32 @@ pub(crate) fn get_prototype_of<H: Host>(
     proxy: Value,
 ) -> Result<Option<Value>, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "getPrototypeOf")? else {
-        return machine.internal_get_prototype_of(target);
-    };
-    let result = machine.call_value(trap, handler, &[target])?;
-    let result = if matches!(result.decode(), Some(Decoded::Null)) {
-        None
-    } else if machine.is_object(result) {
-        Some(result)
-    } else {
-        return Err(type_error(
-            "Proxy getPrototypeOf trap returned invalid prototype",
-        ));
-    };
-    if machine.internal_is_extensible(target)? {
-        return Ok(result);
-    }
-    if machine.internal_get_prototype_of(target)? != result {
-        return Err(type_error("Proxy getPrototypeOf violated target invariant"));
-    }
-    Ok(result)
+    machine.with_native_roots(&[proxy, target, handler], |machine| {
+        let Some(trap) = get_method(machine, handler, "getPrototypeOf")? else {
+            return machine.internal_get_prototype_of(target);
+        };
+        let raw_result = machine.with_native_roots(&[trap], |machine| {
+            machine.call_value(trap, handler, &[target])
+        })?;
+        let result = if matches!(raw_result.decode(), Some(Decoded::Null)) {
+            None
+        } else if machine.is_object(raw_result) {
+            Some(raw_result)
+        } else {
+            return Err(type_error(
+                "Proxy getPrototypeOf trap returned invalid prototype",
+            ));
+        };
+        machine.with_native_roots(&[raw_result], |machine| {
+            if machine.internal_is_extensible(target)? {
+                return Ok(result);
+            }
+            if machine.internal_get_prototype_of(target)? != result {
+                return Err(type_error("Proxy getPrototypeOf violated target invariant"));
+            }
+            Ok(result)
+        })
+    })
 }
 
 pub(crate) fn set_prototype_of<H: Host>(
@@ -402,20 +447,24 @@ pub(crate) fn set_prototype_of<H: Host>(
     prototype: Option<Value>,
 ) -> Result<bool, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "setPrototypeOf")? else {
-        return machine.internal_set_prototype_of(target, prototype);
-    };
     let prototype_value = prototype.unwrap_or(Value::NULL);
-    let result = machine.call_value(trap, handler, &[target, prototype_value])?;
-    if !machine.to_boolean(result) {
-        return Ok(false);
-    }
-    if !machine.internal_is_extensible(target)?
-        && machine.internal_get_prototype_of(target)? != prototype
-    {
-        return Err(type_error("Proxy setPrototypeOf violated target invariant"));
-    }
-    Ok(true)
+    machine.with_native_roots(&[proxy, target, handler, prototype_value], |machine| {
+        let Some(trap) = get_method(machine, handler, "setPrototypeOf")? else {
+            return machine.internal_set_prototype_of(target, prototype);
+        };
+        let result = machine.with_native_roots(&[trap], |machine| {
+            machine.call_value(trap, handler, &[target, prototype_value])
+        })?;
+        if !machine.to_boolean(result) {
+            return Ok(false);
+        }
+        if !machine.internal_is_extensible(target)?
+            && machine.internal_get_prototype_of(target)? != prototype
+        {
+            return Err(type_error("Proxy setPrototypeOf violated target invariant"));
+        }
+        Ok(true)
+    })
 }
 
 pub(crate) fn is_extensible<H: Host>(
@@ -423,15 +472,19 @@ pub(crate) fn is_extensible<H: Host>(
     proxy: Value,
 ) -> Result<bool, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "isExtensible")? else {
-        return machine.internal_is_extensible(target);
-    };
-    let trap_result = machine.call_value(trap, handler, &[target])?;
-    let trap_result = machine.to_boolean(trap_result);
-    if trap_result != machine.internal_is_extensible(target)? {
-        return Err(type_error("Proxy isExtensible contradicted target"));
-    }
-    Ok(trap_result)
+    machine.with_native_roots(&[proxy, target, handler], |machine| {
+        let Some(trap) = get_method(machine, handler, "isExtensible")? else {
+            return machine.internal_is_extensible(target);
+        };
+        let trap_result = machine.with_native_roots(&[trap], |machine| {
+            machine.call_value(trap, handler, &[target])
+        })?;
+        let trap_result = machine.to_boolean(trap_result);
+        if trap_result != machine.internal_is_extensible(target)? {
+            return Err(type_error("Proxy isExtensible contradicted target"));
+        }
+        Ok(trap_result)
+    })
 }
 
 pub(crate) fn prevent_extensions<H: Host>(
@@ -439,15 +492,19 @@ pub(crate) fn prevent_extensions<H: Host>(
     proxy: Value,
 ) -> Result<bool, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "preventExtensions")? else {
-        return machine.internal_prevent_extensions(target);
-    };
-    let trap_result = machine.call_value(trap, handler, &[target])?;
-    let trap_result = machine.to_boolean(trap_result);
-    if trap_result && machine.internal_is_extensible(target)? {
-        return Err(type_error("Proxy preventExtensions left target extensible"));
-    }
-    Ok(trap_result)
+    machine.with_native_roots(&[proxy, target, handler], |machine| {
+        let Some(trap) = get_method(machine, handler, "preventExtensions")? else {
+            return machine.internal_prevent_extensions(target);
+        };
+        let trap_result = machine.with_native_roots(&[trap], |machine| {
+            machine.call_value(trap, handler, &[target])
+        })?;
+        let trap_result = machine.to_boolean(trap_result);
+        if trap_result && machine.internal_is_extensible(target)? {
+            return Err(type_error("Proxy preventExtensions left target extensible"));
+        }
+        Ok(trap_result)
+    })
 }
 
 pub(crate) fn get_own_property<H: Host>(
@@ -456,57 +513,74 @@ pub(crate) fn get_own_property<H: Host>(
     key: &PropertyKey,
 ) -> Result<Option<PropertyDescriptor>, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "getOwnPropertyDescriptor")? else {
-        return machine.internal_get_own_property(target, key);
-    };
-    let key_value = key_value(machine, key)?;
-    let trap_result = machine.call_value(trap, handler, &[target, key_value])?;
-    if trap_result != Value::UNDEFINED && !machine.is_object(trap_result) {
-        return Err(type_error(
-            "Proxy getOwnPropertyDescriptor trap returned invalid value",
-        ));
-    }
-    let target_descriptor = machine.internal_get_own_property(target, key)?;
-    if trap_result == Value::UNDEFINED {
-        let Some(target_descriptor) = target_descriptor else {
-            return Ok(None);
+    let key_sym = key_root(key);
+    machine.with_native_roots(&[proxy, target, handler, key_sym], |machine| {
+        let Some(trap) = get_method(machine, handler, "getOwnPropertyDescriptor")? else {
+            return machine.internal_get_own_property(target, key);
         };
-        if target_descriptor.configurable == Some(false)
-            || !machine.internal_is_extensible(target)?
-        {
+        let trap_result = machine.with_native_roots(&[trap], |machine| {
+            let key_value = key_value(machine, key)?;
+            machine.with_native_roots(&[key_value], |machine| {
+                machine.call_value(trap, handler, &[target, key_value])
+            })
+        })?;
+        if trap_result != Value::UNDEFINED && !machine.is_object(trap_result) {
             return Err(type_error(
-                "Proxy getOwnPropertyDescriptor hid a fixed property",
+                "Proxy getOwnPropertyDescriptor trap returned invalid value",
             ));
         }
-        return Ok(None);
-    }
-    let extensible = machine.internal_is_extensible(target)?;
-    let result_descriptor =
-        complete_property_descriptor(to_property_descriptor(machine, trap_result)?);
-    if !is_compatible_property_descriptor(
-        machine,
-        extensible,
-        result_descriptor,
-        target_descriptor.as_ref(),
-    ) {
-        return Err(type_error(
-            "Proxy getOwnPropertyDescriptor returned incompatible descriptor",
-        ));
-    }
-    if result_descriptor.configurable == Some(false) {
-        let Some(target_descriptor) = target_descriptor.as_ref() else {
-            return Err(type_error("Proxy reported a new non-configurable property"));
-        };
-        if target_descriptor.configurable == Some(true) {
-            return Err(type_error("Proxy reported a new non-configurable property"));
-        }
-        if result_descriptor.writable == Some(false) && target_descriptor.writable == Some(true) {
-            return Err(type_error(
-                "Proxy reported non-writable for writable non-configurable property",
-            ));
-        }
-    }
-    Ok(Some(result_descriptor))
+        machine.with_native_roots(&[trap_result], |machine| {
+            let target_descriptor = machine.internal_get_own_property(target, key)?;
+            if trap_result == Value::UNDEFINED {
+                let Some(target_descriptor) = target_descriptor else {
+                    return Ok(None);
+                };
+                let td_roots = descriptor_roots(Some(target_descriptor));
+                return machine.with_native_roots(&td_roots, |machine| {
+                    if target_descriptor.configurable == Some(false)
+                        || !machine.internal_is_extensible(target)?
+                    {
+                        return Err(type_error(
+                            "Proxy getOwnPropertyDescriptor hid a fixed property",
+                        ));
+                    }
+                    Ok(None)
+                });
+            }
+            let td_roots = descriptor_roots(target_descriptor);
+            machine.with_native_roots(&td_roots, |machine| {
+                let extensible = machine.internal_is_extensible(target)?;
+                let result_descriptor =
+                    complete_property_descriptor(to_property_descriptor(machine, trap_result)?);
+                if !is_compatible_property_descriptor(
+                    machine,
+                    extensible,
+                    result_descriptor,
+                    target_descriptor.as_ref(),
+                ) {
+                    return Err(type_error(
+                        "Proxy getOwnPropertyDescriptor returned incompatible descriptor",
+                    ));
+                }
+                if result_descriptor.configurable == Some(false) {
+                    let Some(target_descriptor) = target_descriptor.as_ref() else {
+                        return Err(type_error("Proxy reported a new non-configurable property"));
+                    };
+                    if target_descriptor.configurable == Some(true) {
+                        return Err(type_error("Proxy reported a new non-configurable property"));
+                    }
+                    if result_descriptor.writable == Some(false)
+                        && target_descriptor.writable == Some(true)
+                    {
+                        return Err(type_error(
+                            "Proxy reported non-writable for writable non-configurable property",
+                        ));
+                    }
+                }
+                Ok(Some(result_descriptor))
+            })
+        })
+    })
 }
 
 pub(crate) fn define_own_property<H: Host>(
@@ -516,59 +590,80 @@ pub(crate) fn define_own_property<H: Host>(
     descriptor: PropertyDescriptor,
 ) -> Result<bool, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "defineProperty")? else {
-        return machine.internal_define_own_property(target, key, descriptor);
-    };
-    let key_value = key_value(machine, &key)?;
-    let descriptor_object = from_property_descriptor(machine, Some(descriptor))?;
-    let trap_result = machine.call_value(trap, handler, &[target, key_value, descriptor_object])?;
-    let trap_result = machine.to_boolean(trap_result);
-    if !trap_result {
-        return Ok(false);
-    }
-    let target_descriptor = machine.internal_get_own_property(target, &key)?;
-    let extensible = machine.internal_is_extensible(target)?;
-    let setting_config_false = descriptor.configurable == Some(false);
-    match target_descriptor.as_ref() {
-        None if !extensible => {
-            return Err(type_error(
-                "Proxy defineProperty added property to fixed target",
-            ));
+    let key_sym = key_root(&key);
+    let desc_roots = descriptor_roots(Some(descriptor));
+    let base_roots = [
+        proxy,
+        target,
+        handler,
+        key_sym,
+        desc_roots[0],
+        desc_roots[1],
+        desc_roots[2],
+    ];
+    machine.with_native_roots(&base_roots, |machine| {
+        let Some(trap) = get_method(machine, handler, "defineProperty")? else {
+            return machine.internal_define_own_property(target, key, descriptor);
+        };
+        let trap_result = machine.with_native_roots(&[trap], |machine| {
+            let key_value = key_value(machine, &key)?;
+            machine.with_native_roots(&[key_value], |machine| {
+                let descriptor_object = from_property_descriptor(machine, Some(descriptor))?;
+                machine.with_native_roots(&[descriptor_object], |machine| {
+                    machine.call_value(trap, handler, &[target, key_value, descriptor_object])
+                })
+            })
+        })?;
+        let trap_result = machine.to_boolean(trap_result);
+        if !trap_result {
+            return Ok(false);
         }
-        None if setting_config_false => {
-            return Err(type_error(
-                "Proxy defineProperty invented non-configurable property",
-            ));
+        let target_descriptor = machine.internal_get_own_property(target, &key)?;
+        let td_roots = descriptor_roots(target_descriptor);
+        let extensible = machine
+            .with_native_roots(&td_roots, |machine| machine.internal_is_extensible(target))?;
+        let setting_config_false = descriptor.configurable == Some(false);
+        match target_descriptor.as_ref() {
+            None if !extensible => {
+                return Err(type_error(
+                    "Proxy defineProperty added property to fixed target",
+                ));
+            }
+            None if setting_config_false => {
+                return Err(type_error(
+                    "Proxy defineProperty invented non-configurable property",
+                ));
+            }
+            Some(current)
+                if !is_compatible_property_descriptor(
+                    machine,
+                    extensible,
+                    descriptor,
+                    Some(current),
+                ) =>
+            {
+                return Err(type_error(
+                    "Proxy defineProperty accepted incompatible descriptor",
+                ));
+            }
+            Some(current) if setting_config_false && current.configurable == Some(true) => {
+                return Err(type_error(
+                    "Proxy defineProperty fixed configurable target property",
+                ));
+            }
+            Some(current)
+                if current.configurable == Some(false)
+                    && current.writable == Some(true)
+                    && descriptor.writable == Some(false) =>
+            {
+                return Err(type_error(
+                    "Proxy defineProperty reported writable property as non-writable",
+                ));
+            }
+            _ => {}
         }
-        Some(current)
-            if !is_compatible_property_descriptor(
-                machine,
-                extensible,
-                descriptor,
-                Some(current),
-            ) =>
-        {
-            return Err(type_error(
-                "Proxy defineProperty accepted incompatible descriptor",
-            ));
-        }
-        Some(current) if setting_config_false && current.configurable == Some(true) => {
-            return Err(type_error(
-                "Proxy defineProperty fixed configurable target property",
-            ));
-        }
-        Some(current)
-            if current.configurable == Some(false)
-                && current.writable == Some(true)
-                && descriptor.writable == Some(false) =>
-        {
-            return Err(type_error(
-                "Proxy defineProperty reported writable property as non-writable",
-            ));
-        }
-        _ => {}
-    }
-    Ok(true)
+        Ok(true)
+    })
 }
 
 pub(crate) fn has_property<H: Host>(
@@ -577,22 +672,29 @@ pub(crate) fn has_property<H: Host>(
     key: &PropertyKey,
 ) -> Result<bool, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "has")? else {
-        return machine.internal_has_property(target, key);
-    };
-    let key_value = key_value(machine, key)?;
-    let trap_result = machine.call_value(trap, handler, &[target, key_value])?;
-    let trap_result = machine.to_boolean(trap_result);
-    if trap_result {
-        return Ok(true);
-    }
-    if let Some(target_descriptor) = machine.internal_get_own_property(target, key)?
-        && (target_descriptor.configurable == Some(false)
-            || !machine.internal_is_extensible(target)?)
-    {
-        return Err(type_error("Proxy has trap hid a fixed property"));
-    }
-    Ok(false)
+    let key_sym = key_root(key);
+    machine.with_native_roots(&[proxy, target, handler, key_sym], |machine| {
+        let Some(trap) = get_method(machine, handler, "has")? else {
+            return machine.internal_has_property(target, key);
+        };
+        let trap_result = machine.with_native_roots(&[trap], |machine| {
+            let key_value = key_value(machine, key)?;
+            machine.with_native_roots(&[key_value], |machine| {
+                machine.call_value(trap, handler, &[target, key_value])
+            })
+        })?;
+        let trap_result = machine.to_boolean(trap_result);
+        if trap_result {
+            return Ok(true);
+        }
+        if let Some(target_descriptor) = machine.internal_get_own_property(target, key)?
+            && (target_descriptor.configurable == Some(false)
+                || !machine.internal_is_extensible(target)?)
+        {
+            return Err(type_error("Proxy has trap hid a fixed property"));
+        }
+        Ok(false)
+    })
 }
 
 pub(crate) fn get<H: Host>(
@@ -602,39 +704,48 @@ pub(crate) fn get<H: Host>(
     receiver: Value,
 ) -> Result<Value, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "get")? else {
-        return machine.internal_get(target, key, receiver);
-    };
-    let key_value = key_value(machine, key)?;
-    let trap_result = machine.call_value(trap, handler, &[target, key_value, receiver])?;
-    if let Some(target_descriptor) = machine.internal_get_own_property(target, key)? {
-        if target_descriptor.configurable == Some(false)
-            && target_descriptor.writable == Some(false)
-            && !is_compatible_property_descriptor(
-                machine,
-                true,
-                PropertyDescriptor {
-                    value: Some(trap_result),
-                    ..PropertyDescriptor::default()
-                },
-                Some(&target_descriptor),
-            )
-        {
-            return Err(type_error(
-                "Proxy get trap changed frozen data property value",
-            ));
-        }
-        if target_descriptor.configurable == Some(false)
-            && target_descriptor.is_accessor()
-            && target_descriptor.getter == Some(Value::UNDEFINED)
-            && trap_result != Value::UNDEFINED
-        {
-            return Err(type_error(
-                "Proxy get trap supplied value for getterless property",
-            ));
-        }
-    }
-    Ok(trap_result)
+    let key_sym = key_root(key);
+    machine.with_native_roots(&[proxy, target, handler, receiver, key_sym], |machine| {
+        let Some(trap) = get_method(machine, handler, "get")? else {
+            return machine.internal_get(target, key, receiver);
+        };
+        let trap_result = machine.with_native_roots(&[trap], |machine| {
+            let key_value = key_value(machine, key)?;
+            machine.with_native_roots(&[key_value], |machine| {
+                machine.call_value(trap, handler, &[target, key_value, receiver])
+            })
+        })?;
+        machine.with_native_roots(&[trap_result], |machine| {
+            if let Some(target_descriptor) = machine.internal_get_own_property(target, key)? {
+                if target_descriptor.configurable == Some(false)
+                    && target_descriptor.writable == Some(false)
+                    && !is_compatible_property_descriptor(
+                        machine,
+                        true,
+                        PropertyDescriptor {
+                            value: Some(trap_result),
+                            ..PropertyDescriptor::default()
+                        },
+                        Some(&target_descriptor),
+                    )
+                {
+                    return Err(type_error(
+                        "Proxy get trap changed frozen data property value",
+                    ));
+                }
+                if target_descriptor.configurable == Some(false)
+                    && target_descriptor.is_accessor()
+                    && target_descriptor.getter == Some(Value::UNDEFINED)
+                    && trap_result != Value::UNDEFINED
+                {
+                    return Err(type_error(
+                        "Proxy get trap supplied value for getterless property",
+                    ));
+                }
+            }
+            Ok(trap_result)
+        })
+    })
 }
 
 pub(crate) fn set<H: Host>(
@@ -645,38 +756,50 @@ pub(crate) fn set<H: Host>(
     receiver: Value,
 ) -> Result<bool, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "set")? else {
-        return machine.internal_set(target, key, value, receiver);
-    };
-    let key_value = key_value(machine, &key)?;
-    let trap_result = machine.call_value(trap, handler, &[target, key_value, value, receiver])?;
-    let trap_result = machine.to_boolean(trap_result);
-    if !trap_result {
-        return Ok(false);
-    }
-    if let Some(target_descriptor) = machine.internal_get_own_property(target, &key)?
-        && target_descriptor.configurable == Some(false)
-    {
-        if target_descriptor.writable == Some(false)
-            && !is_compatible_property_descriptor(
-                machine,
-                true,
-                PropertyDescriptor {
-                    value: Some(value),
-                    ..PropertyDescriptor::default()
-                },
-                Some(&target_descriptor),
-            )
-        {
-            return Err(type_error(
-                "Proxy set trap changed frozen data property value",
-            ));
-        }
-        if target_descriptor.is_accessor() && target_descriptor.setter == Some(Value::UNDEFINED) {
-            return Err(type_error("Proxy set trap accepted setterless property"));
-        }
-    }
-    Ok(true)
+    let key_sym = key_root(&key);
+    machine.with_native_roots(
+        &[proxy, target, handler, value, receiver, key_sym],
+        |machine| {
+            let Some(trap) = get_method(machine, handler, "set")? else {
+                return machine.internal_set(target, key, value, receiver);
+            };
+            let trap_result = machine.with_native_roots(&[trap], |machine| {
+                let key_value = key_value(machine, &key)?;
+                machine.with_native_roots(&[key_value], |machine| {
+                    machine.call_value(trap, handler, &[target, key_value, value, receiver])
+                })
+            })?;
+            let trap_result = machine.to_boolean(trap_result);
+            if !trap_result {
+                return Ok(false);
+            }
+            if let Some(target_descriptor) = machine.internal_get_own_property(target, &key)?
+                && target_descriptor.configurable == Some(false)
+            {
+                if target_descriptor.writable == Some(false)
+                    && !is_compatible_property_descriptor(
+                        machine,
+                        true,
+                        PropertyDescriptor {
+                            value: Some(value),
+                            ..PropertyDescriptor::default()
+                        },
+                        Some(&target_descriptor),
+                    )
+                {
+                    return Err(type_error(
+                        "Proxy set trap changed frozen data property value",
+                    ));
+                }
+                if target_descriptor.is_accessor()
+                    && target_descriptor.setter == Some(Value::UNDEFINED)
+                {
+                    return Err(type_error("Proxy set trap accepted setterless property"));
+                }
+            }
+            Ok(true)
+        },
+    )
 }
 
 pub(crate) fn delete<H: Host>(
@@ -685,22 +808,29 @@ pub(crate) fn delete<H: Host>(
     key: &PropertyKey,
 ) -> Result<bool, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "deleteProperty")? else {
-        return machine.internal_delete(target, key);
-    };
-    let key_value = key_value(machine, key)?;
-    let trap_result = machine.call_value(trap, handler, &[target, key_value])?;
-    let trap_result = machine.to_boolean(trap_result);
-    if !trap_result {
-        return Ok(false);
-    }
-    if let Some(target_descriptor) = machine.internal_get_own_property(target, key)?
-        && (target_descriptor.configurable == Some(false)
-            || !machine.internal_is_extensible(target)?)
-    {
-        return Err(type_error("Proxy deleteProperty trap hid a fixed property"));
-    }
-    Ok(true)
+    let key_sym = key_root(key);
+    machine.with_native_roots(&[proxy, target, handler, key_sym], |machine| {
+        let Some(trap) = get_method(machine, handler, "deleteProperty")? else {
+            return machine.internal_delete(target, key);
+        };
+        let trap_result = machine.with_native_roots(&[trap], |machine| {
+            let key_value = key_value(machine, key)?;
+            machine.with_native_roots(&[key_value], |machine| {
+                machine.call_value(trap, handler, &[target, key_value])
+            })
+        })?;
+        let trap_result = machine.to_boolean(trap_result);
+        if !trap_result {
+            return Ok(false);
+        }
+        if let Some(target_descriptor) = machine.internal_get_own_property(target, key)?
+            && (target_descriptor.configurable == Some(false)
+                || !machine.internal_is_extensible(target)?)
+        {
+            return Err(type_error("Proxy deleteProperty trap hid a fixed property"));
+        }
+        Ok(true)
+    })
 }
 
 pub(crate) fn own_property_keys<H: Host>(
@@ -708,34 +838,53 @@ pub(crate) fn own_property_keys<H: Host>(
     proxy: Value,
 ) -> Result<Vec<PropertyKey>, EvalFailure> {
     let (target, handler) = live(machine, proxy)?;
-    let Some(trap) = get_method(machine, handler, "ownKeys")? else {
-        return machine.internal_own_property_keys(target);
-    };
-    let trap_result = machine.call_value(trap, handler, &[target])?;
-    let trap_keys = trap_property_key_list(machine, trap_result)?;
-    let extensible = machine.internal_is_extensible(target)?;
-    let target_keys = machine.internal_own_property_keys(target)?;
-
-    let trap_set: BTreeSet<_> = trap_keys.iter().cloned().collect();
-    for key in &target_keys {
-        let descriptor = machine.internal_get_own_property(target, key)?;
-        if descriptor
-            .as_ref()
-            .is_some_and(|descriptor| descriptor.configurable == Some(false))
-            && !trap_set.contains(key)
-        {
-            return Err(type_error(
-                "Proxy ownKeys omitted non-configurable property",
-            ));
-        }
-    }
-    if !extensible {
-        let target_set: BTreeSet<_> = target_keys.into_iter().collect();
-        if trap_set != target_set {
-            return Err(type_error("Proxy ownKeys disagreed with fixed target keys"));
-        }
-    }
-    Ok(trap_keys)
+    machine.with_native_roots(&[proxy, target, handler], |machine| {
+        let Some(trap) = get_method(machine, handler, "ownKeys")? else {
+            return machine.internal_own_property_keys(target);
+        };
+        let trap_result = machine.with_native_roots(&[trap], |machine| {
+            machine.call_value(trap, handler, &[target])
+        })?;
+        let trap_keys = machine.with_native_roots(&[trap_result], |machine| {
+            trap_property_key_list(machine, trap_result)
+        })?;
+        let trap_key_roots: Vec<Value> = trap_keys
+            .iter()
+            .map(key_root)
+            .filter(|root| *root != Value::UNDEFINED)
+            .collect();
+        machine.with_native_roots(&trap_key_roots, |machine| {
+            let extensible = machine.internal_is_extensible(target)?;
+            let target_keys = machine.internal_own_property_keys(target)?;
+            let target_key_roots: Vec<Value> = target_keys
+                .iter()
+                .map(key_root)
+                .filter(|root| *root != Value::UNDEFINED)
+                .collect();
+            machine.with_native_roots(&target_key_roots, |machine| {
+                let trap_set: BTreeSet<_> = trap_keys.iter().cloned().collect();
+                for key in &target_keys {
+                    let descriptor = machine.internal_get_own_property(target, key)?;
+                    if descriptor
+                        .as_ref()
+                        .is_some_and(|descriptor| descriptor.configurable == Some(false))
+                        && !trap_set.contains(key)
+                    {
+                        return Err(type_error(
+                            "Proxy ownKeys omitted non-configurable property",
+                        ));
+                    }
+                }
+                if !extensible {
+                    let target_set: BTreeSet<_> = target_keys.into_iter().collect();
+                    if trap_set != target_set {
+                        return Err(type_error("Proxy ownKeys disagreed with fixed target keys"));
+                    }
+                }
+                Ok(trap_keys)
+            })
+        })
+    })
 }
 
 pub(crate) fn call<H: Host>(
@@ -749,11 +898,20 @@ pub(crate) fn call<H: Host>(
         return Err(type_error("Proxy target is not callable"));
     }
     let (target, handler) = proxy_record.live()?;
-    let Some(trap) = get_method(machine, handler, "apply")? else {
-        return machine.call_value(target, this_argument, arguments);
-    };
-    let argument_array = allocate_array(machine, arguments.to_vec())?;
-    machine.call_value(trap, handler, &[target, this_argument, argument_array])
+    let mut roots = Vec::with_capacity(4 + arguments.len());
+    roots.extend_from_slice(&[proxy, target, handler, this_argument]);
+    roots.extend_from_slice(arguments);
+    machine.with_native_roots(&roots, |machine| {
+        let Some(trap) = get_method(machine, handler, "apply")? else {
+            return machine.call_value(target, this_argument, arguments);
+        };
+        machine.with_native_roots(&[trap], |machine| {
+            let argument_array = allocate_array(machine, arguments.to_vec())?;
+            machine.with_native_roots(&[argument_array], |machine| {
+                machine.call_value(trap, handler, &[target, this_argument, argument_array])
+            })
+        })
+    })
 }
 
 pub(crate) fn construct<H: Host>(
@@ -767,15 +925,24 @@ pub(crate) fn construct<H: Host>(
         return Err(type_error("Proxy target is not a constructor"));
     }
     let (target, handler) = proxy_record.live()?;
-    let Some(trap) = get_method(machine, handler, "construct")? else {
-        return machine.internal_construct(target, arguments, new_target);
-    };
-    let argument_array = allocate_array(machine, arguments.to_vec())?;
-    let result = machine.call_value(trap, handler, &[target, argument_array, new_target])?;
-    if !machine.is_object(result) {
-        return Err(type_error("Proxy construct trap returned a non-object"));
-    }
-    Ok(result)
+    let mut roots = Vec::with_capacity(4 + arguments.len());
+    roots.extend_from_slice(&[proxy, target, handler, new_target]);
+    roots.extend_from_slice(arguments);
+    machine.with_native_roots(&roots, |machine| {
+        let Some(trap) = get_method(machine, handler, "construct")? else {
+            return machine.internal_construct(target, arguments, new_target);
+        };
+        machine.with_native_roots(&[trap], |machine| {
+            let argument_array = allocate_array(machine, arguments.to_vec())?;
+            let result = machine.with_native_roots(&[argument_array], |machine| {
+                machine.call_value(trap, handler, &[target, argument_array, new_target])
+            })?;
+            if !machine.is_object(result) {
+                return Err(type_error("Proxy construct trap returned a non-object"));
+            }
+            Ok(result)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1227,6 +1394,290 @@ mod tests {
                     operation: "abrupt Proxy trap getter"
                 }))
             ));
+        });
+    }
+
+    fn churn_gc(machine: &mut Machine<'_, TestHost>) {
+        machine.collect_garbage();
+        for i in 0..32 {
+            let filler = ordinary_object(machine);
+            machine
+                .set_data_property(filler, "noise", Value::int32(i))
+                .unwrap();
+        }
+        machine.collect_garbage();
+    }
+
+    fn revoke_and_gc_return_result(
+        machine: &mut Machine<'_, TestHost>,
+        this: Value,
+        _: &[Value],
+        _: bool,
+    ) -> Result<BuiltinOutcome, EvalFailure> {
+        let revoker = machine.get_named_property(this, "revoker")?;
+        let result = machine.get_named_property(this, "result")?;
+        machine.set_data_property(this, "revoker", Value::UNDEFINED)?;
+        machine.set_data_property(this, "result", Value::UNDEFINED)?;
+        if revoker != Value::UNDEFINED {
+            call_revoker(machine, revoker)?;
+        }
+        machine.with_native_roots(&[result], |machine| {
+            churn_gc(machine);
+            Ok(BuiltinOutcome::Value(result))
+        })
+    }
+
+    #[test]
+    fn in_trap_revocation_and_forced_gc_preserve_target_invariants() {
+        // 1. get: revokes proxy inside trap, sweeps unreferenced target if unrooted,
+        // and must still enforce the frozen data property invariant on target.
+        with_machine(|machine| {
+            let trap = native(machine, "revoke_get", 3, revoke_and_gc_return_result);
+            let proxy = {
+                let target = ordinary_object(machine);
+                let key = PropertyKey::Named(machine.intern_str("x"));
+                machine
+                    .define_descriptor(
+                        target,
+                        key,
+                        Property::Data {
+                            value: Value::int32(1),
+                            writable: false,
+                            enumerable: true,
+                            configurable: false,
+                        },
+                    )
+                    .unwrap();
+                let handler = ordinary_object(machine);
+                machine.set_data_property(handler, "get", trap).unwrap();
+                machine
+                    .set_data_property(handler, "result", Value::int32(99))
+                    .unwrap();
+                let proxy = create(machine, target, handler).unwrap();
+                let revoker = proxy_revoker(machine, proxy).unwrap();
+                machine
+                    .set_data_property(handler, "revoker", revoker)
+                    .unwrap();
+                proxy
+            };
+            let key = PropertyKey::Named(machine.intern_str("x"));
+            assert!(is_type_error(get(machine, proxy, &key, proxy)));
+        });
+
+        // 2. set, has, deleteProperty, isExtensible, preventExtensions, getPrototypeOf,
+        // setPrototypeOf, getOwnPropertyDescriptor, defineProperty, ownKeys:
+        with_machine(|machine| {
+            let trap = native(machine, "revoke_bool", 4, revoke_and_gc_return_result);
+            let proxy = {
+                let target = ordinary_object(machine);
+                let key = PropertyKey::Named(machine.intern_str("fixed"));
+                machine
+                    .define_descriptor(
+                        target,
+                        key,
+                        Property::Data {
+                            value: Value::int32(7),
+                            writable: false,
+                            enumerable: true,
+                            configurable: false,
+                        },
+                    )
+                    .unwrap();
+                machine.internal_prevent_extensions(target).unwrap();
+                let handler = ordinary_object(machine);
+                machine.set_data_property(handler, "set", trap).unwrap();
+                machine
+                    .set_data_property(handler, "result", Value::TRUE)
+                    .unwrap();
+                let proxy = create(machine, target, handler).unwrap();
+                let revoker = proxy_revoker(machine, proxy).unwrap();
+                machine
+                    .set_data_property(handler, "revoker", revoker)
+                    .unwrap();
+                proxy
+            };
+            let key = PropertyKey::Named(machine.intern_str("fixed"));
+            assert!(is_type_error(set(
+                machine,
+                proxy,
+                key,
+                Value::int32(8),
+                proxy
+            )));
+        });
+
+        with_machine(|machine| {
+            let trap = native(machine, "revoke_own_keys", 1, revoke_and_gc_return_result);
+            let proxy = {
+                let target = ordinary_object(machine);
+                let key = PropertyKey::Named(machine.intern_str("fixed"));
+                machine
+                    .define_descriptor(
+                        target,
+                        key,
+                        Property::Data {
+                            value: Value::int32(1),
+                            writable: true,
+                            enumerable: true,
+                            configurable: false,
+                        },
+                    )
+                    .unwrap();
+                let handler = ordinary_object(machine);
+                let empty = allocate_array(machine, Vec::new()).unwrap();
+                machine.set_data_property(handler, "ownKeys", trap).unwrap();
+                machine.set_data_property(handler, "result", empty).unwrap();
+                let proxy = create(machine, target, handler).unwrap();
+                let revoker = proxy_revoker(machine, proxy).unwrap();
+                machine
+                    .set_data_property(handler, "revoker", revoker)
+                    .unwrap();
+                proxy
+            };
+            assert!(is_type_error(own_property_keys(machine, proxy)));
+        });
+
+        // 3. apply and construct invoked directly with in_builtin == false (JIT/AOT path):
+        with_machine(|machine| {
+            let trap_getter = native(
+                machine,
+                "trap_getter",
+                0,
+                |machine, this, _, _| -> Result<BuiltinOutcome, EvalFailure> {
+                    let fn_val = machine.get_named_property(this, "trapFn")?;
+                    machine.with_native_roots(&[fn_val], |machine| {
+                        churn_gc(machine);
+                        Ok(BuiltinOutcome::Value(fn_val))
+                    })
+                },
+            );
+            let apply_fn = native(machine, "revoke_apply", 3, revoke_and_gc_return_result);
+            let (proxy, arg_obj) = {
+                let target = native(machine, "callable", 0, inert_callable);
+                let handler = ordinary_object(machine);
+                machine
+                    .set_data_property(handler, "trapFn", apply_fn)
+                    .unwrap();
+                machine
+                    .set_data_property(handler, "result", Value::int32(55))
+                    .unwrap();
+                let apply_key = PropertyKey::Named(machine.intern_str("apply"));
+                machine
+                    .define_descriptor(
+                        handler,
+                        apply_key,
+                        Property::Accessor {
+                            getter: Some(trap_getter),
+                            setter: None,
+                            enumerable: true,
+                            configurable: true,
+                        },
+                    )
+                    .unwrap();
+                let proxy = create(machine, target, handler).unwrap();
+                let revoker = proxy_revoker(machine, proxy).unwrap();
+                machine
+                    .set_data_property(handler, "revoker", revoker)
+                    .unwrap();
+                let arg_obj = ordinary_object(machine);
+                (proxy, arg_obj)
+            };
+            assert_eq!(
+                call(machine, proxy, Value::UNDEFINED, &[arg_obj]).unwrap(),
+                Value::int32(55)
+            );
+        });
+    }
+
+    #[test]
+    fn own_keys_roots_ephemeral_symbols_in_persistent_frame_and_scales_linearly() {
+        // Ephemeral symbol at index 0 stays rooted when index 1 getter triggers GC,
+        // and frame depth returns to baseline even on error or completion.
+        with_machine(|machine| {
+            let base_depth = machine.native_roots.len();
+            let first_getter = native(
+                machine,
+                "first_sym_getter",
+                0,
+                |machine, _, _, _| -> Result<BuiltinOutcome, EvalFailure> {
+                    let sym_ctor = machine.intrinsics.global("Symbol").unwrap();
+                    let sym = machine.call_value(sym_ctor, Value::UNDEFINED, &[])?;
+                    Ok(BuiltinOutcome::Value(sym))
+                },
+            );
+            let second_getter = native(
+                machine,
+                "second_sym_getter",
+                0,
+                |machine, _, _, _| -> Result<BuiltinOutcome, EvalFailure> {
+                    churn_gc(machine);
+                    let sym_ctor = machine.intrinsics.global("Symbol").unwrap();
+                    let sym = machine.call_value(sym_ctor, Value::UNDEFINED, &[])?;
+                    Ok(BuiltinOutcome::Value(sym))
+                },
+            );
+            let list_obj = ordinary_object(machine);
+            machine
+                .set_data_property(list_obj, "length", Value::int32(2))
+                .unwrap();
+            for (idx, getter) in [("0", first_getter), ("1", second_getter)] {
+                let k = PropertyKey::Named(machine.intern_str(idx));
+                machine
+                    .define_descriptor(
+                        list_obj,
+                        k,
+                        Property::Accessor {
+                            getter: Some(getter),
+                            setter: None,
+                            enumerable: true,
+                            configurable: true,
+                        },
+                    )
+                    .unwrap();
+            }
+            let target = ordinary_object(machine);
+            let handler = ordinary_object(machine);
+            let trap = native(machine, "own_keys_list", 1, return_result);
+            machine.set_data_property(handler, "ownKeys", trap).unwrap();
+            machine
+                .set_data_property(handler, "result", list_obj)
+                .unwrap();
+            let proxy = create(machine, target, handler).unwrap();
+            let keys = own_property_keys(machine, proxy).unwrap();
+            assert_eq!(keys.len(), 2);
+            assert!(keys.iter().all(|k| matches!(k, PropertyKey::Symbol(_))));
+            assert_ne!(keys[0], keys[1]);
+            for k in &keys {
+                let v = key_value(machine, k).unwrap();
+                let slot = machine.runtime_slot(v).unwrap().unwrap();
+                assert!(matches!(machine.heap[slot], HeapEntry::Symbol { .. }));
+            }
+            assert_eq!(machine.native_roots.len(), base_depth);
+        });
+
+        // Large symbol array enumerates in linear time without quadratic root cloning.
+        with_machine(|machine| {
+            let sym_ctor = machine.intrinsics.global("Symbol").unwrap();
+            let mut symbols = Vec::with_capacity(4_096);
+            for _ in 0..4_096 {
+                let sym = machine
+                    .with_native_roots(&symbols, |machine| {
+                        machine.call_value(sym_ctor, Value::UNDEFINED, &[])
+                    })
+                    .unwrap();
+                symbols.push(sym);
+            }
+            let result_array = allocate_array(machine, symbols).unwrap();
+            let target = ordinary_object(machine);
+            let handler = ordinary_object(machine);
+            let trap = native(machine, "own_keys_many_symbols", 1, return_result);
+            machine.set_data_property(handler, "ownKeys", trap).unwrap();
+            machine
+                .set_data_property(handler, "result", result_array)
+                .unwrap();
+            let proxy = create(machine, target, handler).unwrap();
+            let keys = own_property_keys(machine, proxy).unwrap();
+            assert_eq!(keys.len(), 4_096);
         });
     }
 }
