@@ -156,3 +156,121 @@ process.stdout.write(utc.toISOString() + "\n")
     '2024-01-01T05:00:00.000Z\n2024-01-01T05:00:00.000Z\n2024-01-01T00:00:00.000Z\n',
     'EST5',
 )
+
+compare(
+    '#336 revocable Proxy traps and JSON callbacks keep temporaries rooted under GC churn',
+    String.raw`function churn() {
+    const bag = []
+    for (let i = 0; i < 2048; i++) {
+        bag.push({ idx: i, text: "pad-" + i })
+    }
+    return bag.length
+}
+
+function assertTypeError(fn) {
+    try {
+        fn()
+        return "ok"
+    } catch (err) {
+        return err instanceof TypeError ? "TypeError" : err.name
+    }
+}
+
+const outcomes = []
+{
+    let rev = null
+    const makeFrozen = () => {
+        const target = {}
+        Object.defineProperty(target, "fixed", {
+            value: 1,
+            writable: false,
+            enumerable: true,
+            configurable: false,
+        })
+        Object.preventExtensions(target)
+        return target
+    }
+    {
+        const r = Proxy.revocable(makeFrozen(), {
+            get() {
+                const fn = rev
+                rev = null
+                fn()
+                churn()
+                return 2
+            },
+        })
+        rev = r.revoke
+        outcomes.push(assertTypeError(() => r.proxy.fixed))
+    }
+    {
+        const r = Proxy.revocable(makeFrozen(), {
+            ownKeys() {
+                const fn = rev
+                rev = null
+                fn()
+                churn()
+                return []
+            },
+        })
+        rev = r.revoke
+        outcomes.push(assertTypeError(() => Reflect.ownKeys(r.proxy)))
+    }
+    {
+        const r = Proxy.revocable(function () { return 1 }, {
+            apply(_t, _thisArg, args) {
+                const fn = rev
+                rev = null
+                fn()
+                churn()
+                return args[0].v
+            },
+        })
+        rev = r.revoke
+        const fnProxy = r.proxy
+        outcomes.push(String(fnProxy({ v: 42 })))
+    }
+}
+
+const holder = {}
+Object.defineProperty(holder, "a", {
+    enumerable: true,
+    get() {
+        const ephemeral = {}
+        Object.defineProperty(ephemeral, "toJSON", {
+            get() {
+                churn()
+                return () => {
+                    churn()
+                    return { x: 3, y: 4 }
+                }
+            },
+        })
+        return ephemeral
+    },
+})
+const serialized = JSON.stringify(holder, function (k, v) {
+    if (k === "") delete this[""]
+    churn()
+    return v
+})
+
+const parsed = JSON.parse('{"a":1,"b":"orig"}', function (k, v) {
+    if (k === "a") {
+        Object.defineProperty(this, "b", {
+            enumerable: true,
+            configurable: true,
+            get() {
+                return { left: 8, right: 9 }
+            },
+        })
+    }
+    churn()
+    return v
+})
+process.stdout.write(outcomes.join(",") + "\n")
+process.stdout.write(serialized + "\n")
+process.stdout.write(parsed.b.left + "," + parsed.b.right + "\n")
+`,
+    'TypeError,TypeError,42\n{"a":{"x":3,"y":4}}\n8,9\n',
+)

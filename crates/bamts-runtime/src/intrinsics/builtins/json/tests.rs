@@ -1180,3 +1180,185 @@ fn an_indented_value_is_written_as_before() {
         "{\n--\"a\": [\n----1,\n----[],\n----{},\n----[\n------{\n--------\"b\": null\n------}\n----],\n----\"x\"\n--],\n--\"c\": {},\n--\"d\": {\n----\"e\": [\n------true\n----]\n--}\n}"
     );
 }
+
+fn force_gc_and_churn(machine: &mut Machine<'_, TestHost>) {
+    machine.collect_garbage();
+    for idx in 0..24 {
+        let _ = allocate_string(machine, EcmaString::encode(&format!("churn_{idx}"))).unwrap();
+        let obj = ordinary_object(machine);
+        define_own(machine, obj, "pad", Value::int32(idx));
+    }
+    machine.collect_garbage();
+}
+
+#[test]
+fn parse_reviver_roots_ephemeral_containers_and_parse_nodes_across_forced_gc() {
+    test_machine!(program, host, machine);
+    let source = text(&mut machine, r#"{"a":1,"b":"orig"}"#);
+    let getter = native(
+        &mut machine,
+        "ephemeralGetter",
+        0,
+        |machine, _, _, _| -> Result<BuiltinOutcome, EvalFailure> {
+            let fresh = ordinary_object(machine);
+            define_own(machine, fresh, "x", Value::int32(10));
+            define_own(machine, fresh, "y", Value::int32(20));
+            Ok(BuiltinOutcome::Value(fresh))
+        },
+    );
+    let json_ns = global(&mut machine, "JSON");
+    machine
+        .set_data_property(json_ns, "__ephemeralGetter", getter)
+        .unwrap();
+    let reviver = native(
+        &mut machine,
+        "gcReviver",
+        3,
+        |machine, this, args, _| -> Result<BuiltinOutcome, EvalFailure> {
+            let key = machine
+                .string_value(args[0])
+                .expect("key string")
+                .to_utf8_lossy();
+            let value = args[1];
+            let context = args[2];
+            if key == "a" {
+                let json_ns = global(machine, "JSON");
+                let getter = machine
+                    .get_named_property(json_ns, "__ephemeralGetter")
+                    .unwrap();
+                let b_key = PropertyKey::Named(machine.intern_str("b"));
+                machine.define_descriptor(
+                    this,
+                    b_key,
+                    Property::Accessor {
+                        getter: Some(getter),
+                        setter: None,
+                        enumerable: true,
+                        configurable: true,
+                    },
+                )?;
+            }
+            if key == "x" || key == "y" {
+                let src = machine.get_named_property(context, "source")?;
+                assert_eq!(
+                    src,
+                    Value::UNDEFINED,
+                    "mutated descendant must not alias recycled parse-node source"
+                );
+            }
+            machine.with_native_roots(&[value], |machine| {
+                force_gc_and_churn(machine);
+                Ok(BuiltinOutcome::Value(value))
+            })
+        },
+    );
+    let parsed =
+        json_parse(&mut machine, &[source, reviver]).expect("parse with forced GC succeeds");
+    let b = machine.get_named_property(parsed, "b").unwrap();
+    assert_eq!(
+        machine.get_named_property(b, "x").unwrap(),
+        Value::int32(10)
+    );
+    assert_eq!(
+        machine.get_named_property(b, "y").unwrap(),
+        Value::int32(20)
+    );
+}
+
+#[test]
+fn stringify_roots_ephemeral_getter_values_to_json_and_containers_across_forced_gc() {
+    test_machine!(program, host, machine);
+    let to_json_fn = native(
+        &mut machine,
+        "toJSON",
+        1,
+        |machine, _, _, _| -> Result<BuiltinOutcome, EvalFailure> {
+            force_gc_and_churn(machine);
+            let inner = ordinary_object(machine);
+            define_own(machine, inner, "first", Value::int32(7));
+            define_own(machine, inner, "second", Value::int32(9));
+            Ok(BuiltinOutcome::Value(inner))
+        },
+    );
+    let json_ns = global(&mut machine, "JSON");
+    machine
+        .set_data_property(json_ns, "__toJsonFn", to_json_fn)
+        .unwrap();
+    let to_json_getter = native(
+        &mut machine,
+        "getToJSON",
+        0,
+        |machine, _, _, _| -> Result<BuiltinOutcome, EvalFailure> {
+            let json_ns = global(machine, "JSON");
+            let fn_val = machine.get_named_property(json_ns, "__toJsonFn")?;
+            machine.with_native_roots(&[fn_val], |machine| {
+                force_gc_and_churn(machine);
+                Ok(BuiltinOutcome::Value(fn_val))
+            })
+        },
+    );
+    machine
+        .set_data_property(json_ns, "__toJsonGetter", to_json_getter)
+        .unwrap();
+    let item_getter = native(
+        &mut machine,
+        "getItem",
+        0,
+        |machine, _, _, _| -> Result<BuiltinOutcome, EvalFailure> {
+            let ephemeral = ordinary_object(machine);
+            let json_ns = global(machine, "JSON");
+            let getter = machine.get_named_property(json_ns, "__toJsonGetter")?;
+            let tj_key = PropertyKey::Named(machine.intern_str("toJSON"));
+            machine.define_descriptor(
+                ephemeral,
+                tj_key,
+                Property::Accessor {
+                    getter: Some(getter),
+                    setter: None,
+                    enumerable: false,
+                    configurable: true,
+                },
+            )?;
+            Ok(BuiltinOutcome::Value(ephemeral))
+        },
+    );
+    let root = ordinary_object(&mut machine);
+    let a_key = PropertyKey::Named(machine.intern_str("a"));
+    machine
+        .define_descriptor(
+            root,
+            a_key,
+            Property::Accessor {
+                getter: Some(item_getter),
+                setter: None,
+                enumerable: true,
+                configurable: true,
+            },
+        )
+        .unwrap();
+    let replacer = native(
+        &mut machine,
+        "gcReplacer",
+        2,
+        |machine, this, args, _| -> Result<BuiltinOutcome, EvalFailure> {
+            let key = machine
+                .string_value(args[0])
+                .expect("key string")
+                .to_utf8_lossy();
+            let val = args[1];
+            if key.is_empty() {
+                let empty_key = PropertyKey::Named(machine.intern_str(""));
+                machine.internal_delete(this, &empty_key)?;
+            }
+            machine.with_native_roots(&[val], |machine| {
+                force_gc_and_churn(machine);
+                Ok(BuiltinOutcome::Value(val))
+            })
+        },
+    );
+    let out = json_stringify(&mut machine, &[root, replacer]).expect("stringify under GC succeeds");
+    assert_eq!(
+        machine.string_value(out).expect("string").to_utf8_lossy(),
+        r#"{"a":{"first":7,"second":9}}"#
+    );
+}
