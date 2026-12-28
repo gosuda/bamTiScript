@@ -9,6 +9,15 @@ version has shipped, and no tag or stable package exists while any gate in
 
 ### Changed
 
+- `Array.prototype` search, join, slice, copy, fill, reverse, and sort methods
+  now take direct slice fast paths when the receiver's `ArrayElementKind` is
+  `Int32` or `Number`, preserving cooperative fuel, cancellation, and coercion
+  ordering while falling back whenever user conversions mutate the receiver.
+  Array-producing and full-overwrite builtins (`slice`, `splice`, `map`,
+  `toReversed`, `toSorted`, `toSpliced`, `with`, `sort`, full-range `fill`,
+  `Array.of`, `Array.from`, and `Array.fromAsync`) recompute the resulting
+  element kind so dense numeric outputs stay eligible for speculative numeric
+  indexing under `--jit`.
 - Directory recount reruns every baseline PASS row under the selected case
   directory, without a sample limit. Family recount keeps its passing guard
   sample. Run `just recount '' CATALOG RUNNER '' DIRECTORY`; an empty

@@ -274,3 +274,99 @@ process.stdout.write(parsed.b.left + "," + parsed.b.right + "\n")
 `,
     'TypeError,TypeError,42\n{"a":{"x":3,"y":4}}\n8,9\n',
 )
+
+compare(
+    'packed numeric array builtins preserve element kinds and edge semantics across tiers',
+    String.raw`const ints = [10, 2, -2147483648, 0, 2147483647, 2]
+process.stdout.write([
+    ints.indexOf(-0),
+    ints.lastIndexOf(2),
+    ints.indexOf(1.5),
+    ints.indexOf(NaN),
+    ints.includes(-0),
+    ints.includes(NaN),
+    ints.at(-2),
+    ints.toReversed().join("|"),
+    ints.toSorted().join("|"),
+    ints.toSpliced(1, 2, 99).join("|"),
+    ints.with(2, 77).join("|"),
+    ints.slice(4, 1).length,
+].join(" ") + "\n")
+
+const floats = [1.5, -0, NaN, 0, -Infinity, 1e21]
+const sortedZeros = [-0, 0].toSorted()
+const inPlaceZeros = [0, -0]
+inPlaceZeros.sort()
+process.stdout.write([
+    floats.indexOf(0),
+    floats.lastIndexOf(0),
+    floats.indexOf(NaN),
+    floats.includes(NaN),
+    floats.join(","),
+    Object.is(sortedZeros[0], -0),
+    Object.is(sortedZeros[1], 0),
+    Object.is(inPlaceZeros[0], 0),
+    Object.is(inPlaceZeros[1], -0),
+].join(" ") + "\n")
+
+const firstElem = Math.min(1, 2) > 0 ? 1 : "seed"
+const mutSearch = [firstElem, 2, 3, 4]
+const mutFrom = JSON.parse("{}")
+mutFrom.valueOf = function () {
+    mutSearch[2] = "tail"
+    return 0
+}
+const mutIdx = mutSearch.indexOf("tail", mutFrom)
+
+const shrinkSearch = [10, 20, 30]
+const shrinkFrom = JSON.parse("{}")
+shrinkFrom.valueOf = function () {
+    shrinkSearch.length = 1
+    return 0
+}
+const shrinkIdx = shrinkSearch.indexOf(30, shrinkFrom)
+
+const cyclic = JSON.parse("[]")
+cyclic.push({
+    toString() {
+        cyclic.fill(7)
+        return cyclic.join("+")
+    },
+})
+const cyclicOut = cyclic.join(":")
+
+let protoSetterHits = 0
+Object.defineProperty(Array.prototype, "1", {
+    configurable: true,
+    set() {
+        protoSetterHits += 1
+    },
+})
+const sparseFill = new Array(3)
+sparseFill.fill(5)
+const packedFill = [1, 2, 3]
+packedFill.fill(9)
+Reflect.deleteProperty(Array.prototype, "1")
+
+function sumBuiltinArrays(seed) {
+    const filled = new Array(16).fill(seed)
+    const mapped = filled.map((v, i) => v + i)
+    const sliced = mapped.slice(2, 14)
+    const reversed = sliced.toReversed()
+    const sorted = reversed.toSorted((a, b) => a - b)
+    const tweaked = sorted.with(0, 100)
+    const fromOf = Array.of(tweaked[0], tweaked[1], tweaked[2], tweaked[11])
+    let acc = 0
+    for (let i = 0; i < fromOf.length; i++) {
+        acc += fromOf[i]
+    }
+    return acc
+}
+let total = 0
+for (let step = 0; step < 120; step++) {
+    total += sumBuiltinArrays(1)
+}
+process.stdout.write([mutIdx, shrinkIdx, cyclicOut, protoSetterHits, packedFill[1], total].join(" ") + "\n")
+`,
+    '3 5 -1 -1 true false 2147483647 2|2147483647|0|-2147483648|2|10 -2147483648|0|10|2|2|2147483647 10|99|0|2147483647|2 10|2|77|0|2147483647|2 0\n1 3 -1 true 1.5,0,NaN,0,-Infinity,1e+21 true true true true\n2 -1  1 9 14760\n',
+)
