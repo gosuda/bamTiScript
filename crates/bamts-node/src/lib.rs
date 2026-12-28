@@ -138,6 +138,10 @@ impl NodeHost {
         self.exit_code
     }
 
+    pub fn clear_exit_code(&mut self) {
+        self.exit_code = None;
+    }
+
     #[must_use]
     pub const fn completion_exit_code(&self, runtime_exit_code: i32) -> i32 {
         match self.exit_code {
@@ -188,6 +192,10 @@ impl Host for NodeHost {
 
     fn set_exit_code(&mut self, exit_code: i32) {
         self.exit_code = Some(exit_code);
+    }
+
+    fn clear_exit_code(&mut self) {
+        self.exit_code = None;
     }
 
     fn argv(&self) -> &[String] {
@@ -800,6 +808,10 @@ mod tests {
         assert_eq!(host.stdout(), b"out");
         assert_eq!(host.stderr(), b"err");
         assert_eq!(host.exit_code(), Some(23));
+        assert_eq!(host.completion_exit_code(0), 23);
+        Host::clear_exit_code(&mut host);
+        assert_eq!(host.exit_code(), None);
+        assert_eq!(host.completion_exit_code(0), 0);
         assert_eq!(host.argv(), ["bamts", "file.ts"]);
         assert_eq!(host.env("NODE_ENV"), Some("test"));
         assert!(Host::delete_env(&mut host, "NODE_ENV"));

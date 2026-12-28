@@ -173,6 +173,7 @@ impl<'a, H: Host> Machine<'a, H> {
             async_boundaries: Vec::new(),
             pending_async_suspend: None,
             exiting: false,
+            exit_code: None,
             next_tick_queue: VecDeque::new(),
             microtasks: VecDeque::new(),
             async_waiters: BTreeMap::new(),
@@ -272,11 +273,34 @@ impl<'a, H: Host> Machine<'a, H> {
     /// evaluation. Callbacks may mutate globals and append host output, but
     /// the returned value and entry register snapshot stay those of the
     /// synchronous evaluation.
+    pub(crate) fn set_process_exit_code(&mut self, code: i32) {
+        self.exit_code = Some(code);
+        self.host.set_exit_code(code);
+    }
+
+    pub(crate) fn clear_process_exit_code(&mut self) {
+        self.exit_code = None;
+        self.host.clear_exit_code();
+    }
+
+    pub(crate) const fn effective_exit_code(&self, fallback: i32) -> i32 {
+        match self.exit_code {
+            Some(code) => code,
+            None => fallback,
+        }
+    }
+
+    pub(crate) fn exiting_exit_code(&self, fallback: i32) -> i32 {
+        self.exit_code
+            .or_else(|| self.host.exit_code())
+            .unwrap_or(fallback)
+    }
+
     pub(crate) fn exited_execution(&self) -> Execution {
         Execution {
             outcome: ExecutionOutcome {
                 stdout: Vec::new(),
-                exit_code: self.host.exit_code().unwrap_or(0),
+                exit_code: self.exiting_exit_code(0),
             },
             value: Value::UNDEFINED,
             link: Value::UNDEFINED,
@@ -285,7 +309,7 @@ impl<'a, H: Host> Machine<'a, H> {
     }
 
     pub fn run(mut self) -> Result<Execution, RuntimeError> {
-        let execution = match self.evaluate() {
+        let mut execution = match self.evaluate() {
             Ok(execution) => execution,
             Err(error) if self.exiting && matches!(error.kind, RuntimeErrorKind::Cancelled) => {
                 self.cancel_pending_timers_on_exit();
@@ -298,28 +322,19 @@ impl<'a, H: Host> Machine<'a, H> {
         };
         if self.exiting {
             self.cancel_pending_timers_on_exit();
-            return Ok(Execution {
-                outcome: ExecutionOutcome {
-                    stdout: execution.outcome.stdout,
-                    exit_code: self.host.exit_code().unwrap_or(execution.outcome.exit_code),
-                },
-                ..execution
-            });
+            execution.outcome.exit_code = self.exiting_exit_code(execution.outcome.exit_code);
+            return Ok(execution);
         }
         if let Err(mut error) = self.run_to_quiescence() {
             if self.exiting && matches!(error.kind, RuntimeErrorKind::Cancelled) {
                 self.cancel_pending_timers_on_exit();
-                return Ok(Execution {
-                    outcome: ExecutionOutcome {
-                        stdout: execution.outcome.stdout,
-                        exit_code: self.host.exit_code().unwrap_or(execution.outcome.exit_code),
-                    },
-                    ..execution
-                });
+                execution.outcome.exit_code = self.exiting_exit_code(execution.outcome.exit_code);
+                return Ok(execution);
             }
             self.enrich_uncaught_throw(&mut error);
             return Err(error);
         }
+        execution.outcome.exit_code = self.effective_exit_code(execution.outcome.exit_code);
         Ok(execution)
     }
 

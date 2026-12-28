@@ -238,6 +238,8 @@ pub trait Host {
 
     fn set_exit_code(&mut self, _exit_code: i32) {}
 
+    fn clear_exit_code(&mut self) {}
+
     fn argv(&self) -> &[String] {
         &[]
     }
@@ -2491,6 +2493,7 @@ pub struct Machine<'a, H: Host> {
     async_boundaries: Vec<usize>,
     pending_async_suspend: Option<(Value, SuspendedActivation)>,
     pub(crate) exiting: bool,
+    pub(crate) exit_code: Option<i32>,
     pub(crate) next_tick_queue: VecDeque<(Value, Vec<Value>, Option<Value>)>,
     microtasks: VecDeque<QueuedMicrotask>,
     /// Every pending `Atomics.waitAsync`, by the id in its `Waiter::Async`.
