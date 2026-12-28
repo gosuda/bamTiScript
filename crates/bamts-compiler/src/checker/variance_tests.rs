@@ -780,3 +780,291 @@ fn deferred_nested_conditional_variance_drains_before_module_publication_in_link
         .collect();
     assert_eq!(script_codes, vec![ARGUMENT_NOT_ASSIGNABLE.as_str()]);
 }
+
+#[test]
+fn sibling_script_with_multiple_error_typed_conditional_aliases_preserves_variance() {
+    let types_script = parse(scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "type Pair<A, B extends string> = [A, B];\n\
+                 type Left<T> = T extends unknown ? (x: T) => void : never;\n\
+                 type Right<U> = U extends unknown ? (x: U) => void : never;",
+            )
+            .expect("types_script fits"),
+        ),
+    ));
+    let unused_script = parse(scan(
+        SourceId::new(1),
+        ScriptKind::TypeScript,
+        Arc::new(SourceText::new("const bystander = 42;").expect("unused_script fits")),
+    ));
+    let consumer_script = parse(scan(
+        SourceId::new(2),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "declare function chooseLeft<T>(a: Left<T>, b: Left<T>): T;\n\
+                 declare function chooseRight<U>(a: Right<U>, b: Right<U>): U;\n\
+                 declare const lWide: Left<number>;\n\
+                 declare const lNarrow: Left<1>;\n\
+                 declare const rWide: Right<string>;\n\
+                 declare const rNarrow: Right<\"ok\">;\n\
+                 const okLeft: 1 = chooseLeft(lWide, lNarrow);\n\
+                 const okRight: \"ok\" = chooseRight(rWide, rNarrow);\n\
+                 const okPair: Pair<number, \"s\"> = [1, \"s\"];\n\
+                 const badLeft: \"no\" = chooseLeft(lWide, lNarrow);\n\
+                 const badRight: 0 = chooseRight(rWide, rNarrow);",
+            )
+            .expect("consumer_script fits"),
+        ),
+    ));
+    let files = [types_script, unused_script, consumer_script];
+    let checked = check_program(
+        ProgramCheckInput {
+            files: &files,
+            edges: &[],
+        },
+        &LintTable::new(LintProfile::Default),
+    );
+    let codes: Vec<String> = checked
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.code().as_str().starts_with("BAMTS-C"))
+        .map(|diag| diag.code().as_str().to_owned())
+        .collect();
+    assert_eq!(
+        codes,
+        vec![TYPE_NOT_ASSIGNABLE.as_str(), TYPE_NOT_ASSIGNABLE.as_str()]
+    );
+}
+
+#[test]
+fn chained_imported_conditional_aliases_propagate_transitive_variance_across_four_modules() {
+    let mod_leaf = parse(scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new("export type Sink<T> = T extends unknown ? (x: T) => void : never;")
+                .expect("mod_leaf fits"),
+        ),
+    ));
+    let mod_wrap = parse(scan(
+        SourceId::new(1),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "import type { Sink } from \"./leaf\";\n\
+                 export type Wrap<T> = T extends unknown ? Sink<T> : never;",
+            )
+            .expect("mod_wrap fits"),
+        ),
+    ));
+    let mod_outer = parse(scan(
+        SourceId::new(2),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "import type { Wrap } from \"./wrap\";\n\
+                 export type Outer<T> = T extends unknown ? Wrap<T> : never;",
+            )
+            .expect("mod_outer fits"),
+        ),
+    ));
+    let mod_consumer = parse(scan(
+        SourceId::new(3),
+        ScriptKind::TypeScript,
+        Arc::new(
+            SourceText::new(
+                "import type { Outer } from \"./outer\";\n\
+                 declare function choose<T>(a: Outer<T>, b: Outer<T>): T;\n\
+                 declare const wide: Outer<number>;\n\
+                 declare const narrow: Outer<1>;\n\
+                 export const ok: 1 = choose(wide, narrow);\n\
+                 export const okRev: 1 = choose(narrow, wide);\n\
+                 export const bad: \"no\" = choose(wide, narrow);",
+            )
+            .expect("mod_consumer fits"),
+        ),
+    ));
+    let files = [mod_leaf, mod_wrap, mod_outer, mod_consumer];
+    let edges = [
+        super::ResolvedModuleEdge {
+            from: SourceId::new(1),
+            specifier: files[1].product().statements()[0].id(),
+            to: SourceId::new(0),
+        },
+        super::ResolvedModuleEdge {
+            from: SourceId::new(2),
+            specifier: files[2].product().statements()[0].id(),
+            to: SourceId::new(1),
+        },
+        super::ResolvedModuleEdge {
+            from: SourceId::new(3),
+            specifier: files[3].product().statements()[0].id(),
+            to: SourceId::new(2),
+        },
+    ];
+    let checked = check_program(
+        ProgramCheckInput {
+            files: &files,
+            edges: &edges,
+        },
+        &LintTable::new(LintProfile::Default),
+    );
+    let codes: Vec<String> = checked
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.code().as_str().starts_with("BAMTS-C"))
+        .map(|diag| diag.code().as_str().to_owned())
+        .collect();
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn chained_sibling_scripts_without_imports_propagate_variance_in_any_file_order() {
+    let sources = [
+        "type ChainSink<T> = T extends unknown ? (x: T) => void : never;",
+        "type ChainWrap<T> = T extends unknown ? ChainSink<T> : never;",
+        "declare function chooseChain<T>(a: ChainWrap<T>, b: ChainWrap<T>): T;\n\
+         declare const cWide: ChainWrap<number>;\n\
+         declare const cNarrow: ChainWrap<1>;\n\
+         const okForward: 1 = chooseChain(cWide, cNarrow);\n\
+         const okReverse: 1 = chooseChain(cNarrow, cWide);\n\
+         const badChain: \"no\" = chooseChain(cWide, cNarrow);",
+    ];
+    for order in [[0_usize, 1, 2], [2, 1, 0]] {
+        let files: Vec<_> = order
+            .into_iter()
+            .enumerate()
+            .map(|(slot, src_idx)| {
+                parse(scan(
+                    SourceId::new(u32::try_from(slot).expect("slot fits")),
+                    ScriptKind::TypeScript,
+                    Arc::new(SourceText::new(sources[src_idx]).expect("script fits")),
+                ))
+            })
+            .collect();
+        let checked = check_program(
+            ProgramCheckInput {
+                files: &files,
+                edges: &[],
+            },
+            &LintTable::new(LintProfile::Default),
+        );
+        let codes: Vec<String> = checked
+            .diagnostics()
+            .iter()
+            .filter(|diag| diag.code().as_str().starts_with("BAMTS-C"))
+            .map(|diag| diag.code().as_str().to_owned())
+            .collect();
+        assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+    }
+}
+
+#[test]
+fn many_deep_variance_references_deduplicate_in_linear_time_and_respect_cancellation() {
+    let count = 400_usize;
+    let mut src = String::from("interface Box<T> { value: T; }\n");
+    for idx in 0..count {
+        src.push_str(&format!(
+            "type C_{idx}<T> = {{ p: Box<T extends unknown ? (x: T) => void : never> }};\n"
+        ));
+    }
+    src.push_str(
+        "declare function chooseLast<T>(a: C_399<T>, b: C_399<T>): T;\n\
+         declare const wide: C_399<number>;\n\
+         declare const narrow: C_399<1>;\n\
+         const ok: 1 = chooseLast(wide, narrow);\n\
+         const bad: \"no\" = chooseLast(wide, narrow);",
+    );
+    let parsed = parse(scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(SourceText::new(src.as_str()).expect("400 aliases fit")),
+    ));
+    let checked = super::check(&parsed);
+    let model = checked.product();
+    let box_symbol = model
+        .symbols()
+        .iter()
+        .enumerate()
+        .find_map(|(index, symbol)| {
+            (symbol.name() == "Box")
+                .then(|| super::SymbolId::new(u32::try_from(index).expect("symbol fits")))
+        })
+        .expect("Box symbol exists");
+    let box_refs: Vec<_> = model
+        .symbol_references()
+        .iter()
+        .copied()
+        .filter(|&(_, sym)| sym == box_symbol)
+        .collect();
+    let unique_box_refs: std::collections::HashSet<_> = box_refs.iter().copied().collect();
+    assert_eq!(box_refs.len(), count);
+    assert_eq!(
+        unique_box_refs.len(),
+        box_refs.len(),
+        "deep variance pass must not push duplicate type symbol_references entries"
+    );
+    let codes: Vec<String> = checked
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.code().as_str().starts_with("BAMTS-C"))
+        .map(|diag| diag.code().as_str().to_owned())
+        .collect();
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+
+    let token = bamts_cancel::CancellationToken::new();
+    token.cancel();
+    let cancelled = super::check_source_with_lints_with_cancel(
+        parsed.product(),
+        &LintTable::new(LintProfile::Default),
+        token,
+    );
+    assert!(cancelled.is_err());
+}
+
+#[test]
+fn wide_parameter_alias_tallies_variance_in_linear_time() {
+    let param_count = 1024_usize;
+    let params: Vec<String> = (0..param_count).map(|idx| format!("T{idx}")).collect();
+    let param_list = params.join(", ");
+    let members: Vec<String> = (0..param_count)
+        .map(|idx| {
+            if idx % 2 == 0 {
+                format!("p{idx}: (x: T{idx}) => void")
+            } else {
+                format!("p{idx}: T{idx}")
+            }
+        })
+        .collect();
+    let wide_args: Vec<&str> = (0..param_count).map(|_| "number").collect();
+    let narrow_args: Vec<&str> = (0..param_count)
+        .map(|idx| if idx == 0 { "1" } else { "number" })
+        .collect();
+    let param_use: Vec<String> = (0..param_count)
+        .map(|idx| {
+            if idx == 0 {
+                "U".to_owned()
+            } else {
+                "number".to_owned()
+            }
+        })
+        .collect();
+    let src = format!(
+        "type Wide<{param_list}> = {{ {body} }};\n\
+         declare function chooseWide<U>(a: Wide<{use_args}>, b: Wide<{use_args}>): U;\n\
+         declare const w1: Wide<{w1_args}>;\n\
+         declare const w2: Wide<{w2_args}>;\n\
+         const ok: 1 = chooseWide(w1, w2);\n\
+         const bad: \"no\" = chooseWide(w1, w2);",
+        body = members.join("; "),
+        use_args = param_use.join(", "),
+        w1_args = wide_args.join(", "),
+        w2_args = narrow_args.join(", "),
+    );
+    let codes = checker_codes(&src);
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}

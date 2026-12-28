@@ -20,6 +20,7 @@ enum Visit {
 struct VarianceGraph {
     users: HashMap<VarianceTarget, Vec<VarianceTarget>>,
     masks: HashMap<VarianceTarget, Vec<u8>>,
+    parameter_indices: HashMap<VarianceTarget, HashMap<SymbolId, usize>>,
     finished: Vec<VarianceTarget>,
     component: HashMap<VarianceTarget, usize>,
 }
@@ -223,9 +224,17 @@ impl<'table> InferenceContext<'table> {
                 self.variance_cache.insert(target, None);
                 continue;
             };
+            let mut index_map = HashMap::with_capacity(parameters.len());
+            for (index, &parameter) in parameters.iter().enumerate() {
+                if index & 0xFF == 0 {
+                    self.check_variance_cancel()?;
+                }
+                index_map.insert(parameter, index);
+            }
             graph.masks.insert(target, vec![0; parameters.len()]);
+            graph.parameter_indices.insert(target, index_map);
             visits.push(Visit::Finish(target));
-            self.walk_variance_template(template, &[], |nested| {
+            self.walk_variance_template(template, 0, None, |nested| {
                 visits.push(Visit::Enter(nested, Some(target)));
                 None
             })?;
@@ -276,13 +285,19 @@ impl<'table> InferenceContext<'table> {
                 self.variance_template_visits += 1;
             }
             let (template, parameters) = self.variance_template(target)?;
-            let evidence = self.walk_variance_template(template, parameters, |nested| {
-                if let Some(masks) = graph.masks.get(&nested) {
-                    Some(masks.as_slice())
-                } else {
-                    self.variance_cache[&nested].as_deref()
-                }
-            })?;
+            let parameter_indices = graph.parameter_indices.get(&target);
+            let evidence = self.walk_variance_template(
+                template,
+                parameters.len(),
+                parameter_indices,
+                |nested| {
+                    if let Some(masks) = graph.masks.get(&nested) {
+                        Some(masks.as_slice())
+                    } else {
+                        self.variance_cache[&nested].as_deref()
+                    }
+                },
+            )?;
             if !graph.merge_evidence(target, evidence) {
                 continue;
             }
@@ -409,10 +424,11 @@ impl<'table> InferenceContext<'table> {
     fn walk_variance_template<'m>(
         &self,
         template: TypeId,
-        parameters: &[SymbolId],
+        parameter_count: usize,
+        parameter_indices: Option<&HashMap<SymbolId, usize>>,
         mut nested_masks: impl FnMut(VarianceTarget) -> Option<&'m [u8]>,
     ) -> Option<Vec<u8>> {
-        let mut masks = vec![0; parameters.len()];
+        let mut masks = vec![0; parameter_count];
         let mut visited = HashSet::new();
         let mut children = vec![(template, TallyVariance::Covariant)];
         while let Some((type_id, variance)) = children.pop() {
@@ -434,8 +450,7 @@ impl<'table> InferenceContext<'table> {
                     &mut children,
                 ),
                 Type::Named(symbol) => {
-                    let Some(index) = parameters.iter().position(|candidate| candidate == symbol)
-                    else {
+                    let Some(&index) = parameter_indices.and_then(|map| map.get(symbol)) else {
                         continue;
                     };
                     masks[index] |= match variance {

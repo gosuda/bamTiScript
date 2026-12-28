@@ -1040,7 +1040,7 @@ pub fn check_program_with_options_and_cancel(
             (source.source_id(), source)
         })
         .collect();
-    type ImportSig = Vec<(SymbolId, String, Option<String>, Option<String>)>;
+    type ImportSig = (Vec<(SymbolId, u128)>, Vec<u128>);
     let mut prev_imported: HashMap<SourceId, ImportSig> = HashMap::new();
     let worklist: Vec<SourceId> = source_ids.clone();
     for _ in 0..source_ids.len() {
@@ -1048,9 +1048,11 @@ pub fn check_program_with_options_and_cancel(
         let mut member_cache: HashMap<SourceId, Vec<(EcmaString, TypeId)>> = HashMap::new();
         let mut rebound = Vec::new();
         for &source_id in &worklist {
+            cancel.check()?;
             let Some(&source) = source_by_id.get(&source_id) else {
                 continue;
             };
+            let is_module = source_is_module(source);
             let tables = CrossFileImportTables {
                 imports: &imports,
                 exports: &exports,
@@ -1060,34 +1062,35 @@ pub fn check_program_with_options_and_cancel(
             };
             let imported =
                 collect_imported_types_for_source(source_id, source, &tables, &mut member_cache);
-            if imported.is_empty() {
+            let sibling_scripts = if is_module {
+                Vec::new()
+            } else {
+                sibling_script_models(&files, &script_ids, source_id)
+            };
+            if imported.is_empty() && sibling_scripts.is_empty() {
                 continue;
             }
-            if script_ids.is_empty() {
-                let sig: ImportSig = imported
-                    .iter()
-                    .map(|item| {
-                        (
-                            item.symbol,
-                            render_type(item.source_model, item.value_type_id),
-                            item.type_plane_id
-                                .map(|id| render_type(item.source_model, id)),
-                            item.const_key_type_id
-                                .map(|id| render_type(item.source_model, id)),
-                        )
-                    })
-                    .collect();
-                if prev_imported.get(&source_id) == Some(&sig) {
-                    continue;
-                }
-                prev_imported.insert(source_id, sig);
+            let mut imported_sig = Vec::with_capacity(imported.len());
+            for item in &imported {
+                imported_sig.push((
+                    item.symbol,
+                    Binder::imported_binding_fingerprint(item, &cancel)?,
+                ));
             }
-            let sibling_scripts = sibling_script_models(&files, &script_ids, source_id);
+            let mut sibling_sig = Vec::with_capacity(sibling_scripts.len());
+            for &sibling in &sibling_scripts {
+                sibling_sig.push(Binder::sibling_script_fingerprint(sibling, &cancel)?);
+            }
+            let sig = (imported_sig, sibling_sig);
+            if prev_imported.get(&source_id) == Some(&sig) {
+                continue;
+            }
+            prev_imported.insert(source_id, sig);
             let (model, _) =
                 Binder::bind_source_with_environment_and_imports_and_variance_with_cancel(
                     source,
                     options.environment(),
-                    source_is_module(source),
+                    is_module,
                     options,
                     &imported,
                     &sibling_scripts,

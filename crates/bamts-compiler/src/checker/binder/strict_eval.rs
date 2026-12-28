@@ -21,9 +21,28 @@ use crate::syntax::{
     TypeOperator, TypeReference,
 };
 
+#[derive(Default)]
+struct DeepVarianceRefIndex {
+    source_key: usize,
+    synced_len: usize,
+    seen: HashSet<(TextRange, SymbolId)>,
+}
+
+impl DeepVarianceRefIndex {
+    fn clear(&mut self) {
+        self.source_key = 0;
+        self.synced_len = 0;
+        self.seen.clear();
+    }
+}
+
 thread_local! {
     static PENDING_VARIANCE_ALIASES: RefCell<Vec<(NodeId, TextRange, SymbolId)>> =
         const { RefCell::new(Vec::new()) };
+    static PENDING_VARIANCE_ALIASES_SET: RefCell<HashSet<(NodeId, TextRange, SymbolId)>> =
+        RefCell::new(HashSet::new());
+    static DEEP_VARIANCE_REF_INDEX: RefCell<DeepVarianceRefIndex> =
+        RefCell::new(DeepVarianceRefIndex::default());
     static PRESEEDED_VARIANCE_ERROR_NODES: RefCell<HashSet<NodeId>> =
         RefCell::new(HashSet::new());
     static IN_DEEP_VARIANCE: Cell<bool> = const { Cell::new(false) };
@@ -52,6 +71,8 @@ impl Drop for DeepVarianceGuard {
 
 fn clear_pending_variance_aliases() {
     PENDING_VARIANCE_ALIASES.with(|pending| pending.borrow_mut().clear());
+    PENDING_VARIANCE_ALIASES_SET.with(|set| set.borrow_mut().clear());
+    DEEP_VARIANCE_REF_INDEX.with(|index| index.borrow_mut().clear());
 }
 
 fn clear_preseeded_variance_error_nodes() {
@@ -145,7 +166,501 @@ fn type_node_has_nested_conditional(node: &Ty) -> bool {
     }
 }
 
+const FNV128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+struct TransitiveTypeFingerprinter<'a> {
+    model: &'a SemanticModel,
+    cancel: &'a bamts_cancel::CancellationToken,
+    hash: u128,
+    steps: usize,
+    seen_types: HashMap<TypeId, u32>,
+    seen_symbols: HashMap<SymbolId, u32>,
+}
+
+impl<'a> TransitiveTypeFingerprinter<'a> {
+    fn new(model: &'a SemanticModel, cancel: &'a bamts_cancel::CancellationToken) -> Self {
+        Self {
+            model,
+            cancel,
+            hash: FNV128_OFFSET,
+            steps: 0,
+            seen_types: HashMap::new(),
+            seen_symbols: HashMap::new(),
+        }
+    }
+
+    fn poll(&mut self) -> Result<(), CheckCancelled> {
+        if self.steps & 0xFF == 0 {
+            self.cancel.check()?;
+        }
+        self.steps = self.steps.wrapping_add(1);
+        Ok(())
+    }
+
+    fn feed_byte(&mut self, byte: u8) {
+        self.hash ^= u128::from(byte);
+        self.hash = self.hash.wrapping_mul(FNV128_PRIME);
+    }
+
+    fn feed_bool(&mut self, flag: bool) {
+        self.feed_byte(u8::from(flag));
+    }
+
+    fn feed_u32(&mut self, value: u32) {
+        for byte in value.to_le_bytes() {
+            self.feed_byte(byte);
+        }
+    }
+
+    fn feed_usize(&mut self, value: usize) {
+        for byte in (value as u64).to_le_bytes() {
+            self.feed_byte(byte);
+        }
+    }
+
+    fn feed_hash<T: std::hash::Hash>(&mut self, value: &T) {
+        struct FnvAdapter<'h>(&'h mut u128);
+        impl std::hash::Hasher for FnvAdapter<'_> {
+            fn finish(&self) -> u64 {
+                *self.0 as u64
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    *self.0 ^= u128::from(b);
+                    *self.0 = self.0.wrapping_mul(FNV128_PRIME);
+                }
+            }
+        }
+        value.hash(&mut FnvAdapter(&mut self.hash));
+    }
+
+    fn feed_str(&mut self, value: &str) {
+        self.feed_usize(value.len());
+        for &byte in value.as_bytes() {
+            self.feed_byte(byte);
+        }
+    }
+
+    fn feed_ecma_str(&mut self, value: &bamts_bytecode::EcmaString) {
+        let units = value.as_units();
+        self.feed_usize(units.len());
+        for &unit in units {
+            for byte in unit.to_le_bytes() {
+                self.feed_byte(byte);
+            }
+        }
+    }
+
+    fn visit_opt_type(&mut self, opt: Option<TypeId>) -> Result<(), CheckCancelled> {
+        match opt {
+            Some(id) => {
+                self.feed_byte(1);
+                self.visit_type(id)
+            }
+            None => {
+                self.feed_byte(0);
+                Ok(())
+            }
+        }
+    }
+
+    fn visit_bounds(
+        &mut self,
+        bounds: &[super::TypeParameterBounds],
+    ) -> Result<(), CheckCancelled> {
+        self.feed_usize(bounds.len());
+        for bound in bounds {
+            self.visit_opt_type(bound.constraint())?;
+            self.visit_opt_type(bound.default())?;
+        }
+        Ok(())
+    }
+
+    fn visit_signature(&mut self, sig: &FunctionSignature) -> Result<(), CheckCancelled> {
+        self.poll()?;
+        self.feed_usize(sig.type_parameters().len());
+        for &param in sig.type_parameters() {
+            self.visit_symbol(param)?;
+        }
+        self.visit_bounds(sig.type_parameter_bounds())?;
+        self.feed_usize(sig.parameters().len());
+        for param in sig.parameters() {
+            self.feed_str(param.name());
+            self.feed_bool(param.optional());
+            self.feed_bool(param.rest());
+            self.feed_bool(param.declared());
+            self.visit_type(param.type_id())?;
+        }
+        self.visit_type(sig.return_type())?;
+        self.visit_opt_type(sig.declared_return())?;
+        self.feed_bool(sig.javascript());
+        Ok(())
+    }
+
+    fn visit_symbol(&mut self, symbol: SymbolId) -> Result<(), CheckCancelled> {
+        self.poll()?;
+        if let Some(&canonical) = self.seen_symbols.get(&symbol) {
+            self.feed_byte(0xA0);
+            self.feed_u32(canonical);
+            return Ok(());
+        }
+        let canonical =
+            u32::try_from(self.seen_symbols.len()).expect("visited symbol count fits in u32");
+        self.seen_symbols.insert(symbol, canonical);
+        self.feed_byte(0xA1);
+        self.feed_u32(canonical);
+
+        let symbols = self.model.symbols();
+        if let Some(sym_data) = symbols.get(symbol.get() as usize) {
+            self.feed_byte(1);
+            self.feed_str(sym_data.name());
+            self.feed_str(sym_data.display_name().unwrap_or(""));
+            self.feed_hash(&sym_data.kind());
+        } else {
+            self.feed_byte(0);
+        }
+
+        let types = self.model.types();
+        self.visit_opt_type(types.type_parameter_constraint(symbol))?;
+        self.visit_opt_type(types.type_parameter_default(symbol))?;
+
+        if let Some(alias) = types.aliases.get(&symbol) {
+            self.feed_byte(1);
+            self.feed_bool(alias.bounds_ready);
+            self.feed_usize(alias.parameters.len());
+            for &param in &alias.parameters {
+                self.visit_symbol(param)?;
+            }
+            self.visit_bounds(&alias.bounds)?;
+            self.visit_opt_type(alias.template)?;
+            self.visit_opt_type(alias.variance_template)?;
+        } else {
+            self.feed_byte(0);
+        }
+
+        if let Some(class) = types.classes.get(&symbol) {
+            self.feed_byte(1);
+            self.feed_bool(class.bounds_ready);
+            self.feed_usize(class.parameters.len());
+            for &param in &class.parameters {
+                self.visit_symbol(param)?;
+            }
+            self.visit_bounds(&class.bounds)?;
+            if let Some(tpl) = &class.template {
+                self.feed_byte(1);
+                self.feed_u32(tpl.revision);
+                self.feed_bool(matches!(tpl.state, super::ClassState::Final));
+                self.visit_type(tpl.raw)?;
+            } else {
+                self.feed_byte(0);
+            }
+            if let Some(base) = class.base {
+                self.feed_byte(1);
+                self.visit_symbol(base)?;
+            } else {
+                self.feed_byte(0);
+            }
+        } else {
+            self.feed_byte(0);
+        }
+
+        self.visit_opt_type(types.interface_structures.get(&symbol).copied())?;
+        Ok(())
+    }
+
+    fn visit_type(&mut self, type_id: TypeId) -> Result<(), CheckCancelled> {
+        self.poll()?;
+        if let Some(&canonical) = self.seen_types.get(&type_id) {
+            self.feed_byte(0xB0);
+            self.feed_u32(canonical);
+            return Ok(());
+        }
+        let canonical =
+            u32::try_from(self.seen_types.len()).expect("visited type count fits in u32");
+        self.seen_types.insert(type_id, canonical);
+        self.feed_byte(0xB1);
+        self.feed_u32(canonical);
+
+        match self.model.types().get(type_id) {
+            Type::Error => self.feed_byte(1),
+            Type::Any => self.feed_byte(2),
+            Type::Unknown => self.feed_byte(3),
+            Type::Never => self.feed_byte(4),
+            Type::Void => self.feed_byte(5),
+            Type::Null => self.feed_byte(6),
+            Type::Undefined => self.feed_byte(7),
+            Type::Boolean => self.feed_byte(8),
+            Type::Number => self.feed_byte(9),
+            Type::BigInt => self.feed_byte(10),
+            Type::String => self.feed_byte(11),
+            Type::Symbol => self.feed_byte(12),
+            Type::Object => self.feed_byte(13),
+            Type::BooleanLiteral(v) => {
+                self.feed_byte(14);
+                self.feed_bool(*v);
+            }
+            Type::NumberLiteral(v) => {
+                self.feed_byte(15);
+                self.feed_str(v);
+            }
+            Type::StringLiteral(v) => {
+                self.feed_byte(16);
+                self.feed_ecma_str(v);
+            }
+            Type::BigIntLiteral(v) => {
+                self.feed_byte(17);
+                self.feed_str(v);
+            }
+            Type::Array(elem) => {
+                self.feed_byte(18);
+                self.visit_type(*elem)?;
+            }
+            Type::Tuple(shape) => {
+                self.feed_byte(19);
+                self.feed_u32(shape.required);
+                self.feed_usize(shape.prefix.len());
+                for &item in &shape.prefix {
+                    self.visit_type(item)?;
+                }
+                self.visit_opt_type(shape.rest)?;
+                self.feed_usize(shape.suffix.len());
+                for &item in &shape.suffix {
+                    self.visit_type(item)?;
+                }
+            }
+            Type::Union(members) => {
+                self.feed_byte(20);
+                self.feed_usize(members.len());
+                for &member in members {
+                    self.visit_type(member)?;
+                }
+            }
+            Type::Intersection(members) => {
+                self.feed_byte(21);
+                self.feed_usize(members.len());
+                for &member in members {
+                    self.visit_type(member)?;
+                }
+            }
+            Type::ObjectType(object) => {
+                self.feed_byte(22);
+                self.feed_usize(object.properties.len());
+                for prop in &object.properties {
+                    self.feed_str(prop.name());
+                    self.feed_bool(prop.optional());
+                    self.feed_bool(prop.readonly());
+                    self.feed_bool(prop.getter_only());
+                    self.feed_bool(prop.accessor());
+                    self.feed_bool(prop.declared());
+                    self.feed_bool(prop.is_method());
+                    self.feed_hash(&prop.access());
+                    self.visit_type(prop.type_id())?;
+                }
+                self.feed_usize(object.call_signatures.len());
+                for sig in &object.call_signatures {
+                    self.visit_signature(sig)?;
+                }
+                self.feed_usize(object.construct_signatures.len());
+                for entry in &object.construct_signatures {
+                    self.feed_bool(entry.is_abstract);
+                    self.visit_signature(&entry.signature)?;
+                }
+                self.feed_usize(object.index_signatures.len());
+                for idx_sig in &object.index_signatures {
+                    self.feed_bool(idx_sig.readonly);
+                    self.feed_bool(idx_sig.enum_reverse);
+                    self.feed_usize(idx_sig.parameters.len());
+                    for param in &idx_sig.parameters {
+                        self.feed_str(param.name());
+                        self.visit_type(param.type_id())?;
+                    }
+                    self.visit_type(idx_sig.value_type)?;
+                }
+                self.visit_opt_type(object.generator_return)?;
+                self.feed_bool(object.intrinsic_async_iterator);
+                for iter_prop in [&object.iterator_property, &object.async_iterator_property] {
+                    if let Some(p) = iter_prop {
+                        self.feed_byte(1);
+                        self.feed_bool(p.optional());
+                        self.feed_bool(p.is_method());
+                        self.visit_type(p.type_id())?;
+                    } else {
+                        self.feed_byte(0);
+                    }
+                }
+            }
+            Type::Function(sig) => {
+                self.feed_byte(23);
+                self.visit_signature(sig)?;
+            }
+            Type::Named(sym) => {
+                self.feed_byte(24);
+                self.visit_symbol(*sym)?;
+            }
+            Type::AppliedClass { symbol, arguments } => {
+                self.feed_byte(25);
+                self.visit_symbol(*symbol)?;
+                self.feed_usize(arguments.len());
+                for &arg in arguments {
+                    self.visit_type(arg)?;
+                }
+            }
+            Type::AppliedAlias { symbol, arguments } => {
+                self.feed_byte(26);
+                self.visit_symbol(*symbol)?;
+                self.feed_usize(arguments.len());
+                for &arg in arguments {
+                    self.visit_type(arg)?;
+                }
+            }
+            Type::NumericEnum(sym) => {
+                self.feed_byte(27);
+                self.visit_symbol(*sym)?;
+            }
+            Type::EnumMember {
+                enum_symbol,
+                member_symbol,
+                string_value,
+            } => {
+                self.feed_byte(28);
+                self.visit_symbol(*enum_symbol)?;
+                self.visit_symbol(*member_symbol)?;
+                if let Some(val) = string_value {
+                    self.feed_byte(1);
+                    self.feed_ecma_str(val);
+                } else {
+                    self.feed_byte(0);
+                }
+            }
+            Type::Keyof(inner) => {
+                self.feed_byte(29);
+                self.visit_type(*inner)?;
+            }
+            Type::IndexedAccess { object, index } => {
+                self.feed_byte(30);
+                self.visit_type(*object)?;
+                self.visit_type(*index)?;
+            }
+            Type::Record {
+                key,
+                value,
+                optional_value,
+            } => {
+                self.feed_byte(31);
+                self.visit_type(*key)?;
+                self.visit_type(*value)?;
+                self.visit_opt_type(*optional_value)?;
+            }
+            Type::This { owner, constraint } => {
+                self.feed_byte(32);
+                self.visit_symbol(*owner)?;
+                self.visit_type(*constraint)?;
+            }
+            Type::ConstructorType {
+                symbol,
+                arguments,
+                structural,
+                ..
+            } => {
+                self.feed_byte(33);
+                self.visit_symbol(*symbol)?;
+                self.feed_usize(arguments.len());
+                for &arg in arguments {
+                    self.visit_type(arg)?;
+                }
+                self.visit_type(*structural)?;
+            }
+            Type::TypeQuery {
+                name,
+                arguments,
+                target,
+            } => {
+                self.feed_byte(34);
+                self.feed_str(name);
+                self.feed_usize(arguments.len());
+                for &arg in arguments {
+                    self.visit_type(arg)?;
+                }
+                self.visit_type(*target)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<'src> Binder<'src> {
+    pub(crate) fn imported_binding_fingerprint(
+        item: &ImportedSymbolType<'_>,
+        cancel: &bamts_cancel::CancellationToken,
+    ) -> Result<u128, CheckCancelled> {
+        let mut fp = TransitiveTypeFingerprinter::new(item.source_model, cancel);
+        fp.visit_type(item.value_type_id)?;
+        fp.feed_usize(item.type_parameters.len());
+        for &param in item.type_parameters {
+            fp.visit_symbol(param)?;
+        }
+        fp.visit_opt_type(item.type_plane_id)?;
+        if let Some(plane_id) = item.type_plane_id
+            && !item.type_parameters.is_empty()
+            && let Some(alias_id) =
+                item.source_model
+                    .symbols()
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, candidate)| {
+                        let candidate_id =
+                            SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
+                        (candidate.kind() == SymbolKind::TypeAlias
+                            && item.source_model.generic_type_parameters(candidate_id)
+                                == item.type_parameters
+                            && item.source_model.symbol_type(candidate_id) == plane_id)
+                            .then_some(candidate_id)
+                    })
+        {
+            fp.feed_byte(1);
+            fp.visit_symbol(alias_id)?;
+        } else {
+            fp.feed_byte(0);
+        }
+        fp.visit_opt_type(item.const_key_type_id)?;
+        fp.feed_usize(item.namespace_members.len());
+        for (name, member_type) in &item.namespace_members {
+            fp.feed_ecma_str(name);
+            fp.visit_type(*member_type)?;
+        }
+        Ok(fp.hash)
+    }
+
+    pub(crate) fn sibling_script_fingerprint(
+        sibling: &SemanticModel,
+        cancel: &bamts_cancel::CancellationToken,
+    ) -> Result<u128, CheckCancelled> {
+        let mut fp = TransitiveTypeFingerprinter::new(sibling, cancel);
+        let sibling_scope = sibling.module_scope();
+        for (index, symbol) in sibling.symbols().iter().enumerate() {
+            fp.poll()?;
+            if symbol.scope() != sibling_scope
+                || symbol.parent().is_some()
+                || symbol.kind() == SymbolKind::Import
+            {
+                continue;
+            }
+            let sibling_id = SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
+            fp.feed_str(symbol.name());
+            fp.feed_hash(&symbol.kind());
+            fp.visit_symbol(sibling_id)?;
+            fp.visit_type(sibling.value_side_type(sibling_id))?;
+            fp.visit_type(sibling.symbol_type(sibling_id))?;
+            let params = sibling.generic_type_parameters(sibling_id);
+            fp.feed_usize(params.len());
+            for &param in params {
+                fp.visit_symbol(param)?;
+            }
+        }
+        Ok(fp.hash)
+    }
+
     pub(crate) fn clear_pending_variance_state() {
         clear_pending_variance_aliases();
         clear_preseeded_variance_error_nodes();
@@ -243,6 +758,35 @@ impl<'src> Binder<'src> {
         &mut self,
         siblings: &[&SemanticModel],
     ) -> Result<(), CheckCancelled> {
+        let zero_range =
+            TextRange::new(crate::source::Utf16Pos::ZERO, crate::source::Utf16Pos::ZERO)
+                .expect("zero range");
+        let max_param_id = self
+            .imported_type_parameters
+            .values()
+            .flatten()
+            .chain(self.types.aliases.values().flat_map(|m| &m.parameters))
+            .chain(self.types.classes.values().flat_map(|m| &m.parameters))
+            .map(|param| param.get() as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let placeholder_error = self.types.error_type();
+        while self.symbols.len() < max_param_id {
+            self.check_cancel()?;
+            self.symbols.push(super::Symbol {
+                name: String::new(),
+                display: None,
+                kind: SymbolKind::TypeParameter,
+                scope: self.module_scope,
+                declaration: NodeId::default(),
+                range: zero_range,
+                parent: None,
+            });
+            self.symbol_types.push(placeholder_error);
+            self.overload_signatures.push(Vec::new());
+            self.type_state.push(TypeState::Done(placeholder_error));
+        }
+
         let mut imported_by_source = HashMap::<*const TypeTable, ImportedTypeMap>::new();
         let mut models_by_source = HashMap::<*const TypeTable, &SemanticModel>::new();
         let mut next_imported_symbol =
@@ -286,6 +830,27 @@ impl<'src> Binder<'src> {
                         }
                         existing_id
                     } else {
+                        let id = SymbolId::new(next_imported_symbol);
+                        next_imported_symbol = next_imported_symbol
+                            .checked_add(1)
+                            .expect("symbol count fits in u32");
+                        let actual_id = SymbolId::new(
+                            u32::try_from(self.symbols.len()).expect("symbol count fits in u32"),
+                        );
+                        debug_assert_eq!(actual_id, id);
+                        self.symbols.push(super::Symbol {
+                            name: name.clone(),
+                            display: None,
+                            kind: SymbolKind::Import,
+                            scope: module,
+                            declaration: NodeId::default(),
+                            range: zero_range,
+                            parent: None,
+                        });
+                        self.symbol_types.push(placeholder_error);
+                        self.overload_signatures.push(Vec::new());
+                        self.type_state.push(TypeState::Done(placeholder_error));
+
                         let identities = imported_by_source.entry(source_key).or_default();
                         let (value_type_id, type_parameters) = self.types.import_type(
                             source_types,
@@ -301,35 +866,16 @@ impl<'src> Binder<'src> {
                             identities,
                             &mut next_imported_symbol,
                         );
-                        let id = SymbolId::new(next_imported_symbol);
-                        next_imported_symbol = next_imported_symbol
-                            .checked_add(1)
-                            .expect("symbol count fits in u32");
+                        self.symbol_types[id.get() as usize] = value_type_id;
+                        self.type_state[id.get() as usize] = TypeState::Done(value_type_id);
                         self.materialize_imported_symbols(
                             &mut imported_by_source,
                             &models_by_source,
-                            &mut id.get().clone(),
+                            &mut next_imported_symbol,
                         )?;
-                        let actual_id = SymbolId::new(
-                            u32::try_from(self.symbols.len()).expect("symbol count fits in u32"),
-                        );
-                        debug_assert_eq!(actual_id, id);
-                        self.symbols.push(super::Symbol {
-                            name: name.clone(),
-                            display: None,
-                            kind: SymbolKind::Import,
-                            scope: module,
-                            declaration: NodeId::default(),
-                            range: TextRange::new(
-                                crate::source::Utf16Pos::ZERO,
-                                crate::source::Utf16Pos::ZERO,
-                            )
-                            .expect("zero range"),
-                            parent: None,
-                        });
-                        self.symbol_types.push(value_type_id);
-                        self.overload_signatures.push(Vec::new());
-                        self.type_state.push(TypeState::Done(value_type_id));
+                        for map in imported_by_source.values_mut() {
+                            map.synthesized.clear();
+                        }
                         if !type_parameters.is_empty() {
                             self.imported_type_parameters.insert(id, type_parameters);
                         }
@@ -377,6 +923,9 @@ impl<'src> Binder<'src> {
                     &models_by_source,
                     &mut next_imported_symbol,
                 )?;
+                for map in imported_by_source.values_mut() {
+                    map.synthesized.clear();
+                }
             }
         }
         Ok(())
@@ -570,28 +1119,61 @@ impl<'src> Binder<'src> {
             return;
         }
         let entry = (alias_root.id(), alias_root.range(), active_alias);
-        PENDING_VARIANCE_ALIASES.with(|pending| {
-            let mut queue = pending.borrow_mut();
-            if !queue.contains(&entry) {
-                queue.push(entry);
+        let inserted = PENDING_VARIANCE_ALIASES_SET.with(|set| set.borrow_mut().insert(entry));
+        if inserted {
+            PENDING_VARIANCE_ALIASES.with(|pending| {
+                pending.borrow_mut().push(entry);
+            });
+        }
+    }
+
+    fn sync_deep_variance_ref_index(&self) -> Result<(), CheckCancelled> {
+        let source_key = std::ptr::from_ref(self.source) as usize;
+        let current_len = self.symbol_references.len();
+        let start = DEEP_VARIANCE_REF_INDEX.with(|index| {
+            let mut idx = index.borrow_mut();
+            if idx.source_key != source_key || current_len < idx.synced_len {
+                idx.source_key = source_key;
+                idx.synced_len = 0;
+                idx.seen.clear();
             }
+            idx.synced_len
         });
+        if start >= current_len {
+            return Ok(());
+        }
+        let mut cursor = start;
+        while cursor < current_len {
+            self.check_cancel()?;
+            let end = (cursor + 256).min(current_len);
+            DEEP_VARIANCE_REF_INDEX.with(|index| {
+                let mut idx = index.borrow_mut();
+                idx.seen
+                    .extend(self.symbol_references[cursor..end].iter().copied());
+                idx.synced_len = end;
+            });
+            cursor = end;
+        }
+        Ok(())
     }
 
     pub(crate) fn drain_pending_variance_aliases(&mut self) {
         let has_items = PENDING_VARIANCE_ALIASES.with(|pending| !pending.borrow().is_empty());
-        if !has_items {
+        if !has_items || self.check_cancel().is_err() {
             return;
         }
         let Some(_guard) = DeepVarianceGuard::enter() else {
             return;
         };
         loop {
+            if self.check_cancel().is_err() {
+                break;
+            }
             let next = PENDING_VARIANCE_ALIASES.with(|pending| {
                 let mut queue = pending.borrow_mut();
                 let mut idx = 0;
                 while idx < queue.len() {
-                    let (root_id, root_range, symbol) = queue[idx];
+                    let entry @ (root_id, root_range, symbol) = queue[idx];
                     let matches_binder = matches!(
                         self.type_defs.get(&symbol).copied(),
                         Some(TypeDef::Alias { node, .. })
@@ -599,6 +1181,9 @@ impl<'src> Binder<'src> {
                     );
                     if !matches_binder {
                         queue.swap_remove(idx);
+                        PENDING_VARIANCE_ALIASES_SET.with(|set| {
+                            set.borrow_mut().remove(&entry);
+                        });
                         continue;
                     }
                     let done = matches!(
@@ -606,7 +1191,11 @@ impl<'src> Binder<'src> {
                         Some(TypeState::Done(_))
                     ) && !self.alias_resolution_stack.contains(&symbol);
                     if done {
-                        return Some(queue.swap_remove(idx));
+                        let removed = queue.swap_remove(idx);
+                        PENDING_VARIANCE_ALIASES_SET.with(|set| {
+                            set.borrow_mut().remove(&removed);
+                        });
+                        return Some(removed);
                     }
                     idx += 1;
                 }
@@ -615,6 +1204,9 @@ impl<'src> Binder<'src> {
             let Some((_, _, symbol)) = next else {
                 break;
             };
+            if self.sync_deep_variance_ref_index().is_err() {
+                break;
+            }
             let Some(TypeDef::Alias { scope, node, .. }) = self.type_defs.get(&symbol).copied()
             else {
                 continue;
@@ -626,6 +1218,9 @@ impl<'src> Binder<'src> {
             self.saw_conditional_type_node = outer_saw_conditional;
             self.diagnostics.truncate(diagnostic_count);
             self.pending_constraint_checks.truncate(pending_count);
+            if self.check_cancel().is_err() {
+                break;
+            }
             self.types
                 .publish_alias_variance_template(symbol, deep_template);
         }
@@ -667,7 +1262,9 @@ impl<'src> Binder<'src> {
     }
 
     fn resolve_deep_variance_type(&mut self, node: &'src Ty, scope: ScopeId) -> TypeId {
-        if PRESEEDED_VARIANCE_ERROR_NODES.with(|nodes| nodes.borrow().contains(&node.id())) {
+        if self.check_cancel().is_err()
+            || PRESEEDED_VARIANCE_ERROR_NODES.with(|nodes| nodes.borrow().contains(&node.id()))
+        {
             return self.types.error_type();
         }
         if let Some(&preseeded) = self.type_nodes.get(&node.id())
@@ -829,6 +1426,9 @@ impl<'src> Binder<'src> {
             async_iterator_property: None,
         };
         for member in members {
+            if self.check_cancel().is_err() {
+                break;
+            }
             match member.data() {
                 TypeMember::Property(property) => {
                     if let Some(protocol) = self.intrinsic_symbol_iterator_protocol(&property.name)
@@ -961,8 +1561,16 @@ impl<'src> Binder<'src> {
                     return self.types.error_type();
                 };
                 let reference_entry = (identifier.range(), symbol);
-                if !self.symbol_references.contains(&reference_entry) {
+                let inserted_new = DEEP_VARIANCE_REF_INDEX
+                    .with(|index| index.borrow_mut().seen.insert(reference_entry));
+                if inserted_new {
                     self.symbol_references.push(reference_entry);
+                    DEEP_VARIANCE_REF_INDEX.with(|index| {
+                        let mut idx = index.borrow_mut();
+                        if idx.synced_len + 1 == self.symbol_references.len() {
+                            idx.synced_len = self.symbol_references.len();
+                        }
+                    });
                 }
                 let is_intrinsic = matches!(
                     self.symbols[symbol.get() as usize].kind,
