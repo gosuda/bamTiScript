@@ -178,7 +178,7 @@ function assertTypeError(fn) {
 
 const outcomes = []
 {
-    let rev = null
+    let rev = () => {}
     const makeFrozen = () => {
         const target = {}
         Object.defineProperty(target, "fixed", {
@@ -194,7 +194,7 @@ const outcomes = []
         const r = Proxy.revocable(makeFrozen(), {
             get() {
                 const fn = rev
-                rev = null
+                rev = () => {}
                 fn()
                 churn()
                 return 2
@@ -207,7 +207,7 @@ const outcomes = []
         const r = Proxy.revocable(makeFrozen(), {
             ownKeys() {
                 const fn = rev
-                rev = null
+                rev = () => {}
                 fn()
                 churn()
                 return []
@@ -220,7 +220,7 @@ const outcomes = []
         const r = Proxy.revocable(function () { return 1 }, {
             apply(_t, _thisArg, args) {
                 const fn = rev
-                rev = null
+                rev = () => {}
                 fn()
                 churn()
                 return args[0].v
