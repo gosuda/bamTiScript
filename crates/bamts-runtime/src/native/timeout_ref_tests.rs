@@ -585,7 +585,6 @@ fn unrefed_timers_fire_while_loop_is_alive_and_interval_self_unref_reaches_quies
     // both are still pending in `machine.timers`, yet `has_refed_timers()` is false.
     assert!(machine.has_pending_timers());
     assert!(!machine.has_refed_timers());
-    drop(machine);
 
     assert_eq!(host.stdout, b"UTT");
     assert_eq!(shared.borrow().wait_calls, 3);
@@ -763,4 +762,201 @@ fn top_level_await_with_only_unrefed_timer_stalls_immediately_and_cancels_provid
     }
     assert_eq!(linked_shared.borrow().wait_calls, 0);
     assert_eq!(linked_shared.borrow().cancelled, vec![1]);
+}
+
+#[test]
+fn ready_timer_batch_runs_due_unrefed_sibling_without_running_newly_armed_unrefed_timer() {
+    let program = trivial_program();
+    let mut host = TimerHost::default();
+    let shared = host.provider.state.clone();
+    let mut machine = Machine::new(&program, &mut host, Limits::default());
+
+    let set_timeout = machine.intrinsics.global("setTimeout").unwrap();
+    let queue_microtask = machine.intrinsics.global("queueMicrotask").unwrap();
+    fn append_digit(machine: &mut Machine<'_, TimerHost>, digit: u8) {
+        machine.host.write_stdout(&[b'0' + digit]);
+    }
+    fn microtask_two(
+        machine: &mut Machine<'_, TimerHost>,
+        _this: Value,
+        _args: &[Value],
+        _constructing: bool,
+    ) -> Result<BuiltinOutcome, EvalFailure> {
+        append_digit(machine, 2);
+        Ok(BuiltinOutcome::Value(Value::UNDEFINED))
+    }
+    fn nested_unref_nine(
+        machine: &mut Machine<'_, TimerHost>,
+        _this: Value,
+        _args: &[Value],
+        _constructing: bool,
+    ) -> Result<BuiltinOutcome, EvalFailure> {
+        append_digit(machine, 9);
+        Ok(BuiltinOutcome::Value(Value::UNDEFINED))
+    }
+    fn first_refed_one(
+        machine: &mut Machine<'_, TimerHost>,
+        _this: Value,
+        _args: &[Value],
+        _constructing: bool,
+    ) -> Result<BuiltinOutcome, EvalFailure> {
+        append_digit(machine, 1);
+        let global = machine.global_object;
+        let qm = machine.get_named_property(global, "__qm")?;
+        let mt = machine.get_named_property(global, "__mt2")?;
+        machine.call_value(qm, Value::UNDEFINED, &[mt])?;
+        let st = machine.intrinsics.global("setTimeout").unwrap();
+        let nested_cb = machine.get_named_property(global, "__nested9")?;
+        let nested_handle =
+            machine.call_value(st, Value::UNDEFINED, &[nested_cb, Value::int32(1)])?;
+        let unref_fn = machine.get_named_property(nested_handle, "unref")?;
+        machine.call_value(unref_fn, nested_handle, &[])?;
+        Ok(BuiltinOutcome::Value(Value::UNDEFINED))
+    }
+    fn second_unrefed_three(
+        machine: &mut Machine<'_, TimerHost>,
+        _this: Value,
+        _args: &[Value],
+        _constructing: bool,
+    ) -> Result<BuiltinOutcome, EvalFailure> {
+        append_digit(machine, 3);
+        Ok(BuiltinOutcome::Value(Value::UNDEFINED))
+    }
+
+    let mt2 = install_test_fn(&mut machine, "mt2", microtask_two);
+    let nested9 = install_test_fn(&mut machine, "nested9", nested_unref_nine);
+    let cb1 = install_test_fn(&mut machine, "cb1", first_refed_one);
+    let cb3 = install_test_fn(&mut machine, "cb3", second_unrefed_three);
+    machine.test_set_global("__qm", queue_microtask);
+    machine.test_set_global("__mt2", mt2);
+    machine.test_set_global("__nested9", nested9);
+
+    let _h1 = machine
+        .call_value(set_timeout, Value::UNDEFINED, &[cb1, Value::int32(20)])
+        .unwrap();
+    let h2 = machine
+        .call_value(set_timeout, Value::UNDEFINED, &[cb3, Value::int32(20)])
+        .unwrap();
+    let unref_fn = machine.get_named_property(h2, "unref").unwrap();
+    machine.call_value(unref_fn, h2, &[]).unwrap();
+
+    // Both id 1 (refed) and id 2 (unrefed) expire at deadline 20 ms.
+    shared.borrow_mut().reports.push_back(TimerWakeup {
+        id: 1,
+        deadline_ms: 20,
+    });
+    shared.borrow_mut().reports.push_back(TimerWakeup {
+        id: 2,
+        deadline_ms: 20,
+    });
+
+    machine.run().unwrap();
+    // Order: refed cb1 (1) -> microtask (2) -> same-batch unrefed cb3 (3);
+    // nested unrefed id 3 (9) was armed inside cb1 so it waits for the next turn
+    // and is cancelled on exit rather than keeping the loop alive.
+    assert_eq!(host.stdout, b"123");
+    assert_eq!(shared.borrow().cancelled, vec![3]);
+}
+
+#[test]
+fn proxy_wrapped_timeout_forwards_ref_unref_has_ref_and_clear_timeout() {
+    let program = trivial_program();
+    let mut host = TimerHost::default();
+    let shared = host.provider.state.clone();
+    let mut machine = Machine::new(&program, &mut host, Limits::default());
+
+    let set_timeout = machine.intrinsics.global("setTimeout").unwrap();
+    let clear_timeout = machine.intrinsics.global("clearTimeout").unwrap();
+    let proxy_ctor = machine.intrinsics.global("Proxy").unwrap();
+    let revocable_fn = machine.get_named_property(proxy_ctor, "revocable").unwrap();
+    let cb = install_test_fn(&mut machine, "noop", noop_cb);
+
+    let target = machine
+        .call_value(set_timeout, Value::UNDEFINED, &[cb, Value::int32(60_000)])
+        .unwrap();
+    let empty_handler = machine
+        .allocate(HeapEntry::Object {
+            properties: PropertyMap::default(),
+            prototype: Some(machine.intrinsics.object_prototype),
+            boxed_primitive: None,
+            extensible: true,
+        })
+        .unwrap();
+    let proxy = machine
+        .construct_value(proxy_ctor, &[target, empty_handler])
+        .unwrap();
+    let nested_proxy = machine
+        .construct_value(proxy_ctor, &[proxy, empty_handler])
+        .unwrap();
+
+    // `nested_proxy.unref()` returns `nested_proxy` and unrefs the underlying timer.
+    let unref_fn = machine.get_named_property(nested_proxy, "unref").unwrap();
+    let unref_ret = machine.call_value(unref_fn, nested_proxy, &[]).unwrap();
+    assert_eq!(unref_ret, nested_proxy);
+
+    let has_ref_fn = machine.get_named_property(proxy, "hasRef").unwrap();
+    assert_eq!(
+        machine.call_value(has_ref_fn, proxy, &[]).unwrap(),
+        Value::FALSE
+    );
+    assert_eq!(
+        machine.call_value(has_ref_fn, target, &[]).unwrap(),
+        Value::FALSE
+    );
+    assert!(!machine.has_refed_timers());
+
+    // `proxy.ref()` re-refs the underlying timer and returns `proxy`.
+    let ref_fn = machine.get_named_property(proxy, "ref").unwrap();
+    let ref_ret = machine.call_value(ref_fn, proxy, &[]).unwrap();
+    assert_eq!(ref_ret, proxy);
+    assert_eq!(
+        machine.call_value(has_ref_fn, target, &[]).unwrap(),
+        Value::TRUE
+    );
+    assert!(machine.has_refed_timers());
+
+    // `clearTimeout(proxy)` cancels the underlying live timer.
+    machine
+        .call_value(clear_timeout, Value::UNDEFINED, &[proxy])
+        .unwrap();
+    assert!(!machine.has_pending_timers());
+    assert_eq!(shared.borrow().cancelled, vec![1]);
+
+    // A second proxied timer unrefed through `proxy.unref()` lets `machine.run()` exit immediately.
+    let target2 = machine
+        .call_value(set_timeout, Value::UNDEFINED, &[cb, Value::int32(60_000)])
+        .unwrap();
+    let proxy2 = machine
+        .construct_value(proxy_ctor, &[target2, empty_handler])
+        .unwrap();
+    let unref2 = machine.get_named_property(proxy2, "unref").unwrap();
+    machine.call_value(unref2, proxy2, &[]).unwrap();
+
+    // Revoked proxy throws TypeError across `ref`, `unref`, `hasRef`, and `clearTimeout`.
+    let revocable = machine
+        .call_value(revocable_fn, proxy_ctor, &[target2, empty_handler])
+        .unwrap();
+    let revoked_proxy = machine.get_named_property(revocable, "proxy").unwrap();
+    let revoke = machine.get_named_property(revocable, "revoke").unwrap();
+    machine.call_value(revoke, Value::UNDEFINED, &[]).unwrap();
+    for method in [ref_fn, unref_fn, has_ref_fn] {
+        let err = machine
+            .call_value(method, revoked_proxy, &[])
+            .expect_err("revoked proxy receiver must throw TypeError");
+        assert!(matches!(
+            err,
+            EvalFailure::Throw(ThrowOrigin::TypeError { .. })
+        ));
+    }
+    let clear_err = machine
+        .call_value(clear_timeout, Value::UNDEFINED, &[revoked_proxy])
+        .expect_err("clearTimeout on revoked proxy must throw TypeError");
+    assert!(matches!(
+        clear_err,
+        EvalFailure::Throw(ThrowOrigin::TypeError { .. })
+    ));
+
+    machine.run().unwrap();
+    assert_eq!(shared.borrow().wait_calls, 0);
+    assert_eq!(shared.borrow().cancelled, vec![1, 2]);
 }

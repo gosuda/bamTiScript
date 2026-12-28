@@ -297,3 +297,41 @@ check("#309 interval self-unref and dynamic unref release the event loop", `
 `, {
   stdout: "tick1:true\ntick2:true\nreleased:false:false:false\n",
 });
+
+check("#309 proxy-wrapped Timeout forwards ref, unref, hasRef, and clearTimeout", `
+  const raw = setTimeout(() => process.stdout.write("unreachable-raw"), 60000);
+  const proxied = new Proxy(raw, {});
+  const nested = new Proxy(proxied, {});
+  const unrefRet = nested.unref();
+  process.stdout.write(
+    "unref:" + (unrefRet === nested) + ":" + proxied.hasRef() + ":" + raw.hasRef() + "\\n",
+  );
+  const refRet = proxied.ref();
+  process.stdout.write(
+    "ref:" + (refRet === proxied) + ":" + proxied.hasRef() + ":" + raw.hasRef() + "\\n",
+  );
+  proxied.unref();
+
+  const cancelledTarget = setTimeout(() => process.stdout.write("cancelled-fired"), 1);
+  clearTimeout(new Proxy(cancelledTarget, {}));
+
+  const proto = Object.getPrototypeOf(raw);
+  const rev = Proxy.revocable(raw, {});
+  rev.revoke();
+  for (const name of ["ref", "unref", "hasRef"]) {
+    let threw = false;
+    try {
+      proto[name].call(rev.proxy);
+    } catch (e) {
+      threw = e instanceof TypeError;
+    }
+    process.stdout.write("revoked-" + name + ":" + threw + "\\n");
+  }
+`, {
+  stdout:
+    "unref:true:false:false\n"
+    + "ref:true:true:true\n"
+    + "revoked-ref:true\n"
+    + "revoked-unref:true\n"
+    + "revoked-hasRef:true\n",
+});

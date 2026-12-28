@@ -417,6 +417,7 @@ impl<'a, H: Host> Machine<'a, H> {
         pending: ModulePending,
         entry: ModuleId,
     ) -> Result<Execution, RuntimeError> {
+        let mut batch_sequence_end = 0_u64;
         loop {
             self.drain_microtasks_automatic()?;
             if self
@@ -425,24 +426,27 @@ impl<'a, H: Host> Machine<'a, H> {
             {
                 break;
             }
-            if !self.has_refed_timers() {
-                return Err(self.program_error(
-                    entry,
-                    RuntimeErrorKind::ModuleEvaluationStalled { module: entry },
-                ));
-            }
-            match self.wait_for_timer_expiry_state()? {
-                TimerWait::Ready => {}
-                TimerWait::Stale => continue,
-                TimerWait::Idle => {
-                    return Err(
-                        self.checkpoint_error(RuntimeErrorKind::TimerProviderFailure {
-                            message: "the timer provider lost a live machine timer".to_owned(),
-                        }),
-                    );
+            if !self.has_due_batch_timers(batch_sequence_end) {
+                if !self.has_refed_timers() {
+                    return Err(self.program_error(
+                        entry,
+                        RuntimeErrorKind::ModuleEvaluationStalled { module: entry },
+                    ));
                 }
+                match self.wait_for_timer_expiry_state()? {
+                    TimerWait::Ready => {}
+                    TimerWait::Stale => continue,
+                    TimerWait::Idle => {
+                        return Err(self.checkpoint_error(
+                            RuntimeErrorKind::TimerProviderFailure {
+                                message: "the timer provider lost a live machine timer".to_owned(),
+                            },
+                        ));
+                    }
+                }
+                batch_sequence_end = self.begin_ready_timer_batch()?;
             }
-            let run = self.run_one_expired_timer()?;
+            let run = self.run_expired_timer_with_cutoff(false, Some(batch_sequence_end))?;
             if let Some(exception) = run.uncaught.into_iter().next() {
                 return Err(self.checkpoint_error(RuntimeErrorKind::UncaughtThrow {
                     value: exception.value,
@@ -456,20 +460,57 @@ impl<'a, H: Host> Machine<'a, H> {
             .map_err(|kind| self.program_error(entry, kind))?
     }
 
+    fn has_due_batch_timers(&self, batch_sequence_end: u64) -> bool {
+        self.ready_timers
+            .iter()
+            .any(|&(_, sequence)| sequence < batch_sequence_end)
+    }
+
+    fn begin_ready_timer_batch(&mut self) -> Result<u64, RuntimeError> {
+        if self.timer_checkpoint_active {
+            return Err(self.checkpoint_error(RuntimeErrorKind::TimerCheckpointReentry));
+        }
+        self.timer_checkpoint_active = true;
+        let poll_result = self
+            .poll_timer_expiries()
+            .map_err(|kind| self.checkpoint_error(kind));
+        self.timer_checkpoint_active = false;
+        poll_result?;
+        Ok(self.next_timer_sequence.unwrap_or(u64::MAX))
+    }
+
     /// Runs at most one expired live timer callback.
     ///
     /// This explicit checkpoint never drains microtasks. Expiry reports only
     /// advance a monotonic watermark; visible delivery is ordered by the
     /// machine-owned `(deadline, sequence)` key.
     pub fn run_one_expired_timer(&mut self) -> Result<TimerRun, RuntimeError> {
+        self.run_expired_timer_with_cutoff(true, None)
+    }
+
+    fn run_expired_timer_with_cutoff(
+        &mut self,
+        poll_first: bool,
+        sequence_cutoff: Option<u64>,
+    ) -> Result<TimerRun, RuntimeError> {
         if self.timer_checkpoint_active {
             return Err(self.checkpoint_error(RuntimeErrorKind::TimerCheckpointReentry));
         }
         self.timer_checkpoint_active = true;
         let result = (|| {
-            self.poll_timer_expiries()
-                .map_err(|kind| self.checkpoint_error(kind))?;
-            let Some(order) = self.ready_timers.first().copied() else {
+            if poll_first {
+                self.poll_timer_expiries()
+                    .map_err(|kind| self.checkpoint_error(kind))?;
+            }
+            let next_order = match sequence_cutoff {
+                Some(cutoff) => self
+                    .ready_timers
+                    .iter()
+                    .copied()
+                    .find(|&(_, sequence)| sequence < cutoff),
+                None => self.ready_timers.first().copied(),
+            };
+            let Some(order) = next_order else {
                 return Ok(TimerRun::default());
             };
             let Some(id) = self.timers.iter().find_map(|(id, timer)| {
@@ -703,11 +744,20 @@ impl<'a, H: Host> Machine<'a, H> {
     /// instead of spinning. Existing fuel bounds recursive jobs and timers;
     /// exhausted work fails with [`RuntimeErrorKind::FuelExhausted`].
     pub(crate) fn run_to_quiescence(&mut self) -> Result<(), RuntimeError> {
+        let mut batch_sequence_end = self
+            .ready_timers
+            .iter()
+            .map(|&(_, sequence)| sequence.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         loop {
             self.drain_microtasks_automatic()?;
             self.check_cancel()
                 .map_err(|kind| self.checkpoint_error(kind))?;
-            if self.has_refed_timers() {
+            if !self.has_due_batch_timers(batch_sequence_end) {
+                if !self.has_refed_timers() {
+                    return Ok(());
+                }
                 match self.wait_for_timer_expiry_state()? {
                     TimerWait::Ready => {}
                     TimerWait::Stale => continue,
@@ -719,20 +769,19 @@ impl<'a, H: Host> Machine<'a, H> {
                         ));
                     }
                 }
-                self.check_cancel()
-                    .map_err(|kind| self.checkpoint_error(kind))?;
-                let run = self.run_one_expired_timer()?;
-                if let Some(exception) = run.uncaught.into_iter().next() {
-                    return Err(self.checkpoint_error(RuntimeErrorKind::UncaughtThrow {
-                        value: exception.value,
-                        origin: exception.origin,
-                        constructor_name: None,
-                        message: None,
-                    }));
-                }
-                continue;
+                batch_sequence_end = self.begin_ready_timer_batch()?;
             }
-            return Ok(());
+            self.check_cancel()
+                .map_err(|kind| self.checkpoint_error(kind))?;
+            let run = self.run_expired_timer_with_cutoff(false, Some(batch_sequence_end))?;
+            if let Some(exception) = run.uncaught.into_iter().next() {
+                return Err(self.checkpoint_error(RuntimeErrorKind::UncaughtThrow {
+                    value: exception.value,
+                    origin: exception.origin,
+                    constructor_name: None,
+                    message: None,
+                }));
+            }
         }
     }
 
@@ -865,14 +914,12 @@ impl<'a, H: Host> Machine<'a, H> {
                 (number as u64, None)
             }
             Some(Decoded::HeapRef(_)) => {
-                match self.runtime_slot(handle).ok().flatten().and_then(|index| {
-                    match &self.heap[index] {
-                        HeapEntry::Timeout { id, generation, .. } => Some((*id, Some(*generation))),
-                        _ => None,
-                    }
-                }) {
-                    Some(pair) => pair,
-                    None => return Ok(()),
+                let Some(index) = self.resolve_timeout_slot(handle)? else {
+                    return Ok(());
+                };
+                match &self.heap[index] {
+                    HeapEntry::Timeout { id, generation, .. } => (*id, Some(*generation)),
+                    _ => return Ok(()),
                 }
             }
             _ => return Ok(()),
@@ -905,51 +952,73 @@ impl<'a, H: Host> Machine<'a, H> {
         Ok(())
     }
 
+    fn resolve_timeout_slot(&self, handle: Value) -> Result<Option<usize>, EvalFailure> {
+        let mut current = handle;
+        loop {
+            let Some(Decoded::HeapRef(_)) = current.decode() else {
+                return Ok(None);
+            };
+            let Some(index) = self.runtime_slot(current).map_err(EvalFailure::Runtime)? else {
+                return Ok(None);
+            };
+            match &self.heap[index] {
+                HeapEntry::Timeout { .. } => return Ok(Some(index)),
+                HeapEntry::Proxy { record } => match record.live_target() {
+                    Some(target) => current = target,
+                    None => {
+                        return Err(EvalFailure::Throw(ThrowOrigin::TypeError {
+                            operation: "operation on revoked Proxy",
+                        }));
+                    }
+                },
+                _ => return Ok(None),
+            }
+        }
+    }
+
     pub(crate) fn set_timeout_ref(
         &mut self,
         handle: Value,
         refed: bool,
     ) -> Result<(), EvalFailure> {
-        let Some(Decoded::HeapRef(_)) = handle.decode() else {
-            return Ok(());
-        };
-        let Some(index) = self.runtime_slot(handle).map_err(EvalFailure::Runtime)? else {
+        let Some(index) = self.resolve_timeout_slot(handle)? else {
             return Ok(());
         };
         let ref_key = self.intrinsics.builtins.timeout_ref_key();
-        let (id, generation, needs_define) = match &mut self.heap[index] {
+        let Self {
+            heap,
+            shapes,
+            timers,
+            ..
+        } = self;
+        let (id, generation) = match &mut heap[index] {
             HeapEntry::Timeout {
                 id,
                 generation,
                 properties,
                 ..
             } => {
-                let updated = if let Some(ref key) = ref_key
-                    && let Some(Property::Data { value, .. }) =
-                        properties.get_mut(&self.shapes, key)
-                {
-                    *value = Value::boolean(refed);
-                    true
-                } else {
-                    false
-                };
-                (*id, *generation, !updated)
+                if let Some(key) = ref_key {
+                    if let Some(Property::Data { value, .. }) = properties.get_mut(shapes, &key) {
+                        *value = Value::boolean(refed);
+                    } else {
+                        properties.insert(
+                            shapes,
+                            key,
+                            Property::Data {
+                                value: Value::boolean(refed),
+                                writable: true,
+                                enumerable: false,
+                                configurable: false,
+                            },
+                        );
+                    }
+                }
+                (*id, *generation)
             }
             _ => return Ok(()),
         };
-        if needs_define && let Some(key) = ref_key {
-            self.define_descriptor(
-                handle,
-                key,
-                Property::Data {
-                    value: Value::boolean(refed),
-                    writable: true,
-                    enumerable: false,
-                    configurable: false,
-                },
-            )?;
-        }
-        if let Some(live_record) = self.timers.get_mut(&id)
+        if let Some(live_record) = timers.get_mut(&id)
             && live_record.generation == generation
         {
             live_record.refed = refed;
@@ -958,10 +1027,7 @@ impl<'a, H: Host> Machine<'a, H> {
     }
 
     pub(crate) fn timeout_has_ref(&self, handle: Value) -> Result<Option<bool>, EvalFailure> {
-        let Some(Decoded::HeapRef(_)) = handle.decode() else {
-            return Ok(None);
-        };
-        let Some(index) = self.runtime_slot(handle).map_err(EvalFailure::Runtime)? else {
+        let Some(index) = self.resolve_timeout_slot(handle)? else {
             return Ok(None);
         };
         let ref_key = self.intrinsics.builtins.timeout_ref_key();
