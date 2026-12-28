@@ -242,6 +242,59 @@ fn conditional_callback_in_either_branch_infers_the_common_input_in_both_orders(
     }
 }
 
+thread_local! {
+    pub(super) static DEEP_CONDITIONAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn deep_variance_classifies_reference_chains_in_linear_work() {
+    for depth in [1, 4, 8, 16] {
+        let source = format!(
+            "interface Box<X> {{ value: X }}
+             type Chain<T> = {}T extends number ? T : never{};
+             type Trigger = number;",
+            "Box<".repeat(depth),
+            ">".repeat(depth),
+        );
+        DEEP_CONDITIONAL_VISITS.set(0);
+        let codes = checker_codes(&source);
+        assert!(codes.is_empty(), "depth {depth}: {codes:?}");
+        let wrappers_and_branches = depth + 3;
+        let visits = DEEP_CONDITIONAL_VISITS.get();
+        assert!(
+            (depth..=wrappers_and_branches).contains(&visits),
+            "depth {depth}: {visits} subtree classifications"
+        );
+    }
+}
+
+#[test]
+fn deep_variance_reclassifies_same_source_id_after_reparse() {
+    for input in ["T | never | T | never", "T extends number ? T : never"] {
+        let declarations = format!(
+            "type Handler<T> = {{
+                 run: (arg: {input}) => void;
+                 tag: string extends string ? string : never;
+             }};
+             declare function choose<T>(a: Handler<T>, b: Handler<T>): T;
+             declare const many: Handler<number>;
+             declare const one: Handler<1>;"
+        );
+        DEEP_CONDITIONAL_VISITS.set(0);
+        let codes = checker_codes(&format!(
+            "{declarations}
+             const accepted: 1 = choose(many, one);"
+        ));
+        assert!(codes.is_empty(), "{input}: {codes:?}");
+        assert!(DEEP_CONDITIONAL_VISITS.get() > 0, "{input}");
+        let codes = checker_codes(&format!(
+            "{declarations}
+             const rejected: 2 = choose(one, many);"
+        ));
+        assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()], "{input}");
+    }
+}
+
 #[test]
 fn matching_conditional_nested_inside_object_signature_and_reference_preserves_variance() {
     let codes = checker_codes(

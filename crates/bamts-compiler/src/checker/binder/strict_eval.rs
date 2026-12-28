@@ -118,58 +118,72 @@ fn clear_preseeded_variance_error_nodes() {
     PRESEEDED_VARIANCE_ERROR_NODES.with(|nodes| nodes.borrow_mut().clear());
 }
 
+type ConditionalMemo = HashMap<NodeId, bool>;
+
 pub(crate) fn type_node_has_conditional(node: &Ty) -> bool {
+    conditional_in(node, &mut type_node_has_conditional)
+}
+
+fn conditional_in(node: &Ty, contains: &mut impl FnMut(&Ty) -> bool) -> bool {
     match node.data() {
         TypeNode::Conditional(_) => true,
-        TypeNode::Parenthesized(inner) | TypeNode::Array(inner) => type_node_has_conditional(inner),
-        TypeNode::Operator { operand, .. } => type_node_has_conditional(operand),
-        TypeNode::Union(members) | TypeNode::Intersection(members) => {
-            members.iter().any(type_node_has_conditional)
-        }
+        TypeNode::Parenthesized(inner) | TypeNode::Array(inner) => contains(inner),
+        TypeNode::Operator { operand, .. } => contains(operand),
+        TypeNode::Union(members) | TypeNode::Intersection(members) => members.iter().any(contains),
         TypeNode::Tuple(tuple) => tuple
             .elements
             .iter()
-            .any(|element| type_node_has_conditional(&element.type_node)),
+            .any(|element| contains(&element.type_node)),
         TypeNode::IndexedAccess(indexed) => {
-            type_node_has_conditional(&indexed.object_type)
-                || type_node_has_conditional(&indexed.index_type)
+            contains(&indexed.object_type) || contains(&indexed.index_type)
         }
         TypeNode::Reference(reference) => reference
             .type_arguments
             .as_ref()
-            .is_some_and(|list| list.arguments.iter().any(type_node_has_conditional)),
-        TypeNode::Function(function) => function_type_has_conditional(function),
-        TypeNode::Constructor(constructor) => function_type_has_conditional(&constructor.function),
-        TypeNode::Object(object) => object.members.iter().any(type_member_has_conditional),
+            .is_some_and(|list| list.arguments.iter().any(contains)),
+        TypeNode::Function(function) => function_type_has_conditional(function, contains),
+        TypeNode::Constructor(constructor) => {
+            function_type_has_conditional(&constructor.function, contains)
+        }
+        TypeNode::Object(object) => object
+            .members
+            .iter()
+            .any(|member| type_member_has_conditional(member, contains)),
         _ => false,
     }
 }
 
-fn function_type_has_conditional(function: &FunctionType) -> bool {
+fn function_type_has_conditional(
+    function: &FunctionType,
+    contains: &mut impl FnMut(&Ty) -> bool,
+) -> bool {
     function
         .parameters
         .iter()
-        .any(|parameter| type_node_has_conditional(&parameter.type_annotation.data().type_node))
-        || type_node_has_conditional(&function.return_type)
+        .any(|parameter| contains(&parameter.type_annotation.data().type_node))
+        || contains(&function.return_type)
 }
 
-fn type_member_has_conditional(member: &TypeMemberNode) -> bool {
+fn type_member_has_conditional(
+    member: &TypeMemberNode,
+    contains: &mut impl FnMut(&Ty) -> bool,
+) -> bool {
     match member.data() {
         TypeMember::Property(property) => property
             .type_annotation
             .as_ref()
-            .is_some_and(|annotation| type_node_has_conditional(&annotation.data().type_node)),
-        TypeMember::Method(method) => function_type_has_conditional(&method.function),
-        TypeMember::Call(call) => function_type_has_conditional(&call.function),
+            .is_some_and(|annotation| contains(&annotation.data().type_node)),
+        TypeMember::Method(method) => function_type_has_conditional(&method.function, contains),
+        TypeMember::Call(call) => function_type_has_conditional(&call.function, contains),
         TypeMember::Construct(construct) => {
-            function_type_has_conditional(&construct.function.function)
+            function_type_has_conditional(&construct.function.function, contains)
         }
         TypeMember::Index(index) => {
             index
                 .parameters
                 .iter()
-                .any(|param| type_node_has_conditional(&param.type_annotation.data().type_node))
-                || type_node_has_conditional(&index.type_annotation.data().type_node)
+                .any(|param| contains(&param.type_annotation.data().type_node))
+                || contains(&index.type_annotation.data().type_node)
         }
         TypeMember::Missing(_) => false,
     }
@@ -2027,7 +2041,8 @@ impl<'src> Binder<'src> {
             let diagnostic_count = self.diagnostics.len();
             let pending_count = self.pending_constraint_checks.len();
             let outer_saw_conditional = self.saw_conditional_type_node;
-            let deep_template = self.resolve_deep_variance_type(node, scope);
+            let deep_template =
+                self.resolve_deep_variance_type(node, scope, &mut ConditionalMemo::new());
             self.saw_conditional_type_node = outer_saw_conditional;
             self.diagnostics.truncate(diagnostic_count);
             self.pending_constraint_checks.truncate(pending_count);
@@ -2074,20 +2089,49 @@ impl<'src> Binder<'src> {
         }
     }
 
-    fn resolve_deep_variance_type(&mut self, node: &'src Ty, scope: ScopeId) -> TypeId {
+    fn deep_variance_has_conditional(
+        &self,
+        node: &Ty,
+        memo: &mut ConditionalMemo,
+    ) -> Result<bool, CheckCancelled> {
+        if let Some(&found) = memo.get(&node.id()) {
+            return Ok(found);
+        }
+        self.check_cancel()?;
+        #[cfg(test)]
+        crate::checker::variance_tests::DEEP_CONDITIONAL_VISITS.with(|visits| {
+            visits.set(visits.get() + 1);
+        });
+        let mut status = Ok(());
+        let found = conditional_in(node, &mut |child| match self
+            .deep_variance_has_conditional(child, memo)
+        {
+            Ok(found) => found,
+            Err(err) => {
+                status = Err(err);
+                true
+            }
+        });
+        status?;
+        memo.insert(node.id(), found);
+        Ok(found)
+    }
+
+    fn resolve_deep_variance_type(
+        &mut self,
+        node: &'src Ty,
+        scope: ScopeId,
+        memo: &mut ConditionalMemo,
+    ) -> TypeId {
         if self.check_cancel().is_err()
             || PRESEEDED_VARIANCE_ERROR_NODES.with(|nodes| nodes.borrow().contains(&node.id()))
         {
             return self.types.error_type();
         }
-        if let Some(&preseeded) = self.type_nodes.get(&node.id())
-            && matches!(self.types.get(preseeded), Type::Error)
-            && !matches!(node.data(), TypeNode::Conditional(_))
-            && !type_node_has_conditional(node)
-        {
-            return preseeded;
-        }
-        if !type_node_has_conditional(node) {
+        let Ok(has_conditional) = self.deep_variance_has_conditional(node, memo) else {
+            return self.types.error_type();
+        };
+        if !has_conditional {
             return self
                 .type_nodes
                 .get(&node.id())
@@ -2096,20 +2140,22 @@ impl<'src> Binder<'src> {
         }
         match node.data() {
             TypeNode::Conditional(conditional) => {
-                let true_type = self.resolve_deep_variance_type(&conditional.true_type, scope);
-                let false_type = self.resolve_deep_variance_type(&conditional.false_type, scope);
+                let true_type =
+                    self.resolve_deep_variance_type(&conditional.true_type, scope, memo);
+                let false_type =
+                    self.resolve_deep_variance_type(&conditional.false_type, scope, memo);
                 self.types.intersection(vec![true_type, false_type])
             }
-            TypeNode::Parenthesized(inner) => self.resolve_deep_variance_type(inner, scope),
+            TypeNode::Parenthesized(inner) => self.resolve_deep_variance_type(inner, scope, memo),
             TypeNode::Union(members) | TypeNode::Intersection(members) => {
                 let resolved: Vec<TypeId> = members
                     .iter()
-                    .map(|member| self.resolve_deep_variance_type(member, scope))
+                    .map(|member| self.resolve_deep_variance_type(member, scope, memo))
                     .collect();
                 self.types.intersection(resolved)
             }
             TypeNode::Array(element) => {
-                let element = self.resolve_deep_variance_type(element, scope);
+                let element = self.resolve_deep_variance_type(element, scope, memo);
                 self.types.array(element)
             }
             TypeNode::Tuple(tuple) => {
@@ -2120,7 +2166,7 @@ impl<'src> Binder<'src> {
                     suffix: Vec::new(),
                 };
                 for element in &tuple.elements {
-                    let resolved = self.resolve_deep_variance_type(&element.type_node, scope);
+                    let resolved = self.resolve_deep_variance_type(&element.type_node, scope, memo);
                     if element.rest {
                         self.push_variance_tuple_rest(&mut shape, resolved);
                     } else if shape.rest.is_some() {
@@ -2136,26 +2182,27 @@ impl<'src> Binder<'src> {
             }
             TypeNode::Operator { operator, operand } => match operator {
                 TypeOperator::Keyof => {
-                    let resolved = self.resolve_deep_variance_type(operand, scope);
+                    let resolved = self.resolve_deep_variance_type(operand, scope, memo);
                     self.types.keyof(resolved)
                 }
-                TypeOperator::Readonly => self.resolve_deep_variance_type(operand, scope),
+                TypeOperator::Readonly => self.resolve_deep_variance_type(operand, scope, memo),
                 TypeOperator::Unique => {
-                    let _ = self.resolve_deep_variance_type(operand, scope);
+                    let _ = self.resolve_deep_variance_type(operand, scope, memo);
                     self.types.error_type()
                 }
             },
             TypeNode::IndexedAccess(indexed) => {
-                let object = self.resolve_deep_variance_type(&indexed.object_type, scope);
-                let index = self.resolve_deep_variance_type(&indexed.index_type, scope);
+                let object = self.resolve_deep_variance_type(&indexed.object_type, scope, memo);
+                let index = self.resolve_deep_variance_type(&indexed.index_type, scope, memo);
                 self.types.intern(Type::IndexedAccess { object, index })
             }
             TypeNode::Function(function) => {
-                let signature = self.resolve_deep_variance_signature(function, scope);
+                let signature = self.resolve_deep_variance_signature(function, scope, memo);
                 self.types.intern(Type::Function(signature))
             }
             TypeNode::Constructor(constructor) => {
-                let signature = self.resolve_deep_variance_signature(&constructor.function, scope);
+                let signature =
+                    self.resolve_deep_variance_signature(&constructor.function, scope, memo);
                 self.types.object_type_with_members(ObjectType {
                     properties: Vec::new(),
                     call_signatures: Vec::new(),
@@ -2172,11 +2219,11 @@ impl<'src> Binder<'src> {
                 })
             }
             TypeNode::Object(object) => {
-                let members = self.resolve_deep_variance_members(&object.members, scope);
+                let members = self.resolve_deep_variance_members(&object.members, scope, memo);
                 self.types.object_type_with_members(members)
             }
             TypeNode::Reference(reference) => {
-                self.resolve_deep_variance_reference(reference, scope, node.id(), node.range())
+                self.resolve_deep_variance_reference(reference, scope, node, memo)
             }
             _ => self
                 .type_nodes
@@ -2190,6 +2237,7 @@ impl<'src> Binder<'src> {
         &mut self,
         function: &'src FunctionType,
         scope: ScopeId,
+        memo: &mut ConditionalMemo,
     ) -> FunctionSignature {
         let child = self.new_scope(ScopeKind::Function, Some(scope));
         self.bind_type_parameters(function.type_parameters.as_ref(), child);
@@ -2198,8 +2246,11 @@ impl<'src> Binder<'src> {
             if self.identifier_text(&parameter.name).as_ref() == "this" {
                 continue;
             }
-            let type_id =
-                self.resolve_deep_variance_type(&parameter.type_annotation.data().type_node, child);
+            let type_id = self.resolve_deep_variance_type(
+                &parameter.type_annotation.data().type_node,
+                child,
+                memo,
+            );
             parameters.push(FunctionParameter::new_declared(
                 self.identifier_text(&parameter.name).into_owned(),
                 type_id,
@@ -2207,7 +2258,7 @@ impl<'src> Binder<'src> {
                 parameter.rest,
             ));
         }
-        let declared_return = self.resolve_deep_variance_type(&function.return_type, child);
+        let declared_return = self.resolve_deep_variance_type(&function.return_type, child, memo);
         let return_type = self.project_published_member_type(declared_return, false);
         let (type_parameters, type_parameter_bounds) =
             self.signature_type_parameters(function.type_parameters.as_ref(), child);
@@ -2226,6 +2277,7 @@ impl<'src> Binder<'src> {
         &mut self,
         members: &'src [TypeMemberNode],
         scope: ScopeId,
+        memo: &mut ConditionalMemo,
     ) -> ObjectType {
         let mut object = ObjectType {
             properties: Vec::new(),
@@ -2247,9 +2299,11 @@ impl<'src> Binder<'src> {
                     if let Some(protocol) = self.intrinsic_symbol_iterator_protocol(&property.name)
                     {
                         let method = match &property.type_annotation {
-                            Some(annotation) => {
-                                self.resolve_deep_variance_type(&annotation.data().type_node, scope)
-                            }
+                            Some(annotation) => self.resolve_deep_variance_type(
+                                &annotation.data().type_node,
+                                scope,
+                                memo,
+                            ),
                             None => self.types.any(),
                         };
                         let prop = IteratorProperty::new(method, property.optional);
@@ -2266,9 +2320,11 @@ impl<'src> Binder<'src> {
                     if let Some(name) = self.property_key(&property.name) {
                         let declared = property.type_annotation.is_some();
                         let type_id = match &property.type_annotation {
-                            Some(annotation) => {
-                                self.resolve_deep_variance_type(&annotation.data().type_node, scope)
-                            }
+                            Some(annotation) => self.resolve_deep_variance_type(
+                                &annotation.data().type_node,
+                                scope,
+                                memo,
+                            ),
                             None => self.types.any(),
                         };
                         let entry = PropertyType::new(name, property.optional, type_id)
@@ -2284,7 +2340,8 @@ impl<'src> Binder<'src> {
                 }
                 TypeMember::Method(method) => {
                     if let Some(protocol) = self.intrinsic_symbol_iterator_protocol(&method.name) {
-                        let sig = self.resolve_deep_variance_signature(&method.function, scope);
+                        let sig =
+                            self.resolve_deep_variance_signature(&method.function, scope, memo);
                         let method_type = self.types.intern(Type::Function(sig));
                         let prop =
                             IteratorProperty::new(method_type, method.optional).with_method(true);
@@ -2299,7 +2356,8 @@ impl<'src> Binder<'src> {
                         continue;
                     }
                     if let Some(name) = self.property_key(&method.name) {
-                        let sig = self.resolve_deep_variance_signature(&method.function, scope);
+                        let sig =
+                            self.resolve_deep_variance_signature(&method.function, scope, memo);
                         let type_id = self.types.intern(Type::Function(sig));
                         object.properties.push(
                             PropertyType::new(name, method.optional, type_id)
@@ -2311,12 +2369,15 @@ impl<'src> Binder<'src> {
                 TypeMember::Call(call) => {
                     object
                         .call_signatures
-                        .push(self.resolve_deep_variance_signature(&call.function, scope));
+                        .push(self.resolve_deep_variance_signature(&call.function, scope, memo));
                 }
                 TypeMember::Construct(construct) => {
                     object.construct_signatures.push(ConstructEntry {
-                        signature: self
-                            .resolve_deep_variance_signature(&construct.function.function, scope),
+                        signature: self.resolve_deep_variance_signature(
+                            &construct.function.function,
+                            scope,
+                            memo,
+                        ),
                         is_abstract: construct.function.is_abstract,
                     });
                 }
@@ -2328,6 +2389,7 @@ impl<'src> Binder<'src> {
                             let type_id = self.resolve_deep_variance_type(
                                 &parameter.type_annotation.data().type_node,
                                 scope,
+                                memo,
                             );
                             FunctionParameter::new_declared(
                                 self.identifier_text(&parameter.name).into_owned(),
@@ -2337,8 +2399,11 @@ impl<'src> Binder<'src> {
                             )
                         })
                         .collect();
-                    let value_type = self
-                        .resolve_deep_variance_type(&index.type_annotation.data().type_node, scope);
+                    let value_type = self.resolve_deep_variance_type(
+                        &index.type_annotation.data().type_node,
+                        scope,
+                        memo,
+                    );
                     object.index_signatures.push(IndexSignature {
                         readonly: index.readonly,
                         enum_reverse: false,
@@ -2357,14 +2422,16 @@ impl<'src> Binder<'src> {
         &mut self,
         reference: &'src TypeReference,
         scope: ScopeId,
-        reference_id: NodeId,
-        range: TextRange,
+        node: &'src Ty,
+        memo: &mut ConditionalMemo,
     ) -> TypeId {
+        let reference_id = node.id();
+        let range = node.range();
         let explicit_arguments: Option<Vec<TypeId>> =
             reference.type_arguments.as_ref().map(|list| {
                 list.arguments
                     .iter()
-                    .map(|argument| self.resolve_deep_variance_type(argument, scope))
+                    .map(|argument| self.resolve_deep_variance_type(argument, scope, memo))
                     .collect()
             });
         match &reference.name {
