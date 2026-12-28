@@ -77,6 +77,40 @@ pub(crate) fn install<H: Host>(
     );
     put_text(heap, atoms, shapes, process, "version", "v24.18.0");
     put(heap, atoms, shapes, process, "versions", versions);
+    let exit_code_getter = register(
+        heap,
+        atoms,
+        shapes,
+        builtins,
+        BuiltinDef {
+            name: "get",
+            length: 0,
+            handler: process_get_exit_code::<H>,
+        },
+    );
+    let exit_code_setter = register(
+        heap,
+        atoms,
+        shapes,
+        builtins,
+        BuiltinDef {
+            name: "set",
+            length: 1,
+            handler: process_set_exit_code::<H>,
+        },
+    );
+    define_data(
+        heap,
+        shapes,
+        process,
+        PropertyKey::Named(atoms.intern(EcmaString::encode("exitCode"))),
+        Property::Accessor {
+            getter: Some(exit_code_getter),
+            setter: Some(exit_code_setter),
+            enumerable: true,
+            configurable: false,
+        },
+    );
     for (name, length, handler) in [
         ("exit", 1, process_exit::<H> as _),
         ("nextTick", 1, process_next_tick::<H> as _),
@@ -635,6 +669,91 @@ fn stderr_write<H: Host>(
     stream_write(machine, args, true)
 }
 
+const MIN_SAFE_EXIT_INTEGER: f64 = -9_007_199_254_740_991.0;
+const MAX_SAFE_EXIT_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+fn parse_process_exit_code<H: Host>(
+    machine: &mut Machine<'_, H>,
+    arg: Value,
+) -> Result<i32, EvalFailure> {
+    if let Some(raw) = arg.as_int32() {
+        return Ok(raw as i32);
+    }
+    let number = if let Some(Decoded::Number(number)) = arg.decode() {
+        number
+    } else if let Some(text) = machine.string_value(arg) {
+        if text.is_empty() {
+            return Err(throw_coded_error(
+                machine,
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                "The 'code' argument must be of type number",
+            ));
+        }
+        let parsed = crate::parse_number(&text);
+        if parsed.is_nan() {
+            return Err(throw_coded_error(
+                machine,
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                "The 'code' argument must be of type number",
+            ));
+        }
+        parsed
+    } else {
+        return Err(throw_coded_error(
+            machine,
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            "The 'code' argument must be of type number",
+        ));
+    };
+    if !number.is_finite()
+        || number.fract() != 0.0
+        || !(MIN_SAFE_EXIT_INTEGER..=MAX_SAFE_EXIT_INTEGER).contains(&number)
+    {
+        return Err(throw_coded_error(
+            machine,
+            "RangeError",
+            "ERR_OUT_OF_RANGE",
+            "The value of 'code' is out of range",
+        ));
+    }
+    Ok(crate::to_int32(number))
+}
+
+fn process_get_exit_code<H: Host>(
+    machine: &mut Machine<'_, H>,
+    _this: Value,
+    _args: &[Value],
+    _constructing: bool,
+) -> Result<BuiltinOutcome, EvalFailure> {
+    let value = match machine.exit_code {
+        Some(code) => Value::int32(code as u32),
+        None => Value::UNDEFINED,
+    };
+    Ok(BuiltinOutcome::Value(value))
+}
+
+fn process_set_exit_code<H: Host>(
+    machine: &mut Machine<'_, H>,
+    _this: Value,
+    args: &[Value],
+    _constructing: bool,
+) -> Result<BuiltinOutcome, EvalFailure> {
+    match args.first().copied() {
+        None => machine.clear_process_exit_code(),
+        Some(arg) if arg == Value::UNDEFINED || matches!(arg.decode(), Some(Decoded::Null)) => {
+            machine.clear_process_exit_code();
+        }
+        Some(arg) => {
+            let code = parse_process_exit_code(machine, arg)?;
+            machine.set_process_exit_code(code);
+        }
+    }
+    Ok(BuiltinOutcome::Value(Value::UNDEFINED))
+}
+
 fn process_exit<H: Host>(
     machine: &mut Machine<'_, H>,
     _this: Value,
@@ -642,53 +761,12 @@ fn process_exit<H: Host>(
     _constructing: bool,
 ) -> Result<BuiltinOutcome, EvalFailure> {
     let code = match args.first().copied() {
-        None => machine.host.exit_code().unwrap_or(0),
-        Some(arg) if arg == Value::UNDEFINED => machine.host.exit_code().unwrap_or(0),
+        None => machine.exiting_exit_code(0),
+        Some(arg) if arg == Value::UNDEFINED => machine.exiting_exit_code(0),
         Some(arg) if matches!(arg.decode(), Some(Decoded::Null)) => 0,
-        Some(arg) => {
-            if let Some(raw) = arg.as_int32() {
-                raw as i32
-            } else if let Some(Decoded::Number(number)) = arg.decode() {
-                if !number.is_finite() || number.fract() != 0.0 {
-                    return Err(throw_coded_error(
-                        machine,
-                        "RangeError",
-                        "ERR_OUT_OF_RANGE",
-                        "The value of 'code' is out of range",
-                    ));
-                }
-                crate::to_int32(number)
-            } else if let Some(text) = machine.string_value(arg) {
-                let utf8 = text.to_utf8_lossy();
-                if utf8.trim().is_empty() {
-                    return Err(throw_coded_error(
-                        machine,
-                        "TypeError",
-                        "ERR_INVALID_ARG_TYPE",
-                        "The 'code' argument must be of type number",
-                    ));
-                }
-                let parsed = crate::parse_number(&text);
-                if !parsed.is_finite() || parsed.fract() != 0.0 {
-                    return Err(throw_coded_error(
-                        machine,
-                        "TypeError",
-                        "ERR_INVALID_ARG_TYPE",
-                        "The 'code' argument must be of type number",
-                    ));
-                }
-                crate::to_int32(parsed)
-            } else {
-                return Err(throw_coded_error(
-                    machine,
-                    "TypeError",
-                    "ERR_INVALID_ARG_TYPE",
-                    "The 'code' argument must be of type number",
-                ));
-            }
-        }
+        Some(arg) => parse_process_exit_code(machine, arg)?,
     };
-    machine.host.set_exit_code(code);
+    machine.set_process_exit_code(code);
     machine.exiting = true;
     Err(EvalFailure::Runtime(crate::RuntimeErrorKind::Cancelled))
 }
@@ -1134,6 +1212,9 @@ mod tests {
         fn set_exit_code(&mut self, code: i32) {
             self.exit_code = Some(code);
         }
+        fn clear_exit_code(&mut self) {
+            self.exit_code = None;
+        }
         fn env(&self, name: &str) -> Option<&str> {
             self.env.get(name).map(String::as_str)
         }
@@ -1445,5 +1526,170 @@ mod tests {
             })
         ));
         assert_eq!(tight_machine.machine_bytes, 0);
+    }
+
+    #[test]
+    fn process_exit_code_accessor_validates_coerces_clears_and_propagates_to_completion() {
+        use bamts_bytecode::Register;
+
+        let mut host = CapturingHost::new();
+        {
+            let program = blank_program();
+            let mut machine = Machine::new(&program, &mut host, Limits::default());
+            let initial =
+                super::process_get_exit_code(&mut machine, Value::UNDEFINED, &[], false).unwrap();
+            assert!(
+                matches!(initial, crate::intrinsics::BuiltinOutcome::Value(v) if v == Value::UNDEFINED)
+            );
+
+            super::process_set_exit_code(
+                &mut machine,
+                Value::UNDEFINED,
+                &[Value::int32(17)],
+                false,
+            )
+            .unwrap();
+            assert_eq!(machine.exit_code, Some(17));
+            let got_17 =
+                super::process_get_exit_code(&mut machine, Value::UNDEFINED, &[], false).unwrap();
+            assert!(
+                matches!(got_17, crate::intrinsics::BuiltinOutcome::Value(v) if v == Value::int32(17))
+            );
+
+            let str_code = machine
+                .allocate(HeapEntry::String(EcmaString::encode(" -5 ")))
+                .unwrap();
+            super::process_set_exit_code(&mut machine, Value::UNDEFINED, &[str_code], false)
+                .unwrap();
+            assert_eq!(machine.exit_code, Some(-5));
+            let got_neg5 =
+                super::process_get_exit_code(&mut machine, Value::UNDEFINED, &[], false).unwrap();
+            assert!(matches!(
+                got_neg5,
+                crate::intrinsics::BuiltinOutcome::Value(v) if v == Value::int32((-5_i32) as u32)
+            ));
+
+            // 2 ** 40 is a safe integer that wraps modulo 2^32 to 0, matching Node's Int32 slot.
+            super::process_set_exit_code(
+                &mut machine,
+                Value::UNDEFINED,
+                &[Value::number(1_099_511_627_776.0)],
+                false,
+            )
+            .unwrap();
+            assert_eq!(machine.exit_code, Some(0));
+
+            super::process_set_exit_code(
+                &mut machine,
+                Value::UNDEFINED,
+                &[Value::int32(19)],
+                false,
+            )
+            .unwrap();
+
+            // Invalid inputs throw coded errors without clobbering the active exitCode.
+            let empty_str = machine
+                .allocate(HeapEntry::String(EcmaString::encode("")))
+                .unwrap();
+            let bad_str = machine
+                .allocate(HeapEntry::String(EcmaString::encode("abc")))
+                .unwrap();
+            let frac_str = machine
+                .allocate(HeapEntry::String(EcmaString::encode("1.5")))
+                .unwrap();
+            for (bad, expected_code) in [
+                (empty_str, "ERR_INVALID_ARG_TYPE"),
+                (bad_str, "ERR_INVALID_ARG_TYPE"),
+                (Value::TRUE, "ERR_INVALID_ARG_TYPE"),
+                (Value::number(1.5), "ERR_OUT_OF_RANGE"),
+                (frac_str, "ERR_OUT_OF_RANGE"),
+                (Value::number(f64::NAN), "ERR_OUT_OF_RANGE"),
+                (Value::number(f64::INFINITY), "ERR_OUT_OF_RANGE"),
+                (Value::number(9_007_199_254_740_992.0), "ERR_OUT_OF_RANGE"),
+            ] {
+                let err =
+                    super::process_set_exit_code(&mut machine, Value::UNDEFINED, &[bad], false)
+                        .unwrap_err();
+                let crate::EvalFailure::ThrowValue(err_obj) = err else {
+                    panic!("expected coded JS error object");
+                };
+                let code_val = machine.get_named_property(err_obj, "code").unwrap();
+                assert_eq!(
+                    machine.string_value(code_val).unwrap().to_utf8_lossy(),
+                    expected_code
+                );
+                assert_eq!(machine.exit_code, Some(19));
+            }
+
+            // Clearing via null or undefined resets both Machine and Host state.
+            super::process_set_exit_code(&mut machine, Value::UNDEFINED, &[Value::NULL], false)
+                .unwrap();
+            assert_eq!(machine.exit_code, None);
+            let cleared =
+                super::process_get_exit_code(&mut machine, Value::UNDEFINED, &[], false).unwrap();
+            assert!(
+                matches!(cleared, crate::intrinsics::BuiltinOutcome::Value(v) if v == Value::UNDEFINED)
+            );
+        }
+        assert_eq!(host.exit_code, None);
+
+        // Bytecode program setting `process.exitCode = 29` and finishing normally propagates 29.
+        let code = Module::new(
+            vec![
+                Constant::String(EcmaString::encode("entry")),
+                Constant::String(EcmaString::encode("process")),
+                Constant::String(EcmaString::encode("exitCode")),
+                Constant::Int32(29),
+            ],
+            vec![Function::new(
+                None,
+                0,
+                0,
+                3,
+                FunctionFlags::default(),
+                vec![
+                    Instruction::LoadGlobal {
+                        dst: Register::new(0),
+                        name: ConstantId::new(1),
+                    },
+                    Instruction::LoadConst {
+                        dst: Register::new(1),
+                        constant: ConstantId::new(2),
+                    },
+                    Instruction::LoadConst {
+                        dst: Register::new(2),
+                        constant: ConstantId::new(3),
+                    },
+                    Instruction::SetProperty {
+                        object: Register::new(0),
+                        key: Register::new(1),
+                        value: Register::new(2),
+                    },
+                    Instruction::Halt,
+                ],
+                Vec::new(),
+            )],
+            FunctionId::new(0),
+        )
+        .verify()
+        .expect("verified exitCode module");
+        let program = Program::link(
+            vec![ProgramModule {
+                name: ConstantId::new(0),
+                code,
+                edges: Vec::new(),
+                bindings: Vec::new(),
+                exports: Vec::new(),
+            }],
+            ModuleId::new(0),
+        )
+        .expect("linked exitCode program");
+
+        let mut vm_host = CapturingHost::new();
+        let vm_exec = Machine::new(&program, &mut vm_host, Limits::default())
+            .run()
+            .expect("vm normal completion");
+        assert_eq!(vm_exec.outcome.exit_code, 29);
+        assert_eq!(vm_host.exit_code, Some(29));
     }
 }

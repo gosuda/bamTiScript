@@ -234,7 +234,7 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
         let result: Result<Execution, RuntimeError> = (|| {
             self.machine.borrow_mut().instantiate_modules()?;
             let entry = self.program.entry();
-            let execution = if self.machine.borrow().module_graph_suspends(entry) {
+            let mut execution = if self.machine.borrow().module_graph_suspends(entry) {
                 self.machine
                     .borrow_mut()
                     .evaluate_instantiated_module(entry)?
@@ -254,8 +254,16 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
             };
             if self.machine.borrow().exiting {
                 self.machine.borrow_mut().cancel_pending_timers_on_exit();
+                execution.outcome.exit_code = self
+                    .machine
+                    .borrow()
+                    .exiting_exit_code(execution.outcome.exit_code);
             } else {
                 self.machine.borrow_mut().run_to_quiescence()?;
+                execution.outcome.exit_code = self
+                    .machine
+                    .borrow()
+                    .effective_exit_code(execution.outcome.exit_code);
             }
             Ok(execution)
         })();
@@ -270,9 +278,7 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                 let exit_code = self
                     .machine
                     .borrow()
-                    .host
-                    .exit_code()
-                    .unwrap_or(self.exit_code.get());
+                    .exiting_exit_code(self.exit_code.get());
                 Ok(Execution {
                     outcome: ExecutionOutcome {
                         stdout: self.stdout.borrow().clone(),

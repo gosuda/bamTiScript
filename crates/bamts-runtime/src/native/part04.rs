@@ -616,11 +616,18 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                     ))
                 })?
             };
-            self.machine
-                .borrow_mut()
-                .run_to_quiescence()
-                .map_err(NativeError::Runtime)?;
-            Ok(execution.outcome)
+            let mut outcome = execution.outcome;
+            if self.machine.borrow().exiting {
+                self.machine.borrow_mut().cancel_pending_timers_on_exit();
+                outcome.exit_code = self.machine.borrow().exiting_exit_code(outcome.exit_code);
+            } else {
+                self.machine
+                    .borrow_mut()
+                    .run_to_quiescence()
+                    .map_err(NativeError::Runtime)?;
+                outcome.exit_code = self.machine.borrow().effective_exit_code(outcome.exit_code);
+            }
+            Ok(outcome)
         })();
         self.machine.borrow_mut().clear_kept_alive_for_job();
         if self.machine.borrow().exiting
@@ -637,9 +644,7 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
             let exit_code = self
                 .machine
                 .borrow()
-                .host
-                .exit_code()
-                .unwrap_or(self.exit_code.get());
+                .exiting_exit_code(self.exit_code.get());
             return Ok(ExecutionOutcome {
                 stdout: self.stdout.borrow().clone(),
                 exit_code,

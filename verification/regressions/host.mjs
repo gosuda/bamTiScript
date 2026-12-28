@@ -129,3 +129,60 @@ check("#304 environment lookup and reflection follow the same mutations", `
 check("#305 process.platform matches the local Node target", `
   process.stdout.write(process.platform);
 `, { stdout: process.platform });
+
+check("#308 process.exitCode getter and setter validate, coerce, clear and propagate", `
+  const desc = Object.getOwnPropertyDescriptor(process, "exitCode");
+  process.stdout.write([
+    String(process.exitCode),
+    typeof desc.get,
+    typeof desc.set,
+    desc.enumerable,
+    desc.configurable,
+  ].join(" ") + "\\n");
+
+  process.exitCode = "23";
+  process.stdout.write(process.exitCode + ":" + typeof process.exitCode + "\\n");
+
+  for (const invalid of ["", "abc", true, 1.5, "1.5", NaN, Infinity, 2 ** 53]) {
+    try {
+      process.exitCode = invalid;
+      process.stdout.write("unexpected\\n");
+    } catch (error) {
+      process.stdout.write(error.name + ":" + error.code + "\\n");
+    }
+  }
+  process.stdout.write("preserved:" + process.exitCode + "\\n");
+
+  process.exitCode = null;
+  process.stdout.write("null:" + process.exitCode + "\\n");
+  process.exitCode = 11;
+  process.exitCode = undefined;
+  process.stdout.write("undef:" + process.exitCode + "\\n");
+
+  setTimeout(() => {
+    Promise.resolve().then(() => {
+      process.exitCode = 17;
+    });
+  }, 1);
+`, {
+  status: 17,
+  stdout: "undefined function function true false\n"
+    + "23:number\n"
+    + "TypeError:ERR_INVALID_ARG_TYPE\n"
+    + "TypeError:ERR_INVALID_ARG_TYPE\n"
+    + "TypeError:ERR_INVALID_ARG_TYPE\n"
+    + "RangeError:ERR_OUT_OF_RANGE\n"
+    + "RangeError:ERR_OUT_OF_RANGE\n"
+    + "RangeError:ERR_OUT_OF_RANGE\n"
+    + "RangeError:ERR_OUT_OF_RANGE\n"
+    + "RangeError:ERR_OUT_OF_RANGE\n"
+    + "preserved:23\n"
+    + "null:undefined\n"
+    + "undef:undefined\n",
+});
+
+check("#308 process.exit without arguments honors process.exitCode", `
+  process.exitCode = "19";
+  process.exit();
+  process.stdout.write("unreachable");
+`, { status: 19 });
