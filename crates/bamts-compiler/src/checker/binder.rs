@@ -263,6 +263,24 @@ impl Scope {
 /// in `types` and the class's own name is a Class binding, so both stay
 /// visible. [`Binder::lookup_value`] and [`SemanticModel::lookup_value`]
 /// share this rule so post-check consumers observe checker resolution.
+fn sibling_module_binds_symbol(
+    sibling: &SemanticModel,
+    symbol: &Symbol,
+    sibling_id: SymbolId,
+) -> bool {
+    let module_scope = sibling.module_scope();
+    if symbol.scope() != module_scope
+        || symbol.parent().is_some()
+        || symbol.kind() == SymbolKind::Import
+    {
+        return false;
+    }
+    let scope = sibling.scope(module_scope);
+    let name = symbol.name();
+    (!symbol.kind().occupies_value() || scope.value(name) == Some(sibling_id))
+        && (!symbol.kind().occupies_type() || scope.type_binding(name) == Some(sibling_id))
+}
+
 fn lookup_value_in(
     scopes: &[Scope],
     symbols: &[Symbol],
@@ -11450,20 +11468,13 @@ impl<'src> Binder<'src> {
             u32::try_from(self.symbols.len()).expect("symbol count fits in u32");
         for sibling in siblings {
             self.check_cancel()?;
-            let sibling_scope = sibling.module_scope();
             for (index, symbol) in sibling.symbols().iter().enumerate() {
                 self.check_cancel()?;
-                if symbol.scope() != sibling_scope {
-                    continue;
-                }
-                if symbol.parent().is_some() {
-                    continue;
-                }
-                if symbol.kind() == SymbolKind::Import {
-                    continue;
-                }
                 let sibling_id =
                     SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
+                if !sibling_module_binds_symbol(sibling, symbol, sibling_id) {
+                    continue;
+                }
                 let name = symbol.name().to_owned();
                 let occupies_value = symbol.kind().occupies_value();
                 let occupies_type = symbol.kind().occupies_type();

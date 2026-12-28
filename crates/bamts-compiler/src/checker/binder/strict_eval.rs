@@ -7,7 +7,7 @@ use super::{
     PropertyType, STATEMENT_NOT_ALLOWED_IN_AMBIENT_CONTEXT,
     STATEMENT_NOT_ALLOWED_IN_AMBIENT_CONTEXT_MESSAGE, ScopeId, ScopeKind, SemanticModel, SymbolId,
     SymbolKind, TupleShape, Type, TypeDef, TypeId, TypeState, TypeTable,
-    constructor_with_members_in, source_is_module,
+    constructor_with_members_in, sibling_module_binds_symbol, source_is_module,
 };
 use crate::checker::diagnostic_messages::{Args, by_u32};
 use crate::checker::{
@@ -713,16 +713,12 @@ impl FingerprintCache {
             return Ok(cached);
         }
         let mut fp = TransitiveTypeFingerprinter::new(sibling, cancel);
-        let sibling_scope = sibling.module_scope();
         for (index, symbol) in sibling.symbols().iter().enumerate() {
             fp.poll()?;
-            if symbol.scope() != sibling_scope
-                || symbol.parent().is_some()
-                || symbol.kind() == SymbolKind::Import
-            {
+            let sibling_id = SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
+            if !sibling_module_binds_symbol(sibling, symbol, sibling_id) {
                 continue;
             }
-            let sibling_id = SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
             fp.feed_str(symbol.name());
             fp.feed_hash(&symbol.kind());
             fp.visit_symbol(sibling_id)?;
@@ -870,18 +866,14 @@ impl<'src> Binder<'src> {
         let mut pending = Vec::new();
         for &sibling in siblings {
             self.check_cancel()?;
-            let sibling_scope = sibling.module_scope();
             let source_types = sibling.types();
             for (index, symbol) in sibling.symbols().iter().enumerate() {
                 self.check_cancel()?;
-                if symbol.scope() != sibling_scope
-                    || symbol.parent().is_some()
-                    || symbol.kind() == SymbolKind::Import
-                {
-                    continue;
-                }
                 let sibling_id =
                     SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
+                if !sibling_module_binds_symbol(sibling, symbol, sibling_id) {
+                    continue;
+                }
                 let name = symbol.name().to_owned();
                 let occupies_value = symbol.kind().occupies_value();
                 let occupies_type = symbol.kind().occupies_type();

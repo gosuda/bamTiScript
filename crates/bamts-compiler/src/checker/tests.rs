@@ -6122,6 +6122,16 @@ fn imported_named_object_retains_member_types_across_modules() {
 }
 
 #[test]
+fn synthetic_sibling_class_copy_does_not_shadow_the_global_constructor() {
+    let checked = linked(&[";", "class Widget {}", "new Widget();"], &[]);
+    assert!(
+        program_codes(&checked).is_empty(),
+        "{:?}",
+        checked.diagnostics()
+    );
+}
+
+#[test]
 fn imported_generic_class_retains_instance_type_across_modules() {
     let checked = linked(
         &[
