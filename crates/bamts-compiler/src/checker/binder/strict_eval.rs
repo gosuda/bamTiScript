@@ -17,8 +17,8 @@ use crate::checker::{
 use crate::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::source::TextRange;
 use crate::syntax::{
-    EntityName, FunctionType, NodeId, SourceFile, Ty, TypeMember, TypeMemberNode, TypeNode,
-    TypeOperator, TypeReference,
+    Accessibility, EntityName, FunctionType, NodeId, SourceFile, Ty, TypeMember, TypeMemberNode,
+    TypeNode, TypeOperator, TypeReference,
 };
 
 #[derive(Default)]
@@ -247,6 +247,23 @@ enum FpNode {
 #[derive(Default)]
 struct ModelSubgraphCache {
     digests: HashMap<FpNode, u128>,
+    imported_class_keys: Option<HashMap<SymbolId, u128>>,
+}
+
+impl ModelSubgraphCache {
+    fn imported_class_key(&self, node: FpNode) -> Option<u128> {
+        let FpNode::Symbol(symbol) = node else {
+            return None;
+        };
+        self.imported_class_keys.as_ref()?.get(&symbol).copied()
+    }
+
+    fn feed_imported_class(&self, node: FpNode, hash: &mut Fnv128) {
+        if let Some(key) = self.imported_class_key(node) {
+            hash.feed_byte(0xA2);
+            hash.feed_u128(key);
+        }
+    }
 }
 
 fn emit_opt_type<F>(
@@ -271,6 +288,30 @@ where
             Ok(())
         }
     }
+}
+
+fn emit_member_origin<F>(
+    access: Accessibility,
+    owner: Option<SymbolId>,
+    hasher: &mut Option<&mut Fnv128>,
+    visit_edge: &mut F,
+) -> Result<(), CheckCancelled>
+where
+    F: FnMut(&mut Option<&mut Fnv128>, FpNode) -> Result<(), CheckCancelled>,
+{
+    if let Some(h) = hasher.as_deref_mut() {
+        h.feed_hash(&access);
+    }
+    if access == Accessibility::Public {
+        return Ok(());
+    }
+    if let Some(h) = hasher.as_deref_mut() {
+        h.feed_bool(owner.is_some());
+    }
+    if let Some(symbol) = owner {
+        visit_edge(hasher, FpNode::Symbol(symbol))?;
+    }
+    Ok(())
 }
 
 fn emit_bounds<F>(
@@ -588,8 +629,13 @@ where
                             h.feed_bool(prop.accessor());
                             h.feed_bool(prop.declared());
                             h.feed_bool(prop.is_method());
-                            h.feed_hash(&prop.access());
                         }
+                        emit_member_origin(
+                            prop.access(),
+                            prop.declaring_class(),
+                            &mut hasher,
+                            &mut visit_edge,
+                        )?;
                         visit_edge(&mut hasher, FpNode::Type(prop.type_id()))?;
                     }
                     if let Some(h) = hasher.as_deref_mut() {
@@ -635,6 +681,12 @@ where
                                 h.feed_bool(p.optional());
                                 h.feed_bool(p.is_method());
                             }
+                            emit_member_origin(
+                                p.access(),
+                                p.declaring_class(),
+                                &mut hasher,
+                                &mut visit_edge,
+                            )?;
                             visit_edge(&mut hasher, FpNode::Type(p.type_id()))?;
                         } else if let Some(h) = hasher.as_deref_mut() {
                             h.feed_byte(0);
@@ -889,6 +941,50 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
         })
     }
 
+    fn index_imported_classes(&mut self) -> Result<(), CheckCancelled> {
+        let model = self.model;
+        let module = model.scope(model.module_scope());
+        let mut keys = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut stack = Vec::new();
+        for (name, &binding) in module.values.iter().chain(&module.types) {
+            self.poll()?;
+            if model.symbol(binding).kind() != SymbolKind::Import {
+                continue;
+            }
+            let mut ordinal = 0;
+            stack.push(FpNode::Symbol(binding));
+            for &param in model.generic_type_parameters(binding).iter().rev() {
+                self.poll()?;
+                stack.push(FpNode::Symbol(param));
+            }
+            if let Some(key) = model.const_key_type(binding) {
+                stack.push(FpNode::Type(key));
+            }
+            stack.push(FpNode::Type(model.value_side_type(binding)));
+            while let Some(node) = stack.pop() {
+                self.poll()?;
+                if !seen.insert(node) {
+                    continue;
+                }
+                if let FpNode::Symbol(symbol) = node
+                    && model.types().classes.contains_key(&symbol)
+                {
+                    let mut key = Fnv128::new();
+                    key.feed_str(name);
+                    key.feed_usize(ordinal);
+                    keys.insert(symbol, key.0);
+                    ordinal += 1;
+                }
+                let start = stack.len();
+                Self::collect_edges(model, node, &mut self.steps, self.cancel, &mut stack)?;
+                stack[start..].reverse();
+            }
+        }
+        self.cache.imported_class_keys = Some(keys);
+        Ok(())
+    }
+
     fn node_sort_key(model: &SemanticModel, node: FpNode) -> (u8, usize, usize, &str, u32) {
         match node {
             FpNode::Symbol(sym) => {
@@ -909,9 +1005,17 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
     }
 
     fn finalize_scc(&mut self, scc: Vec<FpNode>, cyclic: bool) -> Result<(), CheckCancelled> {
+        if self.cache.imported_class_keys.is_none()
+            && scc.iter().any(|node| {
+                matches!(node, FpNode::Symbol(id) if self.model.types().classes.contains_key(id))
+            })
+        {
+            self.index_imported_classes()?;
+        }
         if !cyclic && scc.len() == 1 {
             let u = scc[0];
             let mut h = Fnv128::new();
+            self.cache.feed_imported_class(u, &mut h);
             let model = self.model;
             let cancel = self.cancel;
             let steps = &mut self.steps;
@@ -938,7 +1042,12 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
         let scc_set: HashSet<FpNode> = scc.iter().copied().collect();
         let mut roots = scc;
         let model = self.model;
-        roots.sort_by(|&a, &b| Self::node_sort_key(model, a).cmp(&Self::node_sort_key(model, b)));
+        roots.sort_by_key(|&node| {
+            (
+                std::cmp::Reverse(self.cache.imported_class_key(node)),
+                Self::node_sort_key(model, node),
+            )
+        });
 
         let mut ordinals: HashMap<FpNode, u32> = HashMap::with_capacity(roots.len());
         let mut order: Vec<FpNode> = Vec::with_capacity(roots.len());
@@ -986,6 +1095,7 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
                 Ok(())
             };
             for &u in &order {
+                self.cache.feed_imported_class(u, &mut scc_hash);
                 emit_fp_node(model, u, Some(&mut scc_hash), &mut poll, |hasher, child| {
                     if let Some(inner) = hasher.as_deref_mut() {
                         if let Some(&child_ord) = ordinals.get(&child) {
@@ -1280,6 +1390,171 @@ impl FingerprintCache {
         let hash = fp.hash.0;
         self.sibling_cache.insert(key, hash);
         Ok(hash)
+    }
+}
+
+#[cfg(test)]
+mod nominal_fingerprint_tests {
+    use std::sync::Arc;
+
+    use super::{FingerprintCache, ImportedSymbolType, SemanticModel};
+    use crate::checker::{ProgramCheckInput, ResolvedModuleEdge, check_program};
+    use crate::lint::{LintProfile, LintTable};
+    use crate::parser::parse;
+    use crate::scanner::scan;
+    use crate::source::{ScriptKind, SourceId, SourceText};
+
+    fn imported_classes() -> SemanticModel {
+        class_module(
+            "import { C as A } from './a'; import { C as B } from './b';",
+            [0, 1],
+        )
+    }
+
+    fn class_module(imports: &str, targets: [u32; 2]) -> SemanticModel {
+        let class = "export class C { private brand: number = 1; }";
+        let exports = format!(
+            "{imports}
+             export declare const same: [A, A];
+             export declare const split: [A, B];
+             export declare const nestedSame: {{ left: A[]; right: A[] }};
+             export declare const nestedSplit: {{ left: A[]; right: B[] }};
+             export declare const first: A;
+             export declare const second: B;"
+        );
+        let files = [(0, class), (1, class), (2, exports.as_str())].map(|(id, text)| {
+            let parsed = parse(scan(
+                SourceId::new(id),
+                ScriptKind::TypeScript,
+                Arc::new(SourceText::new(text).unwrap()),
+            ));
+            assert!(
+                parsed.diagnostics().is_empty(),
+                "{:?}",
+                parsed.diagnostics()
+            );
+            parsed
+        });
+        let module = SourceId::new(2);
+        let edges = [0, 1].map(|i| ResolvedModuleEdge {
+            from: module,
+            specifier: files[2].product().statements()[i].id(),
+            to: SourceId::new(targets[i]),
+        });
+        let checked = check_program(
+            ProgramCheckInput {
+                files: &files,
+                edges: &edges,
+            },
+            &LintTable::new(LintProfile::Default),
+        );
+        assert!(
+            !checked
+                .diagnostics()
+                .iter()
+                .any(|d| d.code().as_str().starts_with("BAMTS-C")),
+            "{:?}",
+            checked.diagnostics()
+        );
+        let model = checked.into_product().remove_file(module).unwrap();
+        let owner = |name: &str| {
+            let binding = model.lookup_value(model.module_scope(), name).unwrap();
+            let ty = model.types().get(model.symbol_type(binding));
+            let super::Type::AppliedClass { symbol, .. } = ty else {
+                panic!("{name} must resolve to a class, got {ty:?}")
+            };
+            *symbol
+        };
+        assert_ne!(
+            owner("first"),
+            owner("second"),
+            "independent classes must have distinct private owners"
+        );
+        model
+    }
+
+    fn fingerprint(cache: &mut FingerprintCache, model: &SemanticModel, name: &str) -> u128 {
+        let symbol = model.lookup_value(model.module_scope(), name).unwrap();
+        let item = ImportedSymbolType {
+            symbol,
+            source_model: model,
+            value_type_id: model.value_side_type(symbol),
+            type_parameters: &[],
+            type_plane_id: None,
+            const_key_type_id: model.const_key_type(symbol),
+            namespace_members: Vec::new(),
+        };
+        cache
+            .imported_binding_fingerprint(&item, &bamts_cancel::CancellationToken::new())
+            .unwrap()
+    }
+
+    #[test]
+    fn imported_fingerprints_distinguish_shared_and_distinct_private_classes() {
+        let model = imported_classes();
+        let mut cache = FingerprintCache::default();
+        for (left, right) in [("same", "split"), ("nestedSame", "nestedSplit")] {
+            assert_ne!(
+                fingerprint(&mut cache, &model, left),
+                fingerprint(&mut cache, &model, right),
+                "{left} and {right} have different private owners"
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_fingerprints_preserve_private_owners_across_cached_exports() {
+        let model = imported_classes();
+        let mut cache = FingerprintCache::default();
+        let first = fingerprint(&mut cache, &model, "first");
+        let second = fingerprint(&mut cache, &model, "second");
+        let namespace = |cache: &mut FingerprintCache, right: &str| {
+            let symbol = model.lookup_value(model.module_scope(), "first").unwrap();
+            let members = [("left", "first"), ("right", right)]
+                .into_iter()
+                .map(|(key, export)| {
+                    let id = model.lookup_value(model.module_scope(), export).unwrap();
+                    (
+                        bamts_bytecode::EcmaString::encode(key),
+                        model.value_side_type(id),
+                    )
+                })
+                .collect();
+            let item = ImportedSymbolType {
+                symbol,
+                source_model: &model,
+                value_type_id: model.types().object(),
+                type_parameters: &[],
+                type_plane_id: None,
+                const_key_type_id: None,
+                namespace_members: members,
+            };
+            cache
+                .imported_binding_fingerprint(&item, &bamts_cancel::CancellationToken::new())
+                .unwrap()
+        };
+        assert_ne!(
+            namespace(&mut cache, "first"),
+            namespace(&mut cache, "second")
+        );
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn imported_fingerprints_survive_reordered_class_materialization() {
+        let original = imported_classes();
+        let rebuilt = class_module(
+            "import { C as B } from './b'; import { C as A } from './a'; declare const extra: boolean;",
+            [1, 0],
+        );
+        let mut cache = FingerprintCache::default();
+        for name in ["nestedSplit", "same", "split", "first", "second"] {
+            assert_eq!(
+                fingerprint(&mut cache, &original, name),
+                fingerprint(&mut cache, &rebuilt, name),
+                "rebuilding {name} must not expose allocation order"
+            );
+        }
     }
 }
 
