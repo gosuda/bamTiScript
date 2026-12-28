@@ -729,7 +729,7 @@ impl GcState {
             check_value(registry, heap);
         }
         for waiter in machine.async_waiters.values() {
-            check_value(waiter.promise);
+            check_value(waiter.promise, heap);
         }
         for timer in machine.timers.values() {
             check_value(timer.callback, heap);
