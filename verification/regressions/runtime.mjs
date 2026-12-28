@@ -290,6 +290,7 @@ process.stdout.write([
     ints.toSorted().join("|"),
     ints.toSpliced(1, 2, 99).join("|"),
     ints.with(2, 77).join("|"),
+    ints.slice(4, 1).length,
 ].join(" ") + "\n")
 
 const floats = [1.5, -0, NaN, 0, -Infinity, 1e21]
@@ -367,5 +368,5 @@ for (let step = 0; step < 120; step++) {
 }
 process.stdout.write([mutIdx, shrinkIdx, cyclicOut, protoSetterHits, packedFill[1], total].join(" ") + "\n")
 `,
-    '3 5 -1 -1 true false 2147483647 2|2147483647|0|-2147483648|2|10 -2147483648|0|10|2|2|2147483647 10|99|0|2147483647|2 10|2|77|0|2147483647|2\n1 3 -1 true 1.5,0,NaN,0,-Infinity,1e+21 true true true true\n2 -1  1 9 14760\n',
+    '3 5 -1 -1 true false 2147483647 2|2147483647|0|-2147483648|2|10 -2147483648|0|10|2|2|2147483647 10|99|0|2147483647|2 10|2|77|0|2147483647|2 0\n1 3 -1 true 1.5,0,NaN,0,-Infinity,1e+21 true true true true\n2 -1  1 9 14760\n',
 )

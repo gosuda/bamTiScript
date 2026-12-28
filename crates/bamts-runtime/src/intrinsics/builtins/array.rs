@@ -1315,7 +1315,8 @@ pub(super) fn slice<H: Host>(
         let count = end.saturating_sub(start);
         let target = array_species_create(machine, object, count)?;
         keep_root(machine, depth, target);
-        if let Some((source_slot, _)) = packed_numeric_kind(machine, object, end)
+        if count > 0
+            && let Some((source_slot, _)) = packed_numeric_kind(machine, object, end)
             && let Some(target_slot) = plain_writable_target_slot(machine, target, count)
             && source_slot != target_slot
         {

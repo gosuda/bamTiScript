@@ -609,6 +609,18 @@ mod tests {
         .unwrap();
         let sliced = invoke(&mut machine, source, "slice", &[Value::int32(1)]).unwrap();
         assert_eq!(stored_kind(&machine, sliced), Some(ArrayElementKind::Int32));
+        let reversed_bounds = invoke(
+            &mut machine,
+            source,
+            "slice",
+            &[Value::int32(2), Value::int32(1)],
+        )
+        .unwrap();
+        assert_eq!(machine.array_length(reversed_bounds).unwrap(), 0);
+        assert_eq!(
+            stored_kind(&machine, reversed_bounds),
+            Some(ArrayElementKind::Int32)
+        );
         let reversed_copy = invoke(&mut machine, source, "toReversed", &[]).unwrap();
         assert_eq!(
             stored_kind(&machine, reversed_copy),
