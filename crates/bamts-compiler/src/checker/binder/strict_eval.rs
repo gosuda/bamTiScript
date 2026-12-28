@@ -169,38 +169,17 @@ fn type_node_has_nested_conditional(node: &Ty) -> bool {
 const FNV128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
-struct TransitiveTypeFingerprinter<'a> {
-    model: &'a SemanticModel,
-    cancel: &'a bamts_cancel::CancellationToken,
-    hash: u128,
-    steps: usize,
-    seen_types: HashMap<TypeId, u32>,
-    seen_symbols: HashMap<SymbolId, u32>,
-}
+#[derive(Clone, Copy)]
+struct Fnv128(u128);
 
-impl<'a> TransitiveTypeFingerprinter<'a> {
-    fn new(model: &'a SemanticModel, cancel: &'a bamts_cancel::CancellationToken) -> Self {
-        Self {
-            model,
-            cancel,
-            hash: FNV128_OFFSET,
-            steps: 0,
-            seen_types: HashMap::new(),
-            seen_symbols: HashMap::new(),
-        }
-    }
-
-    fn poll(&mut self) -> Result<(), CheckCancelled> {
-        if self.steps & 0xFF == 0 {
-            self.cancel.check()?;
-        }
-        self.steps = self.steps.wrapping_add(1);
-        Ok(())
+impl Fnv128 {
+    const fn new() -> Self {
+        Self(FNV128_OFFSET)
     }
 
     fn feed_byte(&mut self, byte: u8) {
-        self.hash ^= u128::from(byte);
-        self.hash = self.hash.wrapping_mul(FNV128_PRIME);
+        self.0 ^= u128::from(byte);
+        self.0 = self.0.wrapping_mul(FNV128_PRIME);
     }
 
     fn feed_bool(&mut self, flag: bool) {
@@ -208,6 +187,12 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
     }
 
     fn feed_u32(&mut self, value: u32) {
+        for byte in value.to_le_bytes() {
+            self.feed_byte(byte);
+        }
+    }
+
+    fn feed_u128(&mut self, value: u128) {
         for byte in value.to_le_bytes() {
             self.feed_byte(byte);
         }
@@ -232,7 +217,7 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
                 }
             }
         }
-        value.hash(&mut FnvAdapter(&mut self.hash));
+        value.hash(&mut FnvAdapter(&mut self.0));
     }
 
     fn feed_str(&mut self, value: &str) {
@@ -251,6 +236,613 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum FpNode {
+    Type(TypeId),
+    Symbol(SymbolId),
+}
+
+#[derive(Default)]
+struct ModelSubgraphCache {
+    digests: HashMap<FpNode, u128>,
+}
+
+fn emit_opt_type<F>(
+    opt: Option<TypeId>,
+    hasher: &mut Option<&mut Fnv128>,
+    visit_edge: &mut F,
+) -> Result<(), CheckCancelled>
+where
+    F: FnMut(&mut Option<&mut Fnv128>, FpNode) -> Result<(), CheckCancelled>,
+{
+    match opt {
+        Some(id) => {
+            if let Some(h) = hasher.as_deref_mut() {
+                h.feed_byte(1);
+            }
+            visit_edge(hasher, FpNode::Type(id))
+        }
+        None => {
+            if let Some(h) = hasher.as_deref_mut() {
+                h.feed_byte(0);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn emit_bounds<F>(
+    bounds: &[super::TypeParameterBounds],
+    hasher: &mut Option<&mut Fnv128>,
+    visit_edge: &mut F,
+) -> Result<(), CheckCancelled>
+where
+    F: FnMut(&mut Option<&mut Fnv128>, FpNode) -> Result<(), CheckCancelled>,
+{
+    if let Some(h) = hasher.as_deref_mut() {
+        h.feed_usize(bounds.len());
+    }
+    for bound in bounds {
+        emit_opt_type(bound.constraint(), hasher, visit_edge)?;
+        emit_opt_type(bound.default(), hasher, visit_edge)?;
+    }
+    Ok(())
+}
+
+fn emit_signature<F>(
+    sig: &FunctionSignature,
+    hasher: &mut Option<&mut Fnv128>,
+    poll: &mut impl FnMut() -> Result<(), CheckCancelled>,
+    visit_edge: &mut F,
+) -> Result<(), CheckCancelled>
+where
+    F: FnMut(&mut Option<&mut Fnv128>, FpNode) -> Result<(), CheckCancelled>,
+{
+    poll()?;
+    if let Some(h) = hasher.as_deref_mut() {
+        h.feed_usize(sig.type_parameters().len());
+    }
+    for &param in sig.type_parameters() {
+        visit_edge(hasher, FpNode::Symbol(param))?;
+    }
+    emit_bounds(sig.type_parameter_bounds(), hasher, visit_edge)?;
+    if let Some(h) = hasher.as_deref_mut() {
+        h.feed_usize(sig.parameters().len());
+    }
+    for param in sig.parameters() {
+        if let Some(h) = hasher.as_deref_mut() {
+            h.feed_str(param.name());
+            h.feed_bool(param.optional());
+            h.feed_bool(param.rest());
+            h.feed_bool(param.declared());
+        }
+        visit_edge(hasher, FpNode::Type(param.type_id()))?;
+    }
+    visit_edge(hasher, FpNode::Type(sig.return_type()))?;
+    emit_opt_type(sig.declared_return(), hasher, visit_edge)?;
+    if let Some(h) = hasher.as_deref_mut() {
+        h.feed_bool(sig.javascript());
+    }
+    Ok(())
+}
+
+fn emit_fp_node<F>(
+    model: &SemanticModel,
+    node: FpNode,
+    mut hasher: Option<&mut Fnv128>,
+    poll: &mut impl FnMut() -> Result<(), CheckCancelled>,
+    mut visit_edge: F,
+) -> Result<(), CheckCancelled>
+where
+    F: FnMut(&mut Option<&mut Fnv128>, FpNode) -> Result<(), CheckCancelled>,
+{
+    poll()?;
+    match node {
+        FpNode::Symbol(symbol) => {
+            if let Some(h) = hasher.as_deref_mut() {
+                h.feed_byte(0xA1);
+            }
+            let symbols = model.symbols();
+            if let Some(sym_data) = symbols.get(symbol.get() as usize) {
+                if let Some(h) = hasher.as_deref_mut() {
+                    h.feed_byte(1);
+                    h.feed_str(sym_data.name());
+                    h.feed_str(sym_data.display_name().unwrap_or(""));
+                    h.feed_hash(&sym_data.kind());
+                    h.feed_usize(sym_data.range().start().get());
+                    h.feed_usize(sym_data.range().end().get());
+                }
+            } else if let Some(h) = hasher.as_deref_mut() {
+                h.feed_byte(0);
+            }
+
+            let types = model.types();
+            emit_opt_type(
+                types.type_parameter_constraint(symbol),
+                &mut hasher,
+                &mut visit_edge,
+            )?;
+            emit_opt_type(
+                types.type_parameter_default(symbol),
+                &mut hasher,
+                &mut visit_edge,
+            )?;
+
+            if let Some(alias) = types.aliases.get(&symbol) {
+                if let Some(h) = hasher.as_deref_mut() {
+                    h.feed_byte(1);
+                    h.feed_bool(alias.bounds_ready);
+                    h.feed_usize(alias.parameters.len());
+                }
+                for &param in &alias.parameters {
+                    visit_edge(&mut hasher, FpNode::Symbol(param))?;
+                }
+                emit_bounds(&alias.bounds, &mut hasher, &mut visit_edge)?;
+                emit_opt_type(alias.template, &mut hasher, &mut visit_edge)?;
+                emit_opt_type(alias.variance_template, &mut hasher, &mut visit_edge)?;
+            } else if let Some(h) = hasher.as_deref_mut() {
+                h.feed_byte(0);
+            }
+
+            if let Some(class) = types.classes.get(&symbol) {
+                if let Some(h) = hasher.as_deref_mut() {
+                    h.feed_byte(1);
+                    h.feed_bool(class.bounds_ready);
+                    h.feed_usize(class.parameters.len());
+                }
+                for &param in &class.parameters {
+                    visit_edge(&mut hasher, FpNode::Symbol(param))?;
+                }
+                emit_bounds(&class.bounds, &mut hasher, &mut visit_edge)?;
+                if let Some(tpl) = &class.template {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(1);
+                        h.feed_u32(tpl.revision);
+                        h.feed_bool(matches!(tpl.state, super::ClassState::Final));
+                    }
+                    visit_edge(&mut hasher, FpNode::Type(tpl.raw))?;
+                } else if let Some(h) = hasher.as_deref_mut() {
+                    h.feed_byte(0);
+                }
+                if let Some(base) = class.base {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(1);
+                    }
+                    visit_edge(&mut hasher, FpNode::Symbol(base))?;
+                } else if let Some(h) = hasher.as_deref_mut() {
+                    h.feed_byte(0);
+                }
+            } else if let Some(h) = hasher.as_deref_mut() {
+                h.feed_byte(0);
+            }
+
+            emit_opt_type(
+                types.interface_structures.get(&symbol).copied(),
+                &mut hasher,
+                &mut visit_edge,
+            )?;
+        }
+        FpNode::Type(type_id) => {
+            if let Some(h) = hasher.as_deref_mut() {
+                h.feed_byte(0xB1);
+            }
+            match model.types().get(type_id) {
+                Type::Error => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(1);
+                    }
+                }
+                Type::Any => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(2);
+                    }
+                }
+                Type::Unknown => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(3);
+                    }
+                }
+                Type::Never => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(4);
+                    }
+                }
+                Type::Void => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(5);
+                    }
+                }
+                Type::Null => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(6);
+                    }
+                }
+                Type::Undefined => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(7);
+                    }
+                }
+                Type::Boolean => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(8);
+                    }
+                }
+                Type::Number => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(9);
+                    }
+                }
+                Type::BigInt => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(10);
+                    }
+                }
+                Type::String => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(11);
+                    }
+                }
+                Type::Symbol => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(12);
+                    }
+                }
+                Type::Object => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(13);
+                    }
+                }
+                Type::BooleanLiteral(v) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(14);
+                        h.feed_bool(*v);
+                    }
+                }
+                Type::NumberLiteral(v) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(15);
+                        h.feed_str(v);
+                    }
+                }
+                Type::StringLiteral(v) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(16);
+                        h.feed_ecma_str(v);
+                    }
+                }
+                Type::BigIntLiteral(v) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(17);
+                        h.feed_str(v);
+                    }
+                }
+                Type::Array(elem) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(18);
+                    }
+                    visit_edge(&mut hasher, FpNode::Type(*elem))?;
+                }
+                Type::Tuple(shape) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(19);
+                        h.feed_u32(shape.required);
+                        h.feed_usize(shape.prefix.len());
+                    }
+                    for (idx, &item) in shape.prefix.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            poll()?;
+                        }
+                        visit_edge(&mut hasher, FpNode::Type(item))?;
+                    }
+                    emit_opt_type(shape.rest, &mut hasher, &mut visit_edge)?;
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_usize(shape.suffix.len());
+                    }
+                    for (idx, &item) in shape.suffix.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            poll()?;
+                        }
+                        visit_edge(&mut hasher, FpNode::Type(item))?;
+                    }
+                }
+                Type::Union(members) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(20);
+                        h.feed_usize(members.len());
+                    }
+                    for (idx, &member) in members.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            poll()?;
+                        }
+                        visit_edge(&mut hasher, FpNode::Type(member))?;
+                    }
+                }
+                Type::Intersection(members) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(21);
+                        h.feed_usize(members.len());
+                    }
+                    for (idx, &member) in members.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            poll()?;
+                        }
+                        visit_edge(&mut hasher, FpNode::Type(member))?;
+                    }
+                }
+                Type::ObjectType(object) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(22);
+                        h.feed_usize(object.properties.len());
+                    }
+                    for (idx, prop) in object.properties.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            poll()?;
+                        }
+                        if let Some(h) = hasher.as_deref_mut() {
+                            h.feed_str(prop.name());
+                            h.feed_bool(prop.optional());
+                            h.feed_bool(prop.readonly());
+                            h.feed_bool(prop.getter_only());
+                            h.feed_bool(prop.accessor());
+                            h.feed_bool(prop.declared());
+                            h.feed_bool(prop.is_method());
+                            h.feed_hash(&prop.access());
+                        }
+                        visit_edge(&mut hasher, FpNode::Type(prop.type_id()))?;
+                    }
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_usize(object.call_signatures.len());
+                    }
+                    for sig in &object.call_signatures {
+                        emit_signature(sig, &mut hasher, poll, &mut visit_edge)?;
+                    }
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_usize(object.construct_signatures.len());
+                    }
+                    for entry in &object.construct_signatures {
+                        if let Some(h) = hasher.as_deref_mut() {
+                            h.feed_bool(entry.is_abstract);
+                        }
+                        emit_signature(&entry.signature, &mut hasher, poll, &mut visit_edge)?;
+                    }
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_usize(object.index_signatures.len());
+                    }
+                    for idx_sig in &object.index_signatures {
+                        if let Some(h) = hasher.as_deref_mut() {
+                            h.feed_bool(idx_sig.readonly);
+                            h.feed_bool(idx_sig.enum_reverse);
+                            h.feed_usize(idx_sig.parameters.len());
+                        }
+                        for param in &idx_sig.parameters {
+                            if let Some(h) = hasher.as_deref_mut() {
+                                h.feed_str(param.name());
+                            }
+                            visit_edge(&mut hasher, FpNode::Type(param.type_id()))?;
+                        }
+                        visit_edge(&mut hasher, FpNode::Type(idx_sig.value_type))?;
+                    }
+                    emit_opt_type(object.generator_return, &mut hasher, &mut visit_edge)?;
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_bool(object.intrinsic_async_iterator);
+                    }
+                    for iter_prop in [&object.iterator_property, &object.async_iterator_property] {
+                        if let Some(p) = iter_prop {
+                            if let Some(h) = hasher.as_deref_mut() {
+                                h.feed_byte(1);
+                                h.feed_bool(p.optional());
+                                h.feed_bool(p.is_method());
+                            }
+                            visit_edge(&mut hasher, FpNode::Type(p.type_id()))?;
+                        } else if let Some(h) = hasher.as_deref_mut() {
+                            h.feed_byte(0);
+                        }
+                    }
+                }
+                Type::Function(sig) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(23);
+                    }
+                    emit_signature(sig, &mut hasher, poll, &mut visit_edge)?;
+                }
+                Type::Named(sym) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(24);
+                    }
+                    visit_edge(&mut hasher, FpNode::Symbol(*sym))?;
+                }
+                Type::AppliedClass { symbol, arguments } => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(25);
+                    }
+                    visit_edge(&mut hasher, FpNode::Symbol(*symbol))?;
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_usize(arguments.len());
+                    }
+                    for (idx, &arg) in arguments.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            poll()?;
+                        }
+                        visit_edge(&mut hasher, FpNode::Type(arg))?;
+                    }
+                }
+                Type::AppliedAlias { symbol, arguments } => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(26);
+                    }
+                    visit_edge(&mut hasher, FpNode::Symbol(*symbol))?;
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_usize(arguments.len());
+                    }
+                    for (idx, &arg) in arguments.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            poll()?;
+                        }
+                        visit_edge(&mut hasher, FpNode::Type(arg))?;
+                    }
+                }
+                Type::NumericEnum(sym) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(27);
+                    }
+                    visit_edge(&mut hasher, FpNode::Symbol(*sym))?;
+                }
+                Type::EnumMember {
+                    enum_symbol,
+                    member_symbol,
+                    string_value,
+                } => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(28);
+                    }
+                    visit_edge(&mut hasher, FpNode::Symbol(*enum_symbol))?;
+                    visit_edge(&mut hasher, FpNode::Symbol(*member_symbol))?;
+                    if let Some(val) = string_value {
+                        if let Some(h) = hasher.as_deref_mut() {
+                            h.feed_byte(1);
+                            h.feed_ecma_str(val);
+                        }
+                    } else if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(0);
+                    }
+                }
+                Type::Keyof(inner) => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(29);
+                    }
+                    visit_edge(&mut hasher, FpNode::Type(*inner))?;
+                }
+                Type::IndexedAccess { object, index } => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(30);
+                    }
+                    visit_edge(&mut hasher, FpNode::Type(*object))?;
+                    visit_edge(&mut hasher, FpNode::Type(*index))?;
+                }
+                Type::Record {
+                    key,
+                    value,
+                    optional_value,
+                } => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(31);
+                    }
+                    visit_edge(&mut hasher, FpNode::Type(*key))?;
+                    visit_edge(&mut hasher, FpNode::Type(*value))?;
+                    emit_opt_type(*optional_value, &mut hasher, &mut visit_edge)?;
+                }
+                Type::This { owner, constraint } => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(32);
+                    }
+                    visit_edge(&mut hasher, FpNode::Symbol(*owner))?;
+                    visit_edge(&mut hasher, FpNode::Type(*constraint))?;
+                }
+                Type::ConstructorType {
+                    symbol,
+                    arguments,
+                    structural,
+                    ..
+                } => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(33);
+                    }
+                    visit_edge(&mut hasher, FpNode::Symbol(*symbol))?;
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_usize(arguments.len());
+                    }
+                    for (idx, &arg) in arguments.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            poll()?;
+                        }
+                        visit_edge(&mut hasher, FpNode::Type(arg))?;
+                    }
+                    visit_edge(&mut hasher, FpNode::Type(*structural))?;
+                }
+                Type::TypeQuery {
+                    name,
+                    arguments,
+                    target,
+                } => {
+                    if let Some(h) = hasher.as_deref_mut() {
+                        h.feed_byte(34);
+                        h.feed_str(name);
+                        h.feed_usize(arguments.len());
+                    }
+                    for (idx, &arg) in arguments.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            poll()?;
+                        }
+                        visit_edge(&mut hasher, FpNode::Type(arg))?;
+                    }
+                    visit_edge(&mut hasher, FpNode::Type(*target))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct TarjanFrame {
+    node: FpNode,
+    edge_start: usize,
+    edge_cursor: usize,
+    edge_end: usize,
+    self_loop: bool,
+}
+
+struct TransitiveTypeFingerprinter<'a> {
+    model: &'a SemanticModel,
+    cancel: &'a bamts_cancel::CancellationToken,
+    cache: &'a mut ModelSubgraphCache,
+    hash: Fnv128,
+    steps: usize,
+}
+
+impl<'a> TransitiveTypeFingerprinter<'a> {
+    fn new(
+        model: &'a SemanticModel,
+        cache: &'a mut ModelSubgraphCache,
+        cancel: &'a bamts_cancel::CancellationToken,
+    ) -> Self {
+        Self {
+            model,
+            cancel,
+            cache,
+            hash: Fnv128::new(),
+            steps: 0,
+        }
+    }
+
+    fn poll(&mut self) -> Result<(), CheckCancelled> {
+        if self.steps & 0xFF == 0 {
+            self.cancel.check()?;
+        }
+        self.steps = self.steps.wrapping_add(1);
+        Ok(())
+    }
+
+    fn feed_byte(&mut self, byte: u8) {
+        self.hash.feed_byte(byte);
+    }
+
+    fn feed_usize(&mut self, value: usize) {
+        self.hash.feed_usize(value);
+    }
+
+    fn feed_hash<T: std::hash::Hash>(&mut self, value: &T) {
+        self.hash.feed_hash(value);
+    }
+
+    fn feed_str(&mut self, value: &str) {
+        self.hash.feed_str(value);
+    }
+
+    fn feed_ecma_str(&mut self, value: &bamts_bytecode::EcmaString) {
+        self.hash.feed_ecma_str(value);
+    }
 
     fn visit_opt_type(&mut self, opt: Option<TypeId>) -> Result<(), CheckCancelled> {
         match opt {
@@ -265,327 +857,273 @@ impl<'a> TransitiveTypeFingerprinter<'a> {
         }
     }
 
-    fn visit_bounds(
-        &mut self,
-        bounds: &[super::TypeParameterBounds],
-    ) -> Result<(), CheckCancelled> {
-        self.feed_usize(bounds.len());
-        for bound in bounds {
-            self.visit_opt_type(bound.constraint())?;
-            self.visit_opt_type(bound.default())?;
-        }
-        Ok(())
-    }
-
-    fn visit_signature(&mut self, sig: &FunctionSignature) -> Result<(), CheckCancelled> {
-        self.poll()?;
-        self.feed_usize(sig.type_parameters().len());
-        for &param in sig.type_parameters() {
-            self.visit_symbol(param)?;
-        }
-        self.visit_bounds(sig.type_parameter_bounds())?;
-        self.feed_usize(sig.parameters().len());
-        for param in sig.parameters() {
-            self.feed_str(param.name());
-            self.feed_bool(param.optional());
-            self.feed_bool(param.rest());
-            self.feed_bool(param.declared());
-            self.visit_type(param.type_id())?;
-        }
-        self.visit_type(sig.return_type())?;
-        self.visit_opt_type(sig.declared_return())?;
-        self.feed_bool(sig.javascript());
+    fn visit_type(&mut self, type_id: TypeId) -> Result<(), CheckCancelled> {
+        let digest = self.node_digest(FpNode::Type(type_id))?;
+        self.hash.feed_u128(digest);
         Ok(())
     }
 
     fn visit_symbol(&mut self, symbol: SymbolId) -> Result<(), CheckCancelled> {
-        self.poll()?;
-        if let Some(&canonical) = self.seen_symbols.get(&symbol) {
-            self.feed_byte(0xA0);
-            self.feed_u32(canonical);
-            return Ok(());
-        }
-        let canonical =
-            u32::try_from(self.seen_symbols.len()).expect("visited symbol count fits in u32");
-        self.seen_symbols.insert(symbol, canonical);
-        self.feed_byte(0xA1);
-        self.feed_u32(canonical);
-
-        let symbols = self.model.symbols();
-        if let Some(sym_data) = symbols.get(symbol.get() as usize) {
-            self.feed_byte(1);
-            self.feed_str(sym_data.name());
-            self.feed_str(sym_data.display_name().unwrap_or(""));
-            self.feed_hash(&sym_data.kind());
-        } else {
-            self.feed_byte(0);
-        }
-
-        let types = self.model.types();
-        self.visit_opt_type(types.type_parameter_constraint(symbol))?;
-        self.visit_opt_type(types.type_parameter_default(symbol))?;
-
-        if let Some(alias) = types.aliases.get(&symbol) {
-            self.feed_byte(1);
-            self.feed_bool(alias.bounds_ready);
-            self.feed_usize(alias.parameters.len());
-            for &param in &alias.parameters {
-                self.visit_symbol(param)?;
-            }
-            self.visit_bounds(&alias.bounds)?;
-            self.visit_opt_type(alias.template)?;
-            self.visit_opt_type(alias.variance_template)?;
-        } else {
-            self.feed_byte(0);
-        }
-
-        if let Some(class) = types.classes.get(&symbol) {
-            self.feed_byte(1);
-            self.feed_bool(class.bounds_ready);
-            self.feed_usize(class.parameters.len());
-            for &param in &class.parameters {
-                self.visit_symbol(param)?;
-            }
-            self.visit_bounds(&class.bounds)?;
-            if let Some(tpl) = &class.template {
-                self.feed_byte(1);
-                self.feed_u32(tpl.revision);
-                self.feed_bool(matches!(tpl.state, super::ClassState::Final));
-                self.visit_type(tpl.raw)?;
-            } else {
-                self.feed_byte(0);
-            }
-            if let Some(base) = class.base {
-                self.feed_byte(1);
-                self.visit_symbol(base)?;
-            } else {
-                self.feed_byte(0);
-            }
-        } else {
-            self.feed_byte(0);
-        }
-
-        self.visit_opt_type(types.interface_structures.get(&symbol).copied())?;
+        let digest = self.node_digest(FpNode::Symbol(symbol))?;
+        self.hash.feed_u128(digest);
         Ok(())
     }
 
-    fn visit_type(&mut self, type_id: TypeId) -> Result<(), CheckCancelled> {
-        self.poll()?;
-        if let Some(&canonical) = self.seen_types.get(&type_id) {
-            self.feed_byte(0xB0);
-            self.feed_u32(canonical);
+    fn collect_edges(
+        model: &SemanticModel,
+        node: FpNode,
+        steps: &mut usize,
+        cancel: &bamts_cancel::CancellationToken,
+        out: &mut Vec<FpNode>,
+    ) -> Result<(), CheckCancelled> {
+        let mut poll = || {
+            if *steps & 0xFF == 0 {
+                cancel.check()?;
+            }
+            *steps = steps.wrapping_add(1);
+            Ok(())
+        };
+        emit_fp_node(model, node, None, &mut poll, |_, child| {
+            out.push(child);
+            Ok(())
+        })
+    }
+
+    fn node_sort_key(model: &SemanticModel, node: FpNode) -> (u8, usize, usize, &str, u32) {
+        match node {
+            FpNode::Symbol(sym) => {
+                if let Some(data) = model.symbols().get(sym.get() as usize) {
+                    (
+                        0,
+                        data.range().start().get(),
+                        data.range().end().get(),
+                        data.name(),
+                        sym.get(),
+                    )
+                } else {
+                    (0, usize::MAX, usize::MAX, "", sym.get())
+                }
+            }
+            FpNode::Type(ty) => (1, ty.0 as usize, 0, "", 0),
+        }
+    }
+
+    fn finalize_scc(&mut self, scc: Vec<FpNode>, cyclic: bool) -> Result<(), CheckCancelled> {
+        if !cyclic && scc.len() == 1 {
+            let u = scc[0];
+            let mut h = Fnv128::new();
+            let model = self.model;
+            let cancel = self.cancel;
+            let steps = &mut self.steps;
+            let digests = &self.cache.digests;
+            let mut poll = || {
+                if *steps & 0xFF == 0 {
+                    cancel.check()?;
+                }
+                *steps = steps.wrapping_add(1);
+                Ok(())
+            };
+            emit_fp_node(model, u, Some(&mut h), &mut poll, |hasher, child| {
+                let child_digest = digests[&child];
+                if let Some(inner) = hasher.as_deref_mut() {
+                    inner.feed_byte(0xC0);
+                    inner.feed_u128(child_digest);
+                }
+                Ok(())
+            })?;
+            self.cache.digests.insert(u, h.0);
             return Ok(());
         }
-        let canonical =
-            u32::try_from(self.seen_types.len()).expect("visited type count fits in u32");
-        self.seen_types.insert(type_id, canonical);
-        self.feed_byte(0xB1);
-        self.feed_u32(canonical);
 
-        match self.model.types().get(type_id) {
-            Type::Error => self.feed_byte(1),
-            Type::Any => self.feed_byte(2),
-            Type::Unknown => self.feed_byte(3),
-            Type::Never => self.feed_byte(4),
-            Type::Void => self.feed_byte(5),
-            Type::Null => self.feed_byte(6),
-            Type::Undefined => self.feed_byte(7),
-            Type::Boolean => self.feed_byte(8),
-            Type::Number => self.feed_byte(9),
-            Type::BigInt => self.feed_byte(10),
-            Type::String => self.feed_byte(11),
-            Type::Symbol => self.feed_byte(12),
-            Type::Object => self.feed_byte(13),
-            Type::BooleanLiteral(v) => {
-                self.feed_byte(14);
-                self.feed_bool(*v);
+        let scc_set: HashSet<FpNode> = scc.iter().copied().collect();
+        let mut roots = scc;
+        let model = self.model;
+        roots.sort_by(|&a, &b| Self::node_sort_key(model, a).cmp(&Self::node_sort_key(model, b)));
+
+        let mut ordinals: HashMap<FpNode, u32> = HashMap::with_capacity(roots.len());
+        let mut order: Vec<FpNode> = Vec::with_capacity(roots.len());
+        let mut dfs_stack: Vec<FpNode> = Vec::new();
+        let mut scratch: Vec<FpNode> = Vec::new();
+
+        for &root in &roots {
+            if ordinals.contains_key(&root) {
+                continue;
             }
-            Type::NumberLiteral(v) => {
-                self.feed_byte(15);
-                self.feed_str(v);
-            }
-            Type::StringLiteral(v) => {
-                self.feed_byte(16);
-                self.feed_ecma_str(v);
-            }
-            Type::BigIntLiteral(v) => {
-                self.feed_byte(17);
-                self.feed_str(v);
-            }
-            Type::Array(elem) => {
-                self.feed_byte(18);
-                self.visit_type(*elem)?;
-            }
-            Type::Tuple(shape) => {
-                self.feed_byte(19);
-                self.feed_u32(shape.required);
-                self.feed_usize(shape.prefix.len());
-                for &item in &shape.prefix {
-                    self.visit_type(item)?;
+            dfs_stack.push(root);
+            while let Some(curr) = dfs_stack.pop() {
+                self.poll()?;
+                if ordinals.contains_key(&curr) {
+                    continue;
                 }
-                self.visit_opt_type(shape.rest)?;
-                self.feed_usize(shape.suffix.len());
-                for &item in &shape.suffix {
-                    self.visit_type(item)?;
-                }
-            }
-            Type::Union(members) => {
-                self.feed_byte(20);
-                self.feed_usize(members.len());
-                for &member in members {
-                    self.visit_type(member)?;
-                }
-            }
-            Type::Intersection(members) => {
-                self.feed_byte(21);
-                self.feed_usize(members.len());
-                for &member in members {
-                    self.visit_type(member)?;
-                }
-            }
-            Type::ObjectType(object) => {
-                self.feed_byte(22);
-                self.feed_usize(object.properties.len());
-                for prop in &object.properties {
-                    self.feed_str(prop.name());
-                    self.feed_bool(prop.optional());
-                    self.feed_bool(prop.readonly());
-                    self.feed_bool(prop.getter_only());
-                    self.feed_bool(prop.accessor());
-                    self.feed_bool(prop.declared());
-                    self.feed_bool(prop.is_method());
-                    self.feed_hash(&prop.access());
-                    self.visit_type(prop.type_id())?;
-                }
-                self.feed_usize(object.call_signatures.len());
-                for sig in &object.call_signatures {
-                    self.visit_signature(sig)?;
-                }
-                self.feed_usize(object.construct_signatures.len());
-                for entry in &object.construct_signatures {
-                    self.feed_bool(entry.is_abstract);
-                    self.visit_signature(&entry.signature)?;
-                }
-                self.feed_usize(object.index_signatures.len());
-                for idx_sig in &object.index_signatures {
-                    self.feed_bool(idx_sig.readonly);
-                    self.feed_bool(idx_sig.enum_reverse);
-                    self.feed_usize(idx_sig.parameters.len());
-                    for param in &idx_sig.parameters {
-                        self.feed_str(param.name());
-                        self.visit_type(param.type_id())?;
-                    }
-                    self.visit_type(idx_sig.value_type)?;
-                }
-                self.visit_opt_type(object.generator_return)?;
-                self.feed_bool(object.intrinsic_async_iterator);
-                for iter_prop in [&object.iterator_property, &object.async_iterator_property] {
-                    if let Some(p) = iter_prop {
-                        self.feed_byte(1);
-                        self.feed_bool(p.optional());
-                        self.feed_bool(p.is_method());
-                        self.visit_type(p.type_id())?;
-                    } else {
-                        self.feed_byte(0);
+                let ord = u32::try_from(order.len()).expect("SCC size fits in u32");
+                ordinals.insert(curr, ord);
+                order.push(curr);
+                let start = scratch.len();
+                Self::collect_edges(self.model, curr, &mut self.steps, self.cancel, &mut scratch)?;
+                for idx in (start..scratch.len()).rev() {
+                    let child = scratch[idx];
+                    if scc_set.contains(&child) && !ordinals.contains_key(&child) {
+                        dfs_stack.push(child);
                     }
                 }
-            }
-            Type::Function(sig) => {
-                self.feed_byte(23);
-                self.visit_signature(sig)?;
-            }
-            Type::Named(sym) => {
-                self.feed_byte(24);
-                self.visit_symbol(*sym)?;
-            }
-            Type::AppliedClass { symbol, arguments } => {
-                self.feed_byte(25);
-                self.visit_symbol(*symbol)?;
-                self.feed_usize(arguments.len());
-                for &arg in arguments {
-                    self.visit_type(arg)?;
-                }
-            }
-            Type::AppliedAlias { symbol, arguments } => {
-                self.feed_byte(26);
-                self.visit_symbol(*symbol)?;
-                self.feed_usize(arguments.len());
-                for &arg in arguments {
-                    self.visit_type(arg)?;
-                }
-            }
-            Type::NumericEnum(sym) => {
-                self.feed_byte(27);
-                self.visit_symbol(*sym)?;
-            }
-            Type::EnumMember {
-                enum_symbol,
-                member_symbol,
-                string_value,
-            } => {
-                self.feed_byte(28);
-                self.visit_symbol(*enum_symbol)?;
-                self.visit_symbol(*member_symbol)?;
-                if let Some(val) = string_value {
-                    self.feed_byte(1);
-                    self.feed_ecma_str(val);
-                } else {
-                    self.feed_byte(0);
-                }
-            }
-            Type::Keyof(inner) => {
-                self.feed_byte(29);
-                self.visit_type(*inner)?;
-            }
-            Type::IndexedAccess { object, index } => {
-                self.feed_byte(30);
-                self.visit_type(*object)?;
-                self.visit_type(*index)?;
-            }
-            Type::Record {
-                key,
-                value,
-                optional_value,
-            } => {
-                self.feed_byte(31);
-                self.visit_type(*key)?;
-                self.visit_type(*value)?;
-                self.visit_opt_type(*optional_value)?;
-            }
-            Type::This { owner, constraint } => {
-                self.feed_byte(32);
-                self.visit_symbol(*owner)?;
-                self.visit_type(*constraint)?;
-            }
-            Type::ConstructorType {
-                symbol,
-                arguments,
-                structural,
-                ..
-            } => {
-                self.feed_byte(33);
-                self.visit_symbol(*symbol)?;
-                self.feed_usize(arguments.len());
-                for &arg in arguments {
-                    self.visit_type(arg)?;
-                }
-                self.visit_type(*structural)?;
-            }
-            Type::TypeQuery {
-                name,
-                arguments,
-                target,
-            } => {
-                self.feed_byte(34);
-                self.feed_str(name);
-                self.feed_usize(arguments.len());
-                for &arg in arguments {
-                    self.visit_type(arg)?;
-                }
-                self.visit_type(*target)?;
+                scratch.truncate(start);
             }
         }
+
+        let mut scc_hash = Fnv128::new();
+        scc_hash.feed_byte(0xD1);
+        scc_hash.feed_usize(order.len());
+        {
+            let model = self.model;
+            let cancel = self.cancel;
+            let steps = &mut self.steps;
+            let digests = &self.cache.digests;
+            let mut poll = || {
+                if *steps & 0xFF == 0 {
+                    cancel.check()?;
+                }
+                *steps = steps.wrapping_add(1);
+                Ok(())
+            };
+            for &u in &order {
+                emit_fp_node(model, u, Some(&mut scc_hash), &mut poll, |hasher, child| {
+                    if let Some(inner) = hasher.as_deref_mut() {
+                        if let Some(&child_ord) = ordinals.get(&child) {
+                            inner.feed_byte(0xC1);
+                            inner.feed_u32(child_ord);
+                        } else {
+                            inner.feed_byte(0xC0);
+                            inner.feed_u128(digests[&child]);
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+
+        for (ord, &u) in order.iter().enumerate() {
+            let mut node_hash = scc_hash;
+            node_hash.feed_byte(0xD2);
+            node_hash.feed_u32(u32::try_from(ord).expect("ordinal fits in u32"));
+            self.cache.digests.insert(u, node_hash.0);
+        }
         Ok(())
+    }
+
+    fn node_digest(&mut self, root: FpNode) -> Result<u128, CheckCancelled> {
+        self.poll()?;
+        if let Some(&cached) = self.cache.digests.get(&root) {
+            return Ok(cached);
+        }
+
+        let mut next_index: u32 = 0;
+        let mut indices: HashMap<FpNode, u32> = HashMap::new();
+        let mut lowlink: HashMap<FpNode, u32> = HashMap::new();
+        let mut on_stack: HashSet<FpNode> = HashSet::new();
+        let mut tarjan_stack: Vec<FpNode> = Vec::new();
+        let mut edge_arena: Vec<FpNode> = Vec::new();
+        let mut call_stack: Vec<TarjanFrame> = Vec::new();
+
+        let enter_node = |node: FpNode,
+                          next_index: &mut u32,
+                          indices: &mut HashMap<FpNode, u32>,
+                          lowlink: &mut HashMap<FpNode, u32>,
+                          on_stack: &mut HashSet<FpNode>,
+                          tarjan_stack: &mut Vec<FpNode>,
+                          edge_arena: &mut Vec<FpNode>,
+                          steps: &mut usize,
+                          model: &SemanticModel,
+                          cancel: &bamts_cancel::CancellationToken|
+         -> Result<TarjanFrame, CheckCancelled> {
+            let idx = *next_index;
+            *next_index = next_index.checked_add(1).expect("graph index fits in u32");
+            indices.insert(node, idx);
+            lowlink.insert(node, idx);
+            on_stack.insert(node);
+            tarjan_stack.push(node);
+            let edge_start = edge_arena.len();
+            Self::collect_edges(model, node, steps, cancel, edge_arena)?;
+            let edge_end = edge_arena.len();
+            let self_loop = edge_arena[edge_start..edge_end].contains(&node);
+            Ok(TarjanFrame {
+                node,
+                edge_start,
+                edge_cursor: edge_start,
+                edge_end,
+                self_loop,
+            })
+        };
+
+        let first = enter_node(
+            root,
+            &mut next_index,
+            &mut indices,
+            &mut lowlink,
+            &mut on_stack,
+            &mut tarjan_stack,
+            &mut edge_arena,
+            &mut self.steps,
+            self.model,
+            self.cancel,
+        )?;
+        call_stack.push(first);
+
+        while let Some(top) = call_stack.last_mut() {
+            self.poll()?;
+            if top.edge_cursor < top.edge_end {
+                let child = edge_arena[top.edge_cursor];
+                top.edge_cursor += 1;
+                if self.cache.digests.contains_key(&child) {
+                    continue;
+                }
+                if !indices.contains_key(&child) {
+                    let child_frame = enter_node(
+                        child,
+                        &mut next_index,
+                        &mut indices,
+                        &mut lowlink,
+                        &mut on_stack,
+                        &mut tarjan_stack,
+                        &mut edge_arena,
+                        &mut self.steps,
+                        self.model,
+                        self.cancel,
+                    )?;
+                    call_stack.push(child_frame);
+                } else if on_stack.contains(&child) {
+                    let parent_node = top.node;
+                    let child_idx = indices[&child];
+                    let entry = lowlink.get_mut(&parent_node).expect("active node lowlink");
+                    *entry = (*entry).min(child_idx);
+                }
+                continue;
+            }
+
+            let finished = call_stack.pop().expect("non-empty Tarjan stack");
+            edge_arena.truncate(finished.edge_start);
+            let node_low = lowlink[&finished.node];
+            let node_idx = indices[&finished.node];
+
+            if let Some(parent) = call_stack.last() {
+                let entry = lowlink.get_mut(&parent.node).expect("parent lowlink");
+                *entry = (*entry).min(node_low);
+            }
+
+            if node_low == node_idx {
+                let mut scc = Vec::new();
+                while let Some(member) = tarjan_stack.pop() {
+                    on_stack.remove(&member);
+                    scc.push(member);
+                    if member == finished.node {
+                        break;
+                    }
+                }
+                let cyclic = scc.len() > 1 || finished.self_loop;
+                self.finalize_scc(scc, cyclic)?;
+            }
+        }
+
+        Ok(self.cache.digests[&root])
     }
 }
 
@@ -664,6 +1202,7 @@ struct PendingSiblingGlobal<'a> {
 #[derive(Default)]
 pub(crate) struct FingerprintCache {
     alias_cache: SourceAliasCache,
+    subgraph_cache: HashMap<*const TypeTable, ModelSubgraphCache>,
     sibling_cache: HashMap<*const TypeTable, u128>,
 }
 
@@ -673,21 +1212,26 @@ impl FingerprintCache {
         item: &ImportedSymbolType<'_>,
         cancel: &bamts_cancel::CancellationToken,
     ) -> Result<u128, CheckCancelled> {
-        let mut fp = TransitiveTypeFingerprinter::new(item.source_model, cancel);
+        let alias_opt = if let Some(plane_id) = item.type_plane_id {
+            self.alias_cache.find_generic_alias(
+                item.source_model,
+                item.type_parameters,
+                plane_id,
+                Some(cancel),
+            )?
+        } else {
+            None
+        };
+        let model_key = std::ptr::from_ref(item.source_model.types());
+        let subgraph = self.subgraph_cache.entry(model_key).or_default();
+        let mut fp = TransitiveTypeFingerprinter::new(item.source_model, subgraph, cancel);
         fp.visit_type(item.value_type_id)?;
         fp.feed_usize(item.type_parameters.len());
         for &param in item.type_parameters {
             fp.visit_symbol(param)?;
         }
         fp.visit_opt_type(item.type_plane_id)?;
-        if let Some(plane_id) = item.type_plane_id
-            && let Some(alias_id) = self.alias_cache.find_generic_alias(
-                item.source_model,
-                item.type_parameters,
-                plane_id,
-                Some(cancel),
-            )?
-        {
+        if let Some(alias_id) = alias_opt {
             fp.feed_byte(1);
             fp.visit_symbol(alias_id)?;
         } else {
@@ -699,7 +1243,7 @@ impl FingerprintCache {
             fp.feed_ecma_str(name);
             fp.visit_type(*member_type)?;
         }
-        Ok(fp.hash)
+        Ok(fp.hash.0)
     }
 
     pub(crate) fn sibling_script_fingerprint(
@@ -712,7 +1256,8 @@ impl FingerprintCache {
             cancel.check()?;
             return Ok(cached);
         }
-        let mut fp = TransitiveTypeFingerprinter::new(sibling, cancel);
+        let subgraph = self.subgraph_cache.entry(key).or_default();
+        let mut fp = TransitiveTypeFingerprinter::new(sibling, subgraph, cancel);
         for (index, symbol) in sibling.symbols().iter().enumerate() {
             fp.poll()?;
             let sibling_id = SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
@@ -732,7 +1277,7 @@ impl FingerprintCache {
                 fp.visit_symbol(param)?;
             }
         }
-        let hash = fp.hash;
+        let hash = fp.hash.0;
         self.sibling_cache.insert(key, hash);
         Ok(hash)
     }

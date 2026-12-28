@@ -1199,3 +1199,105 @@ fn many_imported_generic_aliases_fingerprint_and_install_in_linear_time() {
     );
     assert!(cancelled.is_err());
 }
+
+#[test]
+fn many_imported_aliases_sharing_wide_template_fingerprint_in_linear_time() {
+    let count = 2048_usize;
+    let tuple_elems: Vec<&str> = (0..count).map(|_| "number").collect();
+    let mut mod_a_src = format!(
+        "type Shared<T> = [{}, T extends unknown ? (x: T) => void : never];\n",
+        tuple_elems.join(", ")
+    );
+    let mut specs = Vec::with_capacity(count);
+    for idx in 0..count {
+        mod_a_src.push_str(&format!("export type A{idx}<T> = Shared<T>;\n"));
+        specs.push(format!("A{idx}"));
+    }
+    let mod_b_src = format!(
+        "import type {{ {} }} from \"./a\";\n\
+         declare function chooseShared<U>(x: A2047<U>, y: A2047<U>): U;\n\
+         declare const wide: A2047<number>;\n\
+         declare const narrow: A2047<1>;\n\
+         export const ok: 1 = chooseShared(wide, narrow);\n\
+         export const bad: \"no\" = chooseShared(wide, narrow);",
+        specs.join(", ")
+    );
+    let mod_a = parse(scan(
+        SourceId::new(0),
+        ScriptKind::TypeScript,
+        Arc::new(SourceText::new(mod_a_src.as_str()).expect("mod_a fits")),
+    ));
+    let mod_b = parse(scan(
+        SourceId::new(1),
+        ScriptKind::TypeScript,
+        Arc::new(SourceText::new(mod_b_src.as_str()).expect("mod_b fits")),
+    ));
+    let files = [mod_a, mod_b];
+    let edges = [super::ResolvedModuleEdge {
+        from: SourceId::new(1),
+        specifier: files[1].product().statements()[0].id(),
+        to: SourceId::new(0),
+    }];
+    let started = Instant::now();
+    let checked = check_program(
+        ProgramCheckInput {
+            files: &files,
+            edges: &edges,
+        },
+        &LintTable::new(LintProfile::Default),
+    );
+    assert!(
+        started.elapsed().as_secs() < 15,
+        "shared-subgraph import fingerprinting must stay linear, took {:?}",
+        started.elapsed()
+    );
+    let codes: Vec<String> = checked
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.code().as_str().starts_with("BAMTS-C"))
+        .map(|diag| diag.code().as_str().to_owned())
+        .collect();
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}
+
+#[test]
+fn high_arity_rotating_recursive_alias_propagates_variance_in_linear_time() {
+    let arity = 2048_usize;
+    let params: Vec<String> = (0..arity).map(|idx| format!("T{idx}")).collect();
+    let mut rotated: Vec<String> = (1..arity).map(|idx| format!("T{idx}")).collect();
+    rotated.push("T0".to_owned());
+    let use_args: Vec<String> = (0..arity)
+        .map(|idx| {
+            if idx == arity - 1 {
+                "U".to_owned()
+            } else {
+                "number".to_owned()
+            }
+        })
+        .collect();
+    let wide_args: Vec<&str> = (0..arity).map(|_| "number").collect();
+    let narrow_args: Vec<&str> = (0..arity)
+        .map(|idx| if idx == arity - 1 { "1" } else { "number" })
+        .collect();
+    let src = format!(
+        "type Rot<{params}> = [(x: T0) => void, Rot<{rotated}>];\n\
+         declare function chooseRot<U>(a: Rot<{use_args}>, b: Rot<{use_args}>): U;\n\
+         declare const rw: Rot<{wide}>;\n\
+         declare const rn: Rot<{narrow}>;\n\
+         const ok: 1 = chooseRot(rw, rn);\n\
+         const bad: \"no\" = chooseRot(rw, rn);",
+        params = params.join(", "),
+        rotated = rotated.join(", "),
+        use_args = use_args.join(", "),
+        wide = wide_args.join(", "),
+        narrow = narrow_args.join(", "),
+    );
+    let started = Instant::now();
+    let codes = checker_codes(&src);
+    assert!(
+        started.elapsed().as_secs() < 15,
+        "rotating recursive variance must stay linear, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(codes, vec![TYPE_NOT_ASSIGNABLE.as_str()]);
+}

@@ -16,46 +16,6 @@ enum Visit {
     Finish(VarianceTarget),
 }
 
-#[derive(Default)]
-struct VarianceGraph {
-    users: HashMap<VarianceTarget, Vec<VarianceTarget>>,
-    masks: HashMap<VarianceTarget, Vec<u8>>,
-    parameter_indices: HashMap<VarianceTarget, HashMap<SymbolId, usize>>,
-    finished: Vec<VarianceTarget>,
-    component: HashMap<VarianceTarget, usize>,
-}
-
-impl VarianceGraph {
-    fn merge_evidence(&mut self, target: VarianceTarget, evidence: Vec<u8>) -> bool {
-        let masks = self
-            .masks
-            .get_mut(&target)
-            .expect("discovered variance target");
-        let mut changed = false;
-        for (mask, incoming) in masks.iter_mut().zip(evidence) {
-            let merged = *mask | incoming;
-            changed |= merged != *mask;
-            *mask = merged;
-        }
-        changed
-    }
-
-    fn default_unobserved(&mut self, component: &[VarianceTarget]) -> bool {
-        let mut defaulted = false;
-        for target in component {
-            let masks = self
-                .masks
-                .get_mut(target)
-                .expect("discovered variance target");
-            for mask in masks.iter_mut().filter(|mask| **mask == 0) {
-                *mask = OCCURS_COVARIANT;
-                defaulted = true;
-            }
-        }
-        defaulted
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum TallyVariance {
     Covariant,
@@ -71,6 +31,29 @@ impl TallyVariance {
             Self::Bivariant => Self::Bivariant,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct ParamEdge {
+    caller: VarianceTarget,
+    argument: TypeId,
+    site_variance: TallyVariance,
+}
+
+struct TargetState {
+    template: TypeId,
+    masks: Vec<u8>,
+    parameter_indices: HashMap<SymbolId, usize>,
+    visited: HashSet<(TypeId, TallyVariance)>,
+}
+
+#[derive(Default)]
+struct VarianceGraph {
+    users: HashMap<VarianceTarget, Vec<VarianceTarget>>,
+    targets: HashMap<VarianceTarget, TargetState>,
+    param_edges: HashMap<(VarianceTarget, usize), Vec<ParamEdge>>,
+    finished: Vec<VarianceTarget>,
+    component: HashMap<VarianceTarget, usize>,
 }
 
 impl<'table> InferenceContext<'table> {
@@ -160,18 +143,15 @@ impl<'table> InferenceContext<'table> {
         if !self.variance_cache.contains_key(&root) {
             let mut graph = self.discover_variances(root)?;
             let components = self.variance_components(&mut graph)?;
-            for component in components.iter().rev() {
-                self.propagate_variances(component, &mut graph)?;
-                if graph.default_unobserved(component) {
-                    self.propagate_variances(component, &mut graph)?;
-                }
+            for (comp_id, component) in components.iter().enumerate().rev() {
+                self.solve_component(comp_id, component, &mut graph)?;
             }
             self.check_variance_cancel()?;
             self.variance_cache.extend(
                 graph
-                    .masks
+                    .targets
                     .into_iter()
-                    .map(|(target, masks)| (target, Some(masks))),
+                    .map(|(target, state)| (target, Some(state.masks))),
             );
         }
         self.variance_cache[&root].clone()
@@ -192,9 +172,65 @@ impl<'table> InferenceContext<'table> {
             .then_some((template, parameters))
     }
 
+    fn target_arity(&self, target: VarianceTarget) -> Option<usize> {
+        if let Some(entry) = self.variance_cache.get(&target) {
+            return entry.as_ref().map(Vec::len);
+        }
+        self.variance_template(target)
+            .map(|(_, params)| params.len())
+    }
+
     fn check_variance_cancel(&self) -> Option<()> {
         if let Some(token) = &self.cancel {
             token.check().ok()?;
+        }
+        Some(())
+    }
+
+    fn collect_template_dependencies(
+        &self,
+        template: TypeId,
+        mut on_target: impl FnMut(VarianceTarget),
+    ) -> Option<()> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![template];
+        let mut scratch = Vec::new();
+        while let Some(type_id) = stack.pop() {
+            self.check_variance_cancel()?;
+            if !seen.insert(type_id) {
+                continue;
+            }
+            match self.table.get(type_id) {
+                Type::AppliedAlias { symbol, arguments } => {
+                    on_target(VarianceTarget::Alias(*symbol));
+                    for (idx, &arg) in arguments.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            self.check_variance_cancel()?;
+                        }
+                        stack.push(arg);
+                    }
+                }
+                Type::AppliedClass { symbol, arguments } => {
+                    on_target(VarianceTarget::Class(*symbol));
+                    for (idx, &arg) in arguments.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            self.check_variance_cancel()?;
+                        }
+                        stack.push(arg);
+                    }
+                }
+                Type::Named(_) => {}
+                ty => {
+                    scratch.clear();
+                    self.tally_structural_children(ty, TallyVariance::Covariant, &mut scratch);
+                    for (idx, &(child_id, _)) in scratch.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            self.check_variance_cancel()?;
+                        }
+                        stack.push(child_id);
+                    }
+                }
+            }
         }
         Some(())
     }
@@ -217,7 +253,7 @@ impl<'table> InferenceContext<'table> {
             if let Some(user) = user {
                 graph.users.entry(target).or_default().push(user);
             }
-            if graph.masks.contains_key(&target) {
+            if graph.targets.contains_key(&target) {
                 continue;
             }
             let Some((template, parameters)) = self.variance_template(target) else {
@@ -231,12 +267,18 @@ impl<'table> InferenceContext<'table> {
                 }
                 index_map.insert(parameter, index);
             }
-            graph.masks.insert(target, vec![0; parameters.len()]);
-            graph.parameter_indices.insert(target, index_map);
+            graph.targets.insert(
+                target,
+                TargetState {
+                    template,
+                    masks: vec![0; parameters.len()],
+                    parameter_indices: index_map,
+                    visited: HashSet::new(),
+                },
+            );
             visits.push(Visit::Finish(target));
-            self.walk_variance_template(template, 0, None, |nested| {
+            self.collect_template_dependencies(template, |nested| {
                 visits.push(Visit::Enter(nested, Some(target)));
-                None
             })?;
             #[cfg(test)]
             {
@@ -270,44 +312,336 @@ impl<'table> InferenceContext<'table> {
         Some(components)
     }
 
-    fn propagate_variances(
+    fn solve_component(
         &mut self,
+        comp_id: usize,
         component: &[VarianceTarget],
         graph: &mut VarianceGraph,
     ) -> Option<()> {
-        let mut pending = component.to_vec();
-        let mut queued: HashSet<_> = component.iter().copied().collect();
-        while let Some(target) = pending.pop() {
-            queued.remove(&target);
-            self.check_variance_cancel()?;
+        let mut node_queue: Vec<(VarianceTarget, TypeId, TallyVariance)> =
+            Vec::with_capacity(component.len());
+        let mut deferred_bivariant_nodes: Vec<(VarianceTarget, TypeId)> = Vec::new();
+        let mut strict_params: Vec<(VarianceTarget, usize, u8)> = Vec::new();
+        let mut bivariant_params: Vec<(VarianceTarget, usize)> = Vec::new();
+
+        for &target in component {
+            let template = graph.targets[&target].template;
+            node_queue.push((target, template, TallyVariance::Covariant));
             #[cfg(test)]
             {
                 self.variance_template_visits += 1;
             }
-            let (template, parameters) = self.variance_template(target)?;
-            let parameter_indices = graph.parameter_indices.get(&target);
-            let evidence = self.walk_variance_template(
-                template,
-                parameters.len(),
-                parameter_indices,
-                |nested| {
-                    if let Some(masks) = graph.masks.get(&nested) {
-                        Some(masks.as_slice())
-                    } else {
-                        self.variance_cache[&nested].as_deref()
-                    }
-                },
+        }
+
+        // Phase 1: reach exact strict-variance fixed point across `(target, parameter)` edges.
+        self.drain_variance_worklist(
+            comp_id,
+            false,
+            graph,
+            &mut node_queue,
+            &mut deferred_bivariant_nodes,
+            &mut strict_params,
+            &mut bivariant_params,
+        )?;
+
+        // Phase 2: propagate `OCCURS_BIVARIANT` only from parameters with no strict bits.
+        for &(caller, type_id) in &deferred_bivariant_nodes {
+            node_queue.push((caller, type_id, TallyVariance::Bivariant));
+        }
+        deferred_bivariant_nodes.clear();
+        for &target in component {
+            let masks = &graph.targets[&target].masks;
+            for (idx, &mask) in masks.iter().enumerate() {
+                if idx & 0xFF == 0 {
+                    self.check_variance_cancel()?;
+                }
+                if mask == OCCURS_BIVARIANT {
+                    bivariant_params.push((target, idx));
+                }
+            }
+        }
+        self.drain_variance_worklist(
+            comp_id,
+            true,
+            graph,
+            &mut node_queue,
+            &mut deferred_bivariant_nodes,
+            &mut strict_params,
+            &mut bivariant_params,
+        )?;
+
+        // Phase 3: default still-unobserved parameters in this SCC to covariant and propagate.
+        let mut defaulted = false;
+        for &target in component {
+            let masks = &mut graph
+                .targets
+                .get_mut(&target)
+                .expect("component target")
+                .masks;
+            for (idx, mask) in masks.iter_mut().enumerate() {
+                if idx & 0xFF == 0 {
+                    self.check_variance_cancel()?;
+                }
+                if *mask == 0 {
+                    *mask = OCCURS_COVARIANT;
+                    strict_params.push((target, idx, OCCURS_COVARIANT));
+                    defaulted = true;
+                }
+            }
+        }
+        if defaulted {
+            self.drain_variance_worklist(
+                comp_id,
+                false,
+                graph,
+                &mut node_queue,
+                &mut deferred_bivariant_nodes,
+                &mut strict_params,
+                &mut bivariant_params,
             )?;
-            if !graph.merge_evidence(target, evidence) {
+            for &(caller, type_id) in &deferred_bivariant_nodes {
+                node_queue.push((caller, type_id, TallyVariance::Bivariant));
+            }
+            deferred_bivariant_nodes.clear();
+            self.drain_variance_worklist(
+                comp_id,
+                true,
+                graph,
+                &mut node_queue,
+                &mut deferred_bivariant_nodes,
+                &mut strict_params,
+                &mut bivariant_params,
+            )?;
+        }
+
+        for &target in component {
+            let param_len = graph.targets[&target].masks.len();
+            for idx in 0..param_len {
+                graph.param_edges.remove(&(target, idx));
+            }
+        }
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_variance_worklist(
+        &self,
+        comp_id: usize,
+        in_bivariant_phase: bool,
+        graph: &mut VarianceGraph,
+        node_queue: &mut Vec<(VarianceTarget, TypeId, TallyVariance)>,
+        deferred_bivariant_nodes: &mut Vec<(VarianceTarget, TypeId)>,
+        strict_params: &mut Vec<(VarianceTarget, usize, u8)>,
+        bivariant_params: &mut Vec<(VarianceTarget, usize)>,
+    ) -> Option<()> {
+        let mut local_children: Vec<(TypeId, TallyVariance)> = Vec::new();
+        loop {
+            while let Some((caller, type_id, variance)) = node_queue.pop() {
+                self.check_variance_cancel()?;
+                let already_visited = !graph
+                    .targets
+                    .get_mut(&caller)
+                    .expect("component target")
+                    .visited
+                    .insert((type_id, variance));
+                if already_visited {
+                    continue;
+                }
+
+                match self.table.get(type_id) {
+                    Type::Named(symbol) => {
+                        let state = graph.targets.get_mut(&caller).expect("component target");
+                        let Some(&idx) = state.parameter_indices.get(symbol) else {
+                            continue;
+                        };
+                        let bit = match variance {
+                            TallyVariance::Covariant => OCCURS_COVARIANT,
+                            TallyVariance::Contravariant => OCCURS_CONTRAVARIANT,
+                            TallyVariance::Bivariant => OCCURS_BIVARIANT,
+                        };
+                        let prev = state.masks[idx];
+                        if prev & bit != 0 {
+                            continue;
+                        }
+                        state.masks[idx] = prev | bit;
+                        if bit != OCCURS_BIVARIANT {
+                            strict_params.push((caller, idx, bit));
+                        } else if in_bivariant_phase
+                            && (state.masks[idx] & (OCCURS_COVARIANT | OCCURS_CONTRAVARIANT)) == 0
+                        {
+                            bivariant_params.push((caller, idx));
+                        }
+                    }
+                    Type::AppliedAlias { symbol, arguments } => {
+                        self.enqueue_applied_target(
+                            comp_id,
+                            in_bivariant_phase,
+                            caller,
+                            VarianceTarget::Alias(*symbol),
+                            arguments,
+                            variance,
+                            graph,
+                            node_queue,
+                            deferred_bivariant_nodes,
+                        )?;
+                    }
+                    Type::AppliedClass { symbol, arguments } => {
+                        self.enqueue_applied_target(
+                            comp_id,
+                            in_bivariant_phase,
+                            caller,
+                            VarianceTarget::Class(*symbol),
+                            arguments,
+                            variance,
+                            graph,
+                            node_queue,
+                            deferred_bivariant_nodes,
+                        )?;
+                    }
+                    ty => {
+                        local_children.clear();
+                        self.tally_structural_children(ty, variance, &mut local_children);
+                        for (idx, &(child_id, child_var)) in local_children.iter().enumerate() {
+                            if idx & 0xFF == 0 {
+                                self.check_variance_cancel()?;
+                            }
+                            node_queue.push((caller, child_id, child_var));
+                        }
+                    }
+                }
+            }
+
+            if !in_bivariant_phase {
+                let Some((callee, param_idx, delta_strict)) = strict_params.pop() else {
+                    break;
+                };
+                self.check_variance_cancel()?;
+                if let Some(edges) = graph.param_edges.get(&(callee, param_idx)) {
+                    for (idx, edge) in edges.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            self.check_variance_cancel()?;
+                        }
+                        if edge.site_variance == TallyVariance::Bivariant {
+                            node_queue.push((edge.caller, edge.argument, TallyVariance::Bivariant));
+                        } else {
+                            if delta_strict & OCCURS_COVARIANT != 0 {
+                                node_queue.push((edge.caller, edge.argument, edge.site_variance));
+                            }
+                            if delta_strict & OCCURS_CONTRAVARIANT != 0 {
+                                node_queue.push((
+                                    edge.caller,
+                                    edge.argument,
+                                    edge.site_variance.flipped(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let Some((callee, param_idx)) = bivariant_params.pop() else {
+                    break;
+                };
+                self.check_variance_cancel()?;
+                if let Some(edges) = graph.param_edges.get(&(callee, param_idx)) {
+                    for (idx, edge) in edges.iter().enumerate() {
+                        if idx & 0xFF == 0 {
+                            self.check_variance_cancel()?;
+                        }
+                        node_queue.push((edge.caller, edge.argument, TallyVariance::Bivariant));
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_applied_target(
+        &self,
+        comp_id: usize,
+        in_bivariant_phase: bool,
+        caller: VarianceTarget,
+        callee: VarianceTarget,
+        arguments: &[TypeId],
+        variance: TallyVariance,
+        graph: &mut VarianceGraph,
+        node_queue: &mut Vec<(VarianceTarget, TypeId, TallyVariance)>,
+        deferred_bivariant_nodes: &mut Vec<(VarianceTarget, TypeId)>,
+    ) -> Option<()> {
+        if self.target_arity(callee) != Some(arguments.len()) {
+            for (idx, &arg) in arguments.iter().enumerate() {
+                if idx & 0xFF == 0 {
+                    self.check_variance_cancel()?;
+                }
+                node_queue.push((caller, arg, variance));
+            }
+            return Some(());
+        }
+
+        let same_component = graph.component.get(&callee) == Some(&comp_id);
+        if !same_component {
+            let external_masks = if let Some(state) = graph.targets.get(&callee) {
+                state.masks.as_slice()
+            } else {
+                self.variance_cache[&callee]
+                    .as_deref()
+                    .expect("matching external target arity")
+            };
+            for (idx, (&argument, &mask)) in arguments.iter().zip(external_masks).enumerate() {
+                if idx & 0xFF == 0 {
+                    self.check_variance_cancel()?;
+                }
+                if mask == 0 {
+                    continue;
+                }
+                let strict = mask & (OCCURS_COVARIANT | OCCURS_CONTRAVARIANT);
+                if variance == TallyVariance::Bivariant || strict == 0 {
+                    if in_bivariant_phase || variance == TallyVariance::Bivariant {
+                        node_queue.push((caller, argument, TallyVariance::Bivariant));
+                    } else {
+                        deferred_bivariant_nodes.push((caller, argument));
+                    }
+                    continue;
+                }
+                if strict & OCCURS_COVARIANT != 0 {
+                    node_queue.push((caller, argument, variance));
+                }
+                if strict & OCCURS_CONTRAVARIANT != 0 {
+                    node_queue.push((caller, argument, variance.flipped()));
+                }
+            }
+            return Some(());
+        }
+
+        for (param_idx, &argument) in arguments.iter().enumerate() {
+            if param_idx & 0xFF == 0 {
+                self.check_variance_cancel()?;
+            }
+            graph
+                .param_edges
+                .entry((callee, param_idx))
+                .or_default()
+                .push(ParamEdge {
+                    caller,
+                    argument,
+                    site_variance: variance,
+                });
+            let mask = graph.targets[&callee].masks[param_idx];
+            if mask == 0 {
                 continue;
             }
-            let Some(users) = graph.users.get(&target) else {
-                continue;
-            };
-            for &user in users {
-                if graph.component[&user] == graph.component[&target] && queued.insert(user) {
-                    pending.push(user);
+            let strict = mask & (OCCURS_COVARIANT | OCCURS_CONTRAVARIANT);
+            if variance == TallyVariance::Bivariant {
+                node_queue.push((caller, argument, TallyVariance::Bivariant));
+            } else if strict != 0 {
+                if strict & OCCURS_COVARIANT != 0 {
+                    node_queue.push((caller, argument, variance));
                 }
+                if strict & OCCURS_CONTRAVARIANT != 0 {
+                    node_queue.push((caller, argument, variance.flipped()));
+                }
+            } else if in_bivariant_phase && (mask & OCCURS_BIVARIANT != 0) {
+                node_queue.push((caller, argument, TallyVariance::Bivariant));
             }
         }
         Some(())
@@ -391,78 +725,6 @@ impl<'table> InferenceContext<'table> {
                 children.push((iterator.type_id(), variance));
             }
         }
-    }
-
-    fn nested_target_argument_children(
-        nested_masks: Option<&[u8]>,
-        arguments: &[TypeId],
-        variance: TallyVariance,
-        children: &mut Vec<(TypeId, TallyVariance)>,
-    ) {
-        let Some(masks) = nested_masks.filter(|masks| masks.len() == arguments.len()) else {
-            children.extend(arguments.iter().map(|&argument| (argument, variance)));
-            return;
-        };
-        for (&argument, &mask) in arguments.iter().zip(masks) {
-            if mask == 0 {
-                continue;
-            }
-            let strict = mask & (OCCURS_COVARIANT | OCCURS_CONTRAVARIANT);
-            if variance == TallyVariance::Bivariant || strict == 0 {
-                children.push((argument, TallyVariance::Bivariant));
-                continue;
-            }
-            if strict & OCCURS_COVARIANT != 0 {
-                children.push((argument, variance));
-            }
-            if strict & OCCURS_CONTRAVARIANT != 0 {
-                children.push((argument, variance.flipped()));
-            }
-        }
-    }
-
-    fn walk_variance_template<'m>(
-        &self,
-        template: TypeId,
-        parameter_count: usize,
-        parameter_indices: Option<&HashMap<SymbolId, usize>>,
-        mut nested_masks: impl FnMut(VarianceTarget) -> Option<&'m [u8]>,
-    ) -> Option<Vec<u8>> {
-        let mut masks = vec![0; parameter_count];
-        let mut visited = HashSet::new();
-        let mut children = vec![(template, TallyVariance::Covariant)];
-        while let Some((type_id, variance)) = children.pop() {
-            self.check_variance_cancel()?;
-            if !visited.insert((type_id, variance)) {
-                continue;
-            }
-            match self.table.get(type_id) {
-                Type::AppliedAlias { symbol, arguments } => Self::nested_target_argument_children(
-                    nested_masks(VarianceTarget::Alias(*symbol)),
-                    arguments,
-                    variance,
-                    &mut children,
-                ),
-                Type::AppliedClass { symbol, arguments } => Self::nested_target_argument_children(
-                    nested_masks(VarianceTarget::Class(*symbol)),
-                    arguments,
-                    variance,
-                    &mut children,
-                ),
-                Type::Named(symbol) => {
-                    let Some(&index) = parameter_indices.and_then(|map| map.get(symbol)) else {
-                        continue;
-                    };
-                    masks[index] |= match variance {
-                        TallyVariance::Covariant => OCCURS_COVARIANT,
-                        TallyVariance::Contravariant => OCCURS_CONTRAVARIANT,
-                        TallyVariance::Bivariant => OCCURS_BIVARIANT,
-                    };
-                }
-                ty => self.tally_structural_children(ty, variance, &mut children),
-            }
-        }
-        Some(masks)
     }
 
     fn tally_structural_children(
