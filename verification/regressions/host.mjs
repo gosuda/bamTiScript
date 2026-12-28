@@ -186,3 +186,114 @@ check("#308 process.exit without arguments honors process.exitCode", `
   process.exit();
   process.stdout.write("unreachable");
 `, { status: 19 });
+
+check("#309 Timeout.prototype ref, unref, and hasRef descriptors, chaining, and receiver checks", `
+  const t = setTimeout(() => process.stdout.write("unreachable"), 60000);
+  const proto = Object.getPrototypeOf(t);
+  process.stdout.write(
+    [
+      proto !== Object.prototype,
+      Object.getPrototypeOf(proto) === Object.prototype,
+      t.hasRef(),
+      t.unref() === t,
+      t.hasRef(),
+      t.unref() === t,
+      t.ref() === t,
+      t.hasRef(),
+      t.ref().unref() === t,
+      t.hasRef(),
+    ].join(" ") + "\\n",
+  );
+  for (const name of ["ref", "unref", "hasRef"]) {
+    const d = Object.getOwnPropertyDescriptor(proto, name);
+    let constructThrew = false;
+    try {
+      const Ctor = d.value;
+      new Ctor();
+    } catch (error) {
+      constructThrew = error instanceof TypeError;
+    }
+    process.stdout.write(
+      [
+        name,
+        typeof d.value,
+        d.value.name,
+        d.value.length,
+        d.writable,
+        d.enumerable,
+        d.configurable,
+        constructThrew,
+      ].join(":") + "\\n",
+    );
+  }
+  clearTimeout(t);
+  process.stdout.write("cleared:" + t.hasRef() + ":" + (t.ref() === t) + ":" + t.hasRef() + "\\n");
+
+  for (const fn of [proto.ref, proto.unref, proto.hasRef]) {
+    for (const recv of [undefined, null]) {
+      let ok = false;
+      try {
+        fn.call(recv);
+      } catch (error) {
+        ok = error instanceof TypeError;
+      }
+      process.stdout.write(fn.name + ":" + String(recv) + ":" + ok + "\\n");
+    }
+  }
+  const plain = {};
+  process.stdout.write(
+    "plain:" + (proto.unref.call(plain) === plain) + ":" + String(proto.hasRef.call(plain)) + "\\n",
+  );
+  process.nextTick(t.unref.bind({}));
+`, {
+  stdout: "true true true true false true true true true false\n"
+    + "ref:function:ref:0:true:false:true:true\n"
+    + "unref:function:unref:0:true:false:true:true\n"
+    + "hasRef:function:hasRef:0:true:false:true:true\n"
+    + "cleared:false:true:true\n"
+    + "ref:undefined:true\n"
+    + "ref:null:true\n"
+    + "unref:undefined:true\n"
+    + "unref:null:true\n"
+    + "hasRef:undefined:true\n"
+    + "hasRef:null:true\n"
+    + "plain:true:undefined\n",
+});
+
+check("#309 unrefed setTimeout and setInterval do not keep the event loop alive", `
+  const bgTimeout = setTimeout(() => process.stdout.write("bg-timeout"), 60000).unref();
+  const bgInterval = setInterval(() => process.stdout.write("bg-interval"), 60000).unref();
+  process.stdout.write("bg:" + bgTimeout.hasRef() + ":" + bgInterval.hasRef() + "\\n");
+
+  const shortUnref = setTimeout(() => {
+    process.stdout.write("short:" + shortUnref.hasRef() + "\\n");
+  }, 1);
+  shortUnref.unref();
+
+  const keeper = setTimeout(() => {
+    process.stdout.write("keeper:" + keeper.hasRef() + "\\n");
+  }, 40);
+`, {
+  stdout: "bg:false:false\nshort:false\nkeeper:true\n",
+});
+
+check("#309 interval self-unref and dynamic unref release the event loop", `
+  const longRefed = setTimeout(() => process.stdout.write("long"), 60000);
+  const proto = Object.getPrototypeOf(longRefed);
+  const selfIv = setInterval(proto.unref, 1);
+
+  let ticks = 0;
+  const iv = setInterval(() => {
+    ticks += 1;
+    process.stdout.write("tick" + ticks + ":" + iv.hasRef() + "\\n");
+    if (ticks === 2) {
+      iv.unref();
+      longRefed.unref();
+      process.stdout.write(
+        "released:" + iv.hasRef() + ":" + longRefed.hasRef() + ":" + selfIv.hasRef() + "\\n",
+      );
+    }
+  }, 25);
+`, {
+  stdout: "tick1:true\ntick2:true\nreleased:false:false:false\n",
+});
