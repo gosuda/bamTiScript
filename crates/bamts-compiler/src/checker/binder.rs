@@ -263,22 +263,36 @@ impl Scope {
 /// in `types` and the class's own name is a Class binding, so both stay
 /// visible. [`Binder::lookup_value`] and [`SemanticModel::lookup_value`]
 /// share this rule so post-check consumers observe checker resolution.
-fn sibling_module_binds_symbol(
+#[derive(Clone, Copy, Default)]
+struct SiblingModulePlanes {
+    value: bool,
+    type_plane: bool,
+}
+
+impl SiblingModulePlanes {
+    fn any(self) -> bool {
+        self.value || self.type_plane
+    }
+}
+
+fn sibling_module_planes(
     sibling: &SemanticModel,
     symbol: &Symbol,
     sibling_id: SymbolId,
-) -> bool {
+) -> SiblingModulePlanes {
     let module_scope = sibling.module_scope();
     if symbol.scope() != module_scope
         || symbol.parent().is_some()
         || symbol.kind() == SymbolKind::Import
     {
-        return false;
+        return SiblingModulePlanes::default();
     }
     let scope = sibling.scope(module_scope);
     let name = symbol.name();
-    (!symbol.kind().occupies_value() || scope.value(name) == Some(sibling_id))
-        && (!symbol.kind().occupies_type() || scope.type_binding(name) == Some(sibling_id))
+    SiblingModulePlanes {
+        value: symbol.kind().occupies_value() && scope.value(name) == Some(sibling_id),
+        type_plane: symbol.kind().occupies_type() && scope.type_binding(name) == Some(sibling_id),
+    }
 }
 
 fn lookup_value_in(
@@ -11472,18 +11486,17 @@ impl<'src> Binder<'src> {
                 self.check_cancel()?;
                 let sibling_id =
                     SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
-                if !sibling_module_binds_symbol(sibling, symbol, sibling_id) {
+                let planes = sibling_module_planes(sibling, symbol, sibling_id);
+                if !planes.any() {
                     continue;
                 }
                 let name = symbol.name().to_owned();
-                let occupies_value = symbol.kind().occupies_value();
-                let occupies_type = symbol.kind().occupies_type();
                 let module = self.module_scope;
-                let has_value =
-                    !occupies_value || self.scopes[module.0 as usize].values.contains_key(&name);
-                let has_type =
-                    !occupies_type || self.scopes[module.0 as usize].types.contains_key(&name);
-                if has_value && has_type {
+                let needs_value =
+                    planes.value && !self.scopes[module.0 as usize].values.contains_key(&name);
+                let needs_type =
+                    planes.type_plane && !self.scopes[module.0 as usize].types.contains_key(&name);
+                if !needs_value && !needs_type {
                     continue;
                 }
                 let source_types = sibling.types();
@@ -11547,12 +11560,12 @@ impl<'src> Binder<'src> {
                         type_id,
                     );
                 }
-                if !has_value {
+                if needs_value {
                     self.scopes[module.0 as usize]
                         .values
                         .insert(name.clone(), id);
                 }
-                if !has_type {
+                if needs_type {
                     self.scopes[module.0 as usize].types.insert(name, id);
                 }
             }

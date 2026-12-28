@@ -7,7 +7,7 @@ use super::{
     PropertyType, STATEMENT_NOT_ALLOWED_IN_AMBIENT_CONTEXT,
     STATEMENT_NOT_ALLOWED_IN_AMBIENT_CONTEXT_MESSAGE, ScopeId, ScopeKind, SemanticModel, SymbolId,
     SymbolKind, TupleShape, Type, TypeDef, TypeId, TypeState, TypeTable,
-    constructor_with_members_in, sibling_module_binds_symbol, source_is_module,
+    constructor_with_members_in, sibling_module_planes, source_is_module,
 };
 use crate::checker::diagnostic_messages::{Args, by_u32};
 use crate::checker::{
@@ -716,9 +716,11 @@ impl FingerprintCache {
         for (index, symbol) in sibling.symbols().iter().enumerate() {
             fp.poll()?;
             let sibling_id = SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
-            if !sibling_module_binds_symbol(sibling, symbol, sibling_id) {
+            let planes = sibling_module_planes(sibling, symbol, sibling_id);
+            if !planes.any() {
                 continue;
             }
+            fp.feed_byte(u8::from(planes.value) | (u8::from(planes.type_plane) << 1));
             fp.feed_str(symbol.name());
             fp.feed_hash(&symbol.kind());
             fp.visit_symbol(sibling_id)?;
@@ -871,17 +873,16 @@ impl<'src> Binder<'src> {
                 self.check_cancel()?;
                 let sibling_id =
                     SymbolId::new(u32::try_from(index).expect("symbol count fits in u32"));
-                if !sibling_module_binds_symbol(sibling, symbol, sibling_id) {
+                let planes = sibling_module_planes(sibling, symbol, sibling_id);
+                if !planes.any() {
                     continue;
                 }
                 let name = symbol.name().to_owned();
-                let occupies_value = symbol.kind().occupies_value();
-                let occupies_type = symbol.kind().occupies_type();
-                let has_value =
-                    !occupies_value || self.scopes[module.0 as usize].values.contains_key(&name);
-                let has_type =
-                    !occupies_type || self.scopes[module.0 as usize].types.contains_key(&name);
-                if has_value && has_type {
+                let needs_value =
+                    planes.value && !self.scopes[module.0 as usize].values.contains_key(&name);
+                let needs_type =
+                    planes.type_plane && !self.scopes[module.0 as usize].types.contains_key(&name);
+                if !needs_value && !needs_type {
                     continue;
                 }
                 let source_params = sibling.generic_type_parameters(sibling_id);
@@ -918,12 +919,12 @@ impl<'src> Binder<'src> {
                 self.symbol_types.push(placeholder_error);
                 self.overload_signatures.push(Vec::new());
                 self.type_state.push(TypeState::Done(placeholder_error));
-                if !has_value && !skip_value {
+                if needs_value && !skip_value {
                     self.scopes[module.0 as usize]
                         .values
                         .insert(name.clone(), local_id);
                 }
-                if !has_type {
+                if needs_type {
                     self.scopes[module.0 as usize].types.insert(name, local_id);
                 }
                 pending.push(PendingSiblingGlobal {

@@ -6122,6 +6122,46 @@ fn imported_named_object_retains_member_types_across_modules() {
 }
 
 #[test]
+fn synthesized_sibling_dependencies_do_not_escape_their_declaring_scope() {
+    let checked = linked(
+        &[
+            ";",
+            "{ type Hidden = { x: number }; var exposed: Hidden; }",
+            "declare const hidden: Hidden;",
+        ],
+        &[],
+    );
+    assert!(
+        program_codes(&checked).contains(&CANNOT_FIND_TYPE.as_str()),
+        "{:?}",
+        checked.diagnostics()
+    );
+}
+
+#[test]
+fn split_sibling_class_binding_still_exports_the_constructor() {
+    let checked = linked(
+        &[
+            "interface Widget {}
+// @ts-ignore
+class Widget {}",
+            "new Widget();",
+        ],
+        &[],
+    );
+    assert!(
+        !program_codes(&checked).contains(&CANNOT_FIND_NAME.as_str()),
+        "{:?}",
+        checked.diagnostics()
+    );
+    assert!(
+        !program_codes(&checked).contains(&"BAMTS-C059"),
+        "{:?}",
+        checked.diagnostics()
+    );
+}
+
+#[test]
 fn synthetic_sibling_class_copy_does_not_shadow_the_global_constructor() {
     let checked = linked(&[";", "class Widget {}", "new Widget();"], &[]);
     assert!(
