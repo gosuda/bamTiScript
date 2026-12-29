@@ -93,8 +93,9 @@ version has shipped, and no tag or stable package exists while any gate in
   operand types to the profile and resumes the same activation in the
   interpreter at that instruction, with no visible effect from the failed
   attempt. A unit that fails eight times stays in baseline code. Indexed reads
-  of arrays that hold only numbers use the new helper
-  `bamts_array_get_number`. AOT images never promote.
+  and in-bounds numeric indexed writes of arrays that hold only numbers use the
+  new helpers `bamts_array_get_number` and `bamts_array_set_number`. AOT images
+  never promote.
 - Collections are generational. A slot a collection keeps becomes old, and a
   write barrier in the new `Heap` type remembers each old slot written
   afterwards. A scheduled collection is minor: it traces the slots allocated

@@ -370,3 +370,72 @@ process.stdout.write([mutIdx, shrinkIdx, cyclicOut, protoSetterHits, packedFill[
 `,
     '3 5 -1 -1 true false 2147483647 2|2147483647|0|-2147483648|2|10 -2147483648|0|10|2|2|2147483647 10|99|0|2147483647|2 10|2|77|0|2147483647|2 0\n1 3 -1 true 1.5,0,NaN,0,-Infinity,1e+21 true true true true\n2 -1  1 9 14760\n',
 )
+
+// Speculative numeric indexed writes: hot `--jit` stores update packed Int32 /
+// Number arrays in place, preserve -0, allow Object.preventExtensions on
+// existing own elements, ignore Array.prototype setters on own packed indices
+// while triggering them on out-of-bounds holes, and deoptimize cleanly on
+// frozen arrays, out-of-bounds appends, and non-numeric values.
+compare(
+    'speculative numeric array element writes match across tiers and deoptimize cleanly',
+    String.raw`"use strict"
+
+function writeSlot(target, index, value) {
+    target[index] = value
+    return target[index]
+}
+
+const dense = [1, 2, 3, 4]
+for (let step = 0; step < 120; step++) {
+    writeSlot(dense, step & 3, step + 10)
+}
+writeSlot(dense, 1, -0)
+writeSlot(dense, 2, 3.25)
+Object.preventExtensions(dense)
+writeSlot(dense, 0, 77)
+
+const growable = [10, 20]
+for (let step = 0; step < 80; step++) {
+    writeSlot(growable, step & 1, step)
+}
+writeSlot(growable, 2, 99)
+
+let protoWriteHits = 0
+Object.defineProperty(Array.prototype, "3", {
+    configurable: true,
+    set() {
+        protoWriteHits += 1
+    },
+})
+const ownFour = [1, 2, 3, 4]
+for (let step = 0; step < 80; step++) {
+    writeSlot(ownFour, 3, step)
+}
+writeSlot(growable, 3, 123)
+Reflect.deleteProperty(Array.prototype, "3")
+
+const frozen = Object.freeze([5, 6])
+let frozenThrew = false
+try {
+    writeSlot(frozen, 0, 8)
+} catch (err) {
+    frozenThrew = err instanceof TypeError
+}
+
+writeSlot(growable, 0, "wide")
+process.stdout.write([
+    dense[0],
+    Object.is(dense[1], -0),
+    dense[2],
+    dense[3],
+    growable.length,
+    growable[0],
+    growable[2],
+    protoWriteHits,
+    ownFour[3],
+    frozenThrew,
+    frozen[0],
+].join(" ") + "\n")
+`,
+    '77 true 3.25 129 3 wide 99 1 79 true 5\n',
+)
