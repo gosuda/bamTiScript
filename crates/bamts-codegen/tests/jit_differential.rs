@@ -219,7 +219,7 @@ fn every_classified_opcode_and_helper_is_accounted_for() {
     let expected: BTreeSet<_> = (0..bamts_native::HELPER_COUNT).collect();
     assert_eq!(helpers, expected, "every runtime helper must be reachable");
     assert_eq!(ISA_REPRESENTATIVES.len(), 60, "append-only ISA changed");
-    assert_eq!(helpers.len(), 56, "runtime helper namespace changed");
+    assert_eq!(helpers.len(), 57, "runtime helper namespace changed");
 }
 
 #[test]
@@ -2011,5 +2011,196 @@ fn optimized_indexed_reads_match_the_generic_read_and_deoptimize_on_a_miss() {
     assert!(
         mix_summary(&report).deopts >= 1,
         "an out-of-bounds read must fail the numeric-array guard"
+    );
+}
+
+/// `write(target, i, v)` executes `target[i] = v; return target[i]`, exercised
+/// across `Int32` updates, `Int32 -> Number` widening, out-of-bounds append,
+/// negative-index property write, string-value widening, and plain-object write.
+fn indexed_write_program() -> Program<Verified> {
+    let constants = vec![
+        Constant::String(EcmaString::encode("entry")),
+        Constant::String(EcmaString::encode("print")),
+        Constant::Undefined,
+        Constant::Int32(10),
+        Constant::Int32(20),
+        Constant::Int32(30),
+        Constant::Number(NumberBits::from_f64(2.5)),
+        Constant::String(EcmaString::encode("s")),
+        Constant::Int32(0),
+        Constant::Int32(1),
+        Constant::Int32(2),
+        Constant::Int32(-1),
+        Constant::Int32(99),
+    ];
+    let mut entry = vec![
+        Instruction::CreateArray { dst: reg(0) },
+        Instruction::CreateClosure {
+            dst: reg(1),
+            function: FunctionId::new(1),
+            captures: reg(0),
+        },
+        Instruction::LoadConst {
+            dst: reg(2),
+            constant: cid(2),
+        },
+        Instruction::CreateArray { dst: reg(3) },
+        Instruction::CreateObject { dst: reg(4) },
+    ];
+    for element in [3, 4] {
+        entry.push(Instruction::LoadConst {
+            dst: reg(5),
+            constant: cid(element),
+        });
+        entry.push(Instruction::ArrayPush {
+            array: reg(3),
+            value: reg(5),
+        });
+    }
+    // Warmup & optimized hits:
+    // (3, 8, 5): a[0] = 30 (Int32 -> Int32, interpreter warmup)
+    // (3, 9, 12): a[1] = 99 (Int32 -> Int32, baseline warmup -> promotes)
+    // (3, 8, 5): a[0] = 30 (optimized hit: Int32)
+    // (3, 9, 6): a[1] = 2.5 (optimized hit: widens Int32 -> Number)
+    // Deopt misses:
+    // (3, 10, 3): a[2] = 10 (out-of-bounds index == len -> deopts & appends!)
+    // (3, 11, 4): a[-1] = 20 (negative index -> deopts & sets "-1")
+    // (3, 8, 7): a[0] = "s" (string value -> deopts & widens to Any)
+    // (4, 8, 12): obj[0] = 99 (plain object -> generic write)
+    for (target_reg, index_cid, value_cid) in [
+        (3, 8, 5),
+        (3, 9, 12),
+        (3, 8, 5),
+        (3, 9, 6),
+        (3, 10, 3),
+        (3, 11, 4),
+        (3, 8, 7),
+        (4, 8, 12),
+    ] {
+        entry.extend([
+            Instruction::CreateArray { dst: reg(6) },
+            Instruction::ArrayPush {
+                array: reg(6),
+                value: reg(target_reg),
+            },
+            Instruction::LoadConst {
+                dst: reg(7),
+                constant: cid(index_cid),
+            },
+            Instruction::ArrayPush {
+                array: reg(6),
+                value: reg(7),
+            },
+            Instruction::LoadConst {
+                dst: reg(7),
+                constant: cid(value_cid),
+            },
+            Instruction::ArrayPush {
+                array: reg(6),
+                value: reg(7),
+            },
+            Instruction::Call {
+                dst: reg(8),
+                callee: reg(1),
+                this_value: reg(2),
+                arguments: reg(6),
+            },
+        ]);
+        entry.extend(print_value(reg(8), 9));
+    }
+    entry.push(Instruction::Halt);
+    let write = vec![
+        Instruction::SetProperty {
+            object: reg(0),
+            key: reg(1),
+            value: reg(2),
+        },
+        Instruction::GetProperty {
+            dst: reg(3),
+            object: reg(0),
+            key: reg(1),
+        },
+        Instruction::Return { value: reg(3) },
+    ];
+    module_program(
+        constants,
+        vec![
+            Function::new(None, 0, 0, 13, FunctionFlags::default(), entry, Vec::new()),
+            Function::new(None, 0, 3, 4, FunctionFlags::default(), write, Vec::new()),
+        ],
+    )
+}
+
+#[test]
+fn optimized_indexed_writes_update_numeric_arrays_widen_to_number_and_deoptimize_on_misses() {
+    let program = indexed_write_program();
+    let limits = Limits::default();
+    let expected = interpreter(&program, &limits);
+    assert_eq!(
+        expected,
+        Observable::Normal {
+            stdout: b"30
+99
+30
+2.5
+10
+20
+s
+99
+"
+            .to_vec(),
+            exit_code: 0,
+        }
+    );
+    let (observed, report) = tiered(&program, &limits, eager_policy());
+    assert_eq!(observed, expected);
+    assert!(
+        mix_summary(&report).deopts >= 1,
+        "an out-of-bounds or non-numeric write must deoptimize cleanly"
+    );
+
+    let failing =
+        compile_jit_with_failing_guards(&program).expect("indexed write fixture compiles");
+    let (forced, forced_report) = tiered_on(&failing, &program, &limits, eager_policy());
+    assert_eq!(forced, expected);
+    assert!(mix_summary(&forced_report).deopts >= 1);
+
+    // Fuel parity across speculative hit, helper deopt miss, and inline guard failure:
+    // find exact minimum fuel for interpreter and verify tiered & forced-deopt match.
+    let mut low = 1_u64;
+    let mut high = 512_u64;
+    while low < high {
+        let mid = (low + high) / 2;
+        let probe = Limits {
+            fuel: mid,
+            ..limits
+        };
+        if interpreter(&program, &probe) == expected {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    let exact_limits = Limits {
+        fuel: low,
+        ..limits
+    };
+    let short_limits = Limits {
+        fuel: low - 1,
+        ..limits
+    };
+    assert_eq!(interpreter(&program, &exact_limits), expected);
+    assert_eq!(tiered(&program, &exact_limits, eager_policy()).0, expected);
+    assert_eq!(
+        tiered_on(&failing, &program, &exact_limits, eager_policy()).0,
+        expected
+    );
+    assert_eq!(
+        tiered(&program, &short_limits, eager_policy()).0,
+        interpreter(&program, &short_limits)
+    );
+    assert_eq!(
+        tiered_on(&failing, &program, &short_limits, eager_policy()).0,
+        interpreter(&program, &short_limits)
     );
 }
