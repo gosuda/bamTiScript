@@ -842,6 +842,14 @@ impl<'a, H: Host> Machine<'a, H> {
         Ok(())
     }
 
+    /// Refunds fuel pre-charged by [`NativeOps::dispatch`] when a speculative
+    /// helper traps with `TRAP_SPECULATION` before performing any operation so
+    /// replaying the faulting bytecode instruction in the interpreter charges
+    /// once in total.
+    pub(crate) fn refund_fuel(&mut self, amount: u64) {
+        self.fuel = self.fuel.saturating_add(amount);
+    }
+
     /// Checks the cancellation token at a cooperative checkpoint. Returns
     /// [`RuntimeErrorKind::Cancelled`] when the token has been triggered.
     pub(crate) fn check_cancel(&self) -> Result<(), RuntimeErrorKind> {

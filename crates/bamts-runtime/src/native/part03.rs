@@ -746,7 +746,7 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                 SiteProfile::of(word(left)) | SiteProfile::of(word(right))
             }
             Instruction::Unary { operand, .. } => SiteProfile::of(word(operand)),
-            Instruction::GetProperty { .. } => SiteProfile::OTHER,
+            Instruction::GetProperty { .. } | Instruction::SetProperty { .. } => SiteProfile::OTHER,
             _ => return,
         };
         let Some(table) = &self.tiering else {
