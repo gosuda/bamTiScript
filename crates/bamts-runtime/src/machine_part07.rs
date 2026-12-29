@@ -347,18 +347,74 @@ impl<'a, H: Host> Machine<'a, H> {
         }
     }
 
+    fn packed_numeric_element_slot(&self, array: Value, index: Value) -> Option<(usize, usize)> {
+        let slot = self.runtime_slot(array).ok().flatten()?;
+        let signed = index.as_int32()? as i32;
+        let position = usize::try_from(signed).ok()?;
+        let target_index = signed as u32;
+        match &self.heap[slot] {
+            HeapEntry::Array {
+                kind,
+                elements,
+                properties,
+                ..
+            } if *kind != ArrayElementKind::Any
+                && position < elements.len()
+                && (match properties {
+                    PropertyMap::Shaped { slots, .. } => slots.is_empty(),
+                    PropertyMap::Dictionary { index, .. } => index.is_empty(),
+                } || !properties.iter(&self.shapes).any(|(key, _)| {
+                    matches!(
+                        key,
+                        PropertyKey::Named(name)
+                            if self.atoms.array_index(*name) == Some(target_index)
+                    )
+                })) =>
+            {
+                Some((slot, position))
+            }
+            _ => None,
+        }
+    }
+
     /// The element at `index` when `array` holds only numbers and `index` is an
     /// in-bounds Int32; `None` otherwise, so the caller falls back to the
     /// generic read.
     pub(crate) fn array_element_number(&self, array: Value, index: Value) -> Option<Value> {
-        let slot = self.runtime_slot(array).ok().flatten()?;
-        let position = usize::try_from(index.as_int32()?).ok()?;
+        let (slot, position) = self.packed_numeric_element_slot(array, index)?;
         match &self.heap[slot] {
-            HeapEntry::Array { kind, elements, .. } if *kind != ArrayElementKind::Any => {
-                elements.get(position).copied()
-            }
+            HeapEntry::Array { elements, .. } => Some(elements[position]),
             _ => None,
         }
+    }
+
+    /// True when [`Machine::set_array_element_number`] can update `array[index]`
+    /// directly without consulting generic `[[Set]]` semantics.
+    pub(crate) fn can_set_array_element_number(
+        &self,
+        array: Value,
+        index: Value,
+        value: Value,
+    ) -> bool {
+        matches!(value.decode(), Some(Decoded::Int32(_) | Decoded::Number(_)))
+            && self.packed_numeric_element_slot(array, index).is_some()
+    }
+
+    /// Updates `array[index] = value` in place when `array` is a packed numeric
+    /// array, `index` is an in-bounds `Int32`, and `value` is numeric (`Int32`
+    /// or `Number`); returns `None` with zero side effect otherwise.
+    pub(crate) fn set_array_element_number(
+        &mut self,
+        array: Value,
+        index: Value,
+        value: Value,
+    ) -> Option<()> {
+        if !matches!(value.decode(), Some(Decoded::Int32(_) | Decoded::Number(_))) {
+            return None;
+        }
+        let (slot, position) = self.packed_numeric_element_slot(array, index)?;
+        self.store_element(slot, position, value);
+        Some(())
     }
 
     #[cfg(test)]

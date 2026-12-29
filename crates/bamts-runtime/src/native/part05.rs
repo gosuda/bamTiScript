@@ -153,6 +153,11 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                     value,
                     site,
                 } => {
+                    let key_value = key;
+                    let numeric_array_hit = self
+                        .machine
+                        .borrow()
+                        .can_set_array_element_number(object, key_value, value);
                     let key = {
                         let coerced = self.machine.borrow_mut().computed_property_key(object, key);
                         match coerced {
@@ -170,6 +175,7 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                         value,
                     );
                     if cached.is_some() {
+                        self.observe_operands(site, &[Value::UNDEFINED]);
                         break 'result HelperResult::normal(Value::UNDEFINED);
                     }
                     let outcome =
@@ -186,8 +192,16 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                         );
                     }
                     match outcome {
-                        Ok(true) => HelperResult::normal(Value::UNDEFINED),
+                        Ok(true) => {
+                            if numeric_array_hit {
+                                self.observe_operands(site, &[key_value, value]);
+                            } else {
+                                self.observe_operands(site, &[Value::UNDEFINED]);
+                            }
+                            HelperResult::normal(Value::UNDEFINED)
+                        }
                         Ok(false) if self.running_is_sloppy() => {
+                            self.observe_operands(site, &[Value::UNDEFINED]);
                             HelperResult::normal(Value::UNDEFINED)
                         }
                         Ok(false) => {
@@ -694,10 +708,33 @@ impl<'m, 'h, H: Host> NativeEngine<'m, 'h, H> {
                     let element = self.machine.borrow().array_element_number(array, index);
                     match element {
                         Some(value) => HelperResult::normal(value),
-                        None => HelperResult {
-                            tag: CompletionTag::FatalTrap,
-                            value: Value::int32(bamts_native::TRAP_SPECULATION),
-                        },
+                        None => {
+                            self.machine.borrow_mut().refund_fuel(1);
+                            HelperResult {
+                                tag: CompletionTag::FatalTrap,
+                                value: Value::int32(bamts_native::TRAP_SPECULATION),
+                            }
+                        }
+                    }
+                }
+                HelperCall::ArraySetNumber {
+                    array,
+                    index,
+                    value,
+                } => {
+                    let updated = self
+                        .machine
+                        .borrow_mut()
+                        .set_array_element_number(array, index, value);
+                    match updated {
+                        Some(()) => HelperResult::normal(Value::UNDEFINED),
+                        None => {
+                            self.machine.borrow_mut().refund_fuel(1);
+                            HelperResult {
+                                tag: CompletionTag::FatalTrap,
+                                value: Value::int32(bamts_native::TRAP_SPECULATION),
+                            }
+                        }
                     }
                 }
                 HelperCall::ConsumeFuel { .. } => HelperResult::normal(Value::UNDEFINED),
