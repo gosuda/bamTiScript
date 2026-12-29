@@ -20,21 +20,22 @@ use crate::Helper;
 /// grows a helper must extend [`helper_demand`] or [`STRUCTURAL_HELPERS`] and
 /// raise this bound; [`verify_helper_coverage`] refuses to certify coverage
 /// against an unexamined helper set.
-pub const EXPECTED_HELPER_COUNT: u32 = 56;
+pub const EXPECTED_HELPER_COUNT: u32 = 57;
 
 /// Helpers that no opcode requests.
 ///
 /// [`Helper::ConsumeFuel`] is emitted by the per-block fuel prologue, and
 /// [`Helper::ResumeMode`] is emitted by the `Suspend` resume prologue after
-/// [`Helper::ResumeValue`] succeeds. [`Helper::ArrayGetNumber`] is emitted only
-/// by the speculative optimized lowering: `GetProperty` keeps its general
-/// helper in baseline code, and the optimized form of a numeric indexed read
-/// calls this one instead. Opcode classification alone cannot reach any of
-/// them.
+/// [`Helper::ResumeValue`] succeeds. [`Helper::ArrayGetNumber`] and
+/// [`Helper::ArraySetNumber`] are emitted only by the speculative optimized
+/// lowering: `GetProperty` and `SetProperty` keep their general helpers in
+/// baseline code, while optimized numeric indexed accesses call these instead.
+/// Opcode classification alone cannot reach any of them.
 pub const STRUCTURAL_HELPERS: &[Helper] = &[
     Helper::ConsumeFuel,
     Helper::ResumeMode,
     Helper::ArrayGetNumber,
+    Helper::ArraySetNumber,
 ];
 
 /// How one opcode reaches the runtime.
@@ -725,6 +726,7 @@ mod tests {
             Helper::ConsumeFuel,
             Helper::ResumeMode,
             Helper::ArrayGetNumber,
+            Helper::ArraySetNumber,
         ] {
             assert!(
                 !without_structural.contains(&structural),
