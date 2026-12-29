@@ -1743,3 +1743,171 @@ fn pre_cancelled_token_aborts_lower_program() {
         })
     ));
 }
+
+#[cfg(feature = "host-jit")]
+#[test]
+fn speculative_unary_lowering_inlines_numeric_operators_and_preserves_allocating_helpers() {
+    use bamts_native::tiering::SiteProfile;
+    assert_eq!(
+        bamts_native::Value::number(-0.0).to_bits(),
+        0x8000_0000_0000_0000
+    );
+
+    let int32_function = BytecodeFunction::new(
+        None,
+        0,
+        1,
+        7,
+        FunctionFlags::default(),
+        vec![
+            Instruction::Unary {
+                dst: reg(1),
+                op: UnaryOp::Void,
+                operand: reg(0),
+            },
+            Instruction::Unary {
+                dst: reg(2),
+                op: UnaryOp::Plus,
+                operand: reg(0),
+            },
+            Instruction::Unary {
+                dst: reg(3),
+                op: UnaryOp::Negate,
+                operand: reg(0),
+            },
+            Instruction::Unary {
+                dst: reg(4),
+                op: UnaryOp::BitwiseNot,
+                operand: reg(0),
+            },
+            Instruction::Unary {
+                dst: reg(5),
+                op: UnaryOp::LogicalNot,
+                operand: reg(0),
+            },
+            Instruction::Unary {
+                dst: reg(6),
+                op: UnaryOp::ToPropertyKey,
+                operand: reg(0),
+            },
+            Instruction::Return { value: reg(6) },
+        ],
+        Vec::new(),
+    );
+    let int32_profile = vec![SiteProfile(SiteProfile::INT32); int32_function.code().len()];
+    let lowered_int32 = lower_speculative_function(
+        ModuleId::new(0),
+        FunctionId::new(0),
+        &int32_function,
+        &int32_profile,
+        host_config(),
+        &CancellationToken::new(),
+        false,
+    )
+    .expect("int32 speculative unary lowers");
+    assert!(
+        !lowered_int32.helpers.contains(&Helper::Unary),
+        "int32 unary fast path must inline all 6 numeric operators without Helper::Unary: {:?}",
+        lowered_int32.helpers
+    );
+    assert!(lowered_int32.helpers.contains(&Helper::ConsumeFuel));
+
+    let double_function = BytecodeFunction::new(
+        None,
+        0,
+        1,
+        6,
+        FunctionFlags::default(),
+        vec![
+            Instruction::Unary {
+                dst: reg(1),
+                op: UnaryOp::Void,
+                operand: reg(0),
+            },
+            Instruction::Unary {
+                dst: reg(2),
+                op: UnaryOp::Plus,
+                operand: reg(0),
+            },
+            Instruction::Unary {
+                dst: reg(3),
+                op: UnaryOp::Negate,
+                operand: reg(0),
+            },
+            Instruction::Unary {
+                dst: reg(4),
+                op: UnaryOp::LogicalNot,
+                operand: reg(0),
+            },
+            Instruction::Unary {
+                dst: reg(5),
+                op: UnaryOp::ToPropertyKey,
+                operand: reg(0),
+            },
+            Instruction::Return { value: reg(5) },
+        ],
+        Vec::new(),
+    );
+    let numeric_profile =
+        vec![SiteProfile(SiteProfile::INT32 | SiteProfile::DOUBLE); double_function.code().len()];
+    let lowered_double = lower_speculative_function(
+        ModuleId::new(0),
+        FunctionId::new(0),
+        &double_function,
+        &numeric_profile,
+        host_config(),
+        &CancellationToken::new(),
+        false,
+    )
+    .expect("double speculative unary lowers");
+    assert!(
+        !lowered_double.helpers.contains(&Helper::Unary),
+        "double unary fast path must inline all 5 f64-exact operators without Helper::Unary: {:?}",
+        lowered_double.helpers
+    );
+    assert!(lowered_double.helpers.contains(&Helper::ConsumeFuel));
+
+    for (op, profile) in [
+        (
+            UnaryOp::BitwiseNot,
+            SiteProfile(SiteProfile::INT32 | SiteProfile::DOUBLE),
+        ),
+        (UnaryOp::TypeOf, SiteProfile(SiteProfile::INT32)),
+        (UnaryOp::ToString, SiteProfile(SiteProfile::INT32)),
+        (
+            UnaryOp::Negate,
+            SiteProfile(SiteProfile::INT32 | SiteProfile::OTHER),
+        ),
+    ] {
+        let fallback_fn = BytecodeFunction::new(
+            None,
+            0,
+            1,
+            2,
+            FunctionFlags::default(),
+            vec![
+                Instruction::Unary {
+                    dst: reg(1),
+                    op,
+                    operand: reg(0),
+                },
+                Instruction::Return { value: reg(1) },
+            ],
+            Vec::new(),
+        );
+        let lowered = lower_speculative_function(
+            ModuleId::new(0),
+            FunctionId::new(0),
+            &fallback_fn,
+            &[profile, SiteProfile::default()],
+            host_config(),
+            &CancellationToken::new(),
+            false,
+        )
+        .expect("fallback unary lowers");
+        assert!(
+            lowered.helpers.contains(&Helper::Unary),
+            "{op:?} under {profile:?} must remain helper-backed"
+        );
+    }
+}
