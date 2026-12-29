@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use bamts_bytecode::{
     AccessorKind, BinaryOp, Constant, ConstantId, EcmaString, ExceptionHandler, Function,
     FunctionFlags, FunctionId, Instruction, IntrinsicErrorKind, Module, ModuleId, NumberBits, Pc,
-    Program, ProgramModule, Register, Verified,
+    Program, ProgramModule, Register, UnaryOp, Verified,
 };
 use bamts_codegen::helpers::{
     HelperDemand, ISA_REPRESENTATIVES, STRUCTURAL_HELPERS, helper_demand, verify_helper_coverage,
@@ -2202,5 +2202,682 @@ s
     assert_eq!(
         tiered_on(&failing, &program, &short_limits, eager_policy()).0,
         interpreter(&program, &short_limits)
+    );
+}
+
+const SPECULATIVE_UNARY_OPERATORS: [UnaryOp; 8] = [
+    UnaryOp::Void,
+    UnaryOp::TypeOf,
+    UnaryOp::Plus,
+    UnaryOp::Negate,
+    UnaryOp::BitwiseNot,
+    UnaryOp::LogicalNot,
+    UnaryOp::ToString,
+    UnaryOp::ToPropertyKey,
+];
+
+/// `probe(x)` evaluates `Negate` (`1 / (-x)` to expose `-0.0`), `Plus`,
+/// `BitwiseNot`, `LogicalNot`, `Void`, and `ToPropertyKey` inside a covering
+/// `try` handler (so throwing operands like `Symbol("k")` verify deopt + catch
+/// routing), while `compound_inc(arr, idx)` executes the compiler's compound
+/// indexed update sequence (`ToPropertyKey` -> `GetProperty` -> `Add` ->
+/// `SetProperty`).
+fn unary_differential_program() -> Program<Verified> {
+    let constants = vec![
+        Constant::String(EcmaString::encode("entry")),
+        Constant::String(EcmaString::encode("print")),
+        Constant::Undefined,
+        Constant::String(EcmaString::encode(",")),
+        Constant::String(EcmaString::encode("caught:")),
+        Constant::String(EcmaString::encode("name")),
+        Constant::String(EcmaString::encode("Symbol")),
+        Constant::String(EcmaString::encode("valueOf")),
+        Constant::Int32(1),
+        Constant::Int32(5),
+        Constant::Int32(0),
+        Constant::Int32(-7),
+        Constant::Int32(i32::MIN),
+        Constant::Number(NumberBits::from_f64(-0.0)),
+        Constant::Number(NumberBits::from_f64(0.5)),
+        Constant::Number(NumberBits::from_f64(2_147_483_648.0)),
+        Constant::Number(NumberBits::from_f64(f64::NAN)),
+        Constant::Number(NumberBits::from_f64(f64::INFINITY)),
+        Constant::Boolean(false),
+        Constant::String(EcmaString::encode("9")),
+    ];
+
+    let mut entry = vec![
+        Instruction::CreateArray { dst: reg(0) },
+        Instruction::CreateClosure {
+            dst: reg(1),
+            function: FunctionId::new(1),
+            captures: reg(0),
+        },
+        Instruction::CreateClosure {
+            dst: reg(2),
+            function: FunctionId::new(2),
+            captures: reg(0),
+        },
+        Instruction::CreateClosure {
+            dst: reg(3),
+            function: FunctionId::new(3),
+            captures: reg(0),
+        },
+        Instruction::LoadConst {
+            dst: reg(4),
+            constant: cid(2),
+        },
+        // Build `{ valueOf() { return -7; } }` in reg(5)
+        Instruction::CreateObject { dst: reg(5) },
+        Instruction::LoadConst {
+            dst: reg(6),
+            constant: cid(7),
+        },
+        Instruction::SetProperty {
+            object: reg(5),
+            key: reg(6),
+            value: reg(3),
+        },
+        // Build `Symbol("name")` in reg(7)
+        Instruction::LoadGlobal {
+            dst: reg(6),
+            name: cid(6),
+        },
+        Instruction::CreateArray { dst: reg(8) },
+        Instruction::LoadConst {
+            dst: reg(9),
+            constant: cid(5),
+        },
+        Instruction::ArrayPush {
+            array: reg(8),
+            value: reg(9),
+        },
+        Instruction::Call {
+            dst: reg(7),
+            callee: reg(6),
+            this_value: reg(4),
+            arguments: reg(8),
+        },
+    ];
+
+    // 1. Int32 warmup + optimized hits: 5, 0 (-0 check), -7, i32::MIN (overflow check)
+    // 2. Double deopt + re-opt hits: -0.0, 0.5, 2147483648.0, NaN, Infinity
+    // 3. Non-numeric deopts + catch handler: false, "9", valueOf object, Symbol("name")
+    for source in [
+        Ok(9_u32),
+        Ok(10),
+        Ok(11),
+        Ok(12),
+        Ok(13),
+        Ok(14),
+        Ok(15),
+        Ok(16),
+        Ok(17),
+        Ok(18),
+        Ok(19),
+        Err(5_u32),
+        Err(7_u32),
+    ] {
+        entry.push(Instruction::CreateArray { dst: reg(8) });
+        match source {
+            Ok(const_idx) => {
+                entry.push(Instruction::LoadConst {
+                    dst: reg(9),
+                    constant: cid(const_idx),
+                });
+                entry.push(Instruction::ArrayPush {
+                    array: reg(8),
+                    value: reg(9),
+                });
+            }
+            Err(reg_idx) => {
+                entry.push(Instruction::ArrayPush {
+                    array: reg(8),
+                    value: reg(reg_idx),
+                });
+            }
+        }
+        entry.push(Instruction::Call {
+            dst: reg(9),
+            callee: reg(1),
+            this_value: reg(4),
+            arguments: reg(8),
+        });
+        entry.extend(print_value(reg(9), 10));
+    }
+
+    // Exercise compound indexed updates (`ToPropertyKey` -> `GetProperty` -> `Add` -> `SetProperty`)
+    entry.push(Instruction::CreateArray { dst: reg(8) });
+    for elem_cid in [9_u32, 10] {
+        entry.push(Instruction::LoadConst {
+            dst: reg(9),
+            constant: cid(elem_cid),
+        });
+        entry.push(Instruction::ArrayPush {
+            array: reg(8),
+            value: reg(9),
+        });
+    }
+    for idx_cid in [10_u32, 8, 10, 8, 19] {
+        entry.extend([
+            Instruction::CreateArray { dst: reg(9) },
+            Instruction::ArrayPush {
+                array: reg(9),
+                value: reg(8),
+            },
+            Instruction::LoadConst {
+                dst: reg(10),
+                constant: cid(idx_cid),
+            },
+            Instruction::ArrayPush {
+                array: reg(9),
+                value: reg(10),
+            },
+            Instruction::Call {
+                dst: reg(10),
+                callee: reg(2),
+                this_value: reg(4),
+                arguments: reg(9),
+            },
+        ]);
+        entry.extend(print_value(reg(10), 11));
+    }
+    entry.push(Instruction::Halt);
+
+    // Function 1: `probe(x)` with a covering exception handler `[1, 14) -> 15`
+    let probe = vec![
+        Instruction::LoadConst {
+            dst: reg(8),
+            constant: cid(2),
+        },
+        Instruction::Unary {
+            dst: reg(1),
+            op: UnaryOp::Negate,
+            operand: reg(0),
+        },
+        Instruction::LoadConst {
+            dst: reg(2),
+            constant: cid(8),
+        },
+        Instruction::Binary {
+            dst: reg(2),
+            op: BinaryOp::Divide,
+            left: reg(2),
+            right: reg(1),
+        },
+        Instruction::Unary {
+            dst: reg(3),
+            op: UnaryOp::Plus,
+            operand: reg(0),
+        },
+        Instruction::Unary {
+            dst: reg(4),
+            op: UnaryOp::BitwiseNot,
+            operand: reg(0),
+        },
+        Instruction::Unary {
+            dst: reg(5),
+            op: UnaryOp::LogicalNot,
+            operand: reg(0),
+        },
+        Instruction::Unary {
+            dst: reg(6),
+            op: UnaryOp::Void,
+            operand: reg(0),
+        },
+        Instruction::Unary {
+            dst: reg(7),
+            op: UnaryOp::ToPropertyKey,
+            operand: reg(0),
+        },
+        Instruction::LoadConst {
+            dst: reg(9),
+            constant: cid(3),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(1),
+            right: reg(9),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(2),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(9),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(3),
+        },
+        Instruction::Jump {
+            target: Pc::new(20),
+        },
+        // Handler at pc 15: `"caught:" + err.name`
+        Instruction::LoadConst {
+            dst: reg(9),
+            constant: cid(5),
+        },
+        Instruction::GetProperty {
+            dst: reg(9),
+            object: reg(8),
+            key: reg(9),
+        },
+        Instruction::LoadConst {
+            dst: reg(10),
+            constant: cid(4),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(9),
+        },
+        Instruction::Return { value: reg(10) },
+        // Normal continuation at pc 20: append `,~x,!x,void x,key`
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(9),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(4),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(9),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(5),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(9),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(6),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(9),
+        },
+        Instruction::Binary {
+            dst: reg(10),
+            op: BinaryOp::Add,
+            left: reg(10),
+            right: reg(7),
+        },
+        Instruction::Return { value: reg(10) },
+    ];
+    let probe_handler = ExceptionHandler {
+        start: Pc::new(1),
+        end: Pc::new(14),
+        handler: Pc::new(15),
+        catch_register: reg(8),
+    };
+
+    // Function 2: `compound_inc(arr, idx)` -> `k = ToPropertyKey(idx); v = arr[k] + 1; arr[k] = v; return v`
+    let compound_inc = vec![
+        Instruction::Unary {
+            dst: reg(2),
+            op: UnaryOp::ToPropertyKey,
+            operand: reg(1),
+        },
+        Instruction::GetProperty {
+            dst: reg(3),
+            object: reg(0),
+            key: reg(2),
+        },
+        Instruction::LoadConst {
+            dst: reg(4),
+            constant: cid(8),
+        },
+        Instruction::Binary {
+            dst: reg(3),
+            op: BinaryOp::Add,
+            left: reg(3),
+            right: reg(4),
+        },
+        Instruction::SetProperty {
+            object: reg(0),
+            key: reg(2),
+            value: reg(3),
+        },
+        Instruction::Return { value: reg(3) },
+    ];
+
+    // Function 3: `valueOf()` -> `-7`
+    let value_of = vec![
+        Instruction::LoadConst {
+            dst: reg(0),
+            constant: cid(11),
+        },
+        Instruction::Return { value: reg(0) },
+    ];
+
+    module_program(
+        constants,
+        vec![
+            Function::new(None, 0, 0, 15, FunctionFlags::default(), entry, Vec::new()),
+            Function::new(
+                None,
+                0,
+                1,
+                11,
+                FunctionFlags::default(),
+                probe,
+                vec![probe_handler],
+            ),
+            Function::new(
+                None,
+                0,
+                2,
+                5,
+                FunctionFlags::default(),
+                compound_inc,
+                Vec::new(),
+            ),
+            Function::new(
+                None,
+                0,
+                0,
+                1,
+                FunctionFlags::default(),
+                value_of,
+                Vec::new(),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn optimized_unary_operations_preserve_negative_zero_min_overflow_and_deopt_fuel_parity() {
+    let program = unary_differential_program();
+    let limits = Limits::default();
+    let expected = interpreter(&program, &limits);
+    assert_eq!(
+        expected,
+        Observable::Normal {
+            stdout: b"-5,-0.2,5,-6,false,undefined,5
+0,-Infinity,0,-1,true,undefined,0
+7,0.14285714285714285,-7,6,false,undefined,-7
+2147483648,4.656612873077393e-10,-2147483648,2147483647,false,undefined,-2147483648
+0,Infinity,0,-1,true,undefined,0
+-0.5,-2,0.5,-1,false,undefined,0.5
+-2147483648,-4.656612873077393e-10,2147483648,2147483647,false,undefined,2147483648
+NaN,NaN,NaN,-1,true,undefined,NaN
+-Infinity,0,Infinity,-1,false,undefined,Infinity
+0,-Infinity,0,-1,true,undefined,false
+-9,-0.1111111111111111,9,-10,false,undefined,9
+7,0.14285714285714285,-7,6,false,undefined,[object Object]
+caught:TypeError
+6
+1
+7
+2
+NaN
+"
+            .to_vec(),
+            exit_code: 0,
+        }
+    );
+
+    let (observed, report) = tiered(&program, &limits, eager_policy());
+    assert_eq!(observed, expected);
+    assert!(
+        mix_summary(&report).deopts >= 1,
+        "double and non-numeric operands must trigger unary guard deoptimization"
+    );
+
+    let failing =
+        compile_jit_with_failing_guards(&program).expect("unary differential fixture compiles");
+    let (forced, forced_report) = tiered_on(&failing, &program, &limits, eager_policy());
+    assert_eq!(forced, expected);
+    assert!(mix_summary(&forced_report).deopts >= 1);
+
+    let mut low = 1_u64;
+    let mut high = 2048_u64;
+    while low < high {
+        let mid = (low + high) / 2;
+        let probe = Limits {
+            fuel: mid,
+            ..limits
+        };
+        if interpreter(&program, &probe) == expected {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    let exact_limits = Limits {
+        fuel: low,
+        ..limits
+    };
+    let short_limits = Limits {
+        fuel: low - 1,
+        ..limits
+    };
+    assert_eq!(interpreter(&program, &exact_limits), expected);
+    assert_eq!(tiered(&program, &exact_limits, eager_policy()).0, expected);
+    assert_eq!(
+        tiered_on(&failing, &program, &exact_limits, eager_policy()).0,
+        expected
+    );
+    assert_eq!(
+        tiered(&program, &short_limits, eager_policy()).0,
+        interpreter(&program, &short_limits)
+    );
+    assert_eq!(
+        tiered_on(&failing, &program, &short_limits, eager_policy()).0,
+        interpreter(&program, &short_limits)
+    );
+}
+
+/// Random mixed chains of unary and binary operators over the shared operand
+/// pool (starting with an `Int32`-only call so the first optimized compile uses
+/// `SpeculativePlan::Int32`).
+fn speculative_unary_binary_program(random: &mut Xorshift64) -> Program<Verified> {
+    const STEPS: u32 = 8;
+    const CALLS: usize = 6;
+    let pool = operand_pool();
+    let mut constants = vec![
+        Constant::String(EcmaString::encode("entry")),
+        Constant::String(EcmaString::encode("print")),
+        Constant::Undefined,
+        Constant::String(EcmaString::encode("valueOf")),
+    ];
+    constants.extend(pool.iter().cloned());
+
+    let mut entry = vec![
+        Instruction::CreateArray { dst: reg(0) },
+        Instruction::CreateClosure {
+            dst: reg(1),
+            function: FunctionId::new(1),
+            captures: reg(0),
+        },
+        Instruction::CreateClosure {
+            dst: reg(2),
+            function: FunctionId::new(2),
+            captures: reg(0),
+        },
+        Instruction::CreateObject { dst: reg(3) },
+        Instruction::LoadConst {
+            dst: reg(4),
+            constant: cid(3),
+        },
+        Instruction::SetProperty {
+            object: reg(3),
+            key: reg(4),
+            value: reg(2),
+        },
+        Instruction::LoadConst {
+            dst: reg(5),
+            constant: cid(2),
+        },
+    ];
+    for call in 0..CALLS {
+        entry.push(Instruction::CreateArray { dst: reg(6) });
+        for slot in [7, 8] {
+            let choices = if call == 0 {
+                POOL_INT32_COUNT
+            } else {
+                pool.len() + 1
+            };
+            let choice = random.below(choices);
+            entry.push(if choice == pool.len() {
+                Instruction::Move {
+                    dst: reg(slot),
+                    src: reg(3),
+                }
+            } else {
+                Instruction::LoadConst {
+                    dst: reg(slot),
+                    constant: cid(POOL_BASE + choice as u32),
+                }
+            });
+            entry.push(Instruction::ArrayPush {
+                array: reg(6),
+                value: reg(slot),
+            });
+        }
+        entry.push(Instruction::Call {
+            dst: reg(9),
+            callee: reg(1),
+            this_value: reg(5),
+            arguments: reg(6),
+        });
+        entry.extend(print_value(reg(9), 10));
+    }
+    entry.push(Instruction::Halt);
+
+    let mut mix = Vec::new();
+    for step in 0..STEPS {
+        let available = 2 + step as usize;
+        if step % 2 == 0 {
+            mix.push(Instruction::Unary {
+                dst: reg(2 + step),
+                op: SPECULATIVE_UNARY_OPERATORS[random.below(SPECULATIVE_UNARY_OPERATORS.len())],
+                operand: reg(if step == 0 {
+                    0
+                } else {
+                    random.below(available) as u32
+                }),
+            });
+        } else {
+            mix.push(Instruction::Binary {
+                dst: reg(2 + step),
+                op: SPECULATIVE_OPERATORS[random.below(SPECULATIVE_OPERATORS.len())],
+                left: reg(1 + step),
+                right: reg(random.below(available) as u32),
+            });
+        }
+    }
+    mix.push(Instruction::Return {
+        value: reg(1 + STEPS),
+    });
+
+    let value_of = vec![
+        Instruction::LoadConst {
+            dst: reg(0),
+            constant: cid(POOL_BASE + 3),
+        },
+        Instruction::Return { value: reg(0) },
+    ];
+    module_program(
+        constants,
+        vec![
+            Function::new(None, 0, 0, 14, FunctionFlags::default(), entry, Vec::new()),
+            Function::new(
+                None,
+                0,
+                2,
+                2 + STEPS,
+                FunctionFlags::default(),
+                mix,
+                Vec::new(),
+            ),
+            Function::new(
+                None,
+                0,
+                0,
+                1,
+                FunctionFlags::default(),
+                value_of,
+                Vec::new(),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn speculative_unary_and_binary_mix_matches_interpreter_baseline_and_forced_deoptimization() {
+    let eager = eager_policy();
+    let baseline_only = WarmupPolicy {
+        optimized_invocations: u32::MAX,
+        ..eager
+    };
+    let limits = Limits::default();
+    let mut random = Xorshift64(0x91e1_0da5_c773_41ab);
+    let mut optimized_units = 0;
+    let mut forced_deopts = 0;
+    for case in 0..128 {
+        let program = speculative_unary_binary_program(&mut random);
+        let expected = interpreter(&program, &limits);
+
+        let (baseline, _) = tiered(&program, &limits, baseline_only);
+        assert_eq!(
+            baseline, expected,
+            "baseline-only unary/binary mismatch in case {case}"
+        );
+
+        let (optimized, report) = tiered(&program, &limits, eager);
+        assert_eq!(
+            optimized, expected,
+            "optimized unary/binary mismatch in case {case}"
+        );
+        if mix_summary(&report).tier == Tier::Optimized {
+            optimized_units += 1;
+        }
+
+        let failing = compile_jit_with_failing_guards(&program)
+            .expect("unary/binary stress fixture must compile to native code");
+        let (forced, report) = tiered_on(&failing, &program, &limits, eager);
+        assert_eq!(
+            forced, expected,
+            "forced-deopt unary/binary mismatch in case {case}"
+        );
+        forced_deopts += mix_summary(&report).deopts;
+    }
+    assert!(
+        optimized_units > 0,
+        "no generated unary/binary program ever held the optimized tier"
+    );
+    assert!(
+        forced_deopts > 0,
+        "forced unary/binary guard failures never reached the deoptimization path"
     );
 }
