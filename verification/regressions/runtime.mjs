@@ -439,3 +439,89 @@ process.stdout.write([
 `,
     '77 true 3.25 129 3 wide 99 1 79 true 5\n',
 )
+
+// Speculative inline `Unary` lowering: hot `--jit` unary sites (`void`, `+`,
+// `-`, `~`, `!`, and primitive `ToPropertyKey` in compound indexed updates and
+// computed literals) preserve IEEE `-0`, `-i32::MIN` widening to `2147483648`,
+// `--0` compaction back to `+0`, `!NaN`/`!-0`, and deoptimize cleanly on
+// doubles, strings, objects with `valueOf`, and throwing `Symbol` operands.
+compare(
+    'speculative unary operations preserve -0, i32::MIN overflow, deopts, and compound indexed updates across tiers',
+    String.raw`"use strict"
+
+function unaryKernel(x) {
+    const neg = -x
+    const recip = 1 / neg
+    const pos = +x
+    const inv = ~x
+    const not = !x
+    const undef = void x
+    return [Object.is(neg, -0), recip, Object.is(pos, -0), inv, not, undef === undefined].join(":")
+}
+
+let lastInt = ""
+for (let step = 0; step < 120; step++) {
+    lastInt = unaryKernel(step & 7)
+}
+const zeroOut = unaryKernel(0)
+const minInt = -2147483648
+const minOut = [-minInt, unaryKernel(minInt)].join("|")
+const negZeroOut = unaryKernel(-0)
+const fracOut = unaryKernel(0.5)
+const nanOut = unaryKernel(NaN)
+const strOut = unaryKernel("12")
+const objOut = unaryKernel({
+    valueOf() {
+        return -9
+    },
+})
+
+function plusMayThrow(x) {
+    return +x
+}
+for (let step = 0; step < 100; step++) {
+    plusMayThrow(step)
+}
+let symbolCaught = false
+try {
+    plusMayThrow(Symbol("u"))
+} catch (err) {
+    symbolCaught = err instanceof TypeError
+}
+
+function compoundBump(arr, idx, delta) {
+    arr[idx] += delta
+    return ++arr[idx]
+}
+const counts = [10, 20, 30, 40]
+let lastBump = 0
+for (let step = 0; step < 120; step++) {
+    lastBump = compoundBump(counts, step & 3, 2)
+}
+
+function computedRead(k, v) {
+    const box = { [k]: -v }
+    return box[k]
+}
+let compSum = 0
+for (let step = 1; step <= 80; step++) {
+    compSum += computedRead(step & 3, step)
+}
+
+process.stdout.write([
+    lastInt,
+    zeroOut,
+    minOut,
+    negZeroOut,
+    fracOut,
+    nanOut,
+    strOut,
+    objOut,
+    symbolCaught,
+    counts.join(","),
+    lastBump,
+    compSum,
+].join(" ") + "\n")
+`,
+    'false:-0.14285714285714285:false:-8:false:true true:-Infinity:false:-1:true:true 2147483648|false:4.656612873077393e-10:false:2147483647:false:true false:Infinity:true:-1:true:true false:-2:false:-1:false:true false:NaN:false:-1:true:true false:-0.08333333333333333:false:-13:false:true false:0.1111111111111111:false:8:false:true true 100,110,120,130 130 -3240\n',
+)

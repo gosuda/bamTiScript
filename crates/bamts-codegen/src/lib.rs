@@ -222,10 +222,6 @@ use bamts_bytecode::{
 };
 use bamts_cancel::{CancellationToken, Cancelled};
 
-#[cfg(feature = "host-jit")]
-use cranelift_codegen::ir::Endianness;
-#[cfg(feature = "host-jit")]
-use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AbiParam, Block, ExtFuncData, ExternalName, Function, InstBuilder, MemFlagsData, Signature,
@@ -265,55 +261,6 @@ const TAG_THROW: i64 = 1;
 const TAG_SUSPEND: i64 = 2;
 /// [`CompletionTag::FatalTrap`] discriminant.
 const TAG_FATAL_TRAP: i64 = 3;
-
-// -- Speculative fast-path word algebra (optimized tier only) ----------------
-
-/// The high 32 bits of a well-formed boxed `int32`: the canonical NaN header
-/// plus `TAG_INT32 = 2` in the tag field, with the payload's upper half zero.
-/// `bamts_native::Value::as_int32` accepts exactly this word shape.
-#[cfg(feature = "host-jit")]
-const INT32_HIGH_WORD: i64 = 0x7ffa_0000;
-/// `INT32_HIGH_WORD << 32`: the boxed-`int32` word's constant prefix.
-#[cfg(feature = "host-jit")]
-const INT32_WORD_PREFIX: i64 = 0x7ffa_0000_0000_0000;
-/// The canonical NaN header (bits 63..51).
-#[cfg(feature = "host-jit")]
-const BOXED_HEADER_MASK: i64 = 0xfff8_0000_0000_0000u64 as i64;
-/// The canonical positive quiet NaN word.
-#[cfg(feature = "host-jit")]
-const CANONICAL_NAN_BITS: i64 = 0x7ff8_0000_0000_0000;
-/// The three-bit tag field (bits 50..48).
-#[cfg(feature = "host-jit")]
-const BOXED_TAG_MASK: i64 = 0x0007_0000_0000_0000;
-/// `bamts_native::Value::boolean(false)`.
-#[cfg(feature = "host-jit")]
-const FALSE_BITS: i64 = 0x7ffd_0000_0000_0000;
-/// `out.value` for a failed speculation guard: `TRAP_SPECULATION` boxed as an
-/// `int32`, the one trap shape `bamts_native::tiering::deopt_reason` recognizes.
-#[cfg(feature = "host-jit")]
-const SPECULATION_TRAP_BITS: i64 = 0x7ffa_0000_0000_0000 | bamts_native::TRAP_SPECULATION as i64;
-/// The largest `f64` that still compacts to an `int32`.
-#[cfg(feature = "host-jit")]
-const INT32_MAX_AS_F64: f64 = 2_147_483_647.0;
-/// The smallest `f64` that still compacts to an `int32`.
-#[cfg(feature = "host-jit")]
-const INT32_MIN_AS_F64: f64 = -2_147_483_648.0;
-/// The flags a `bitcast` accepts: endianness only. The host JIT targets
-/// little-endian machines.
-#[cfg(feature = "host-jit")]
-const BITCAST_FLAGS: MemFlagsData = MemFlagsData::new().with_endianness(Endianness::Little);
-
-// Pin the hand-written speculation words to the canonical encoders.
-#[cfg(feature = "host-jit")]
-const _: () = {
-    assert!(
-        bamts_native::Value::int32(bamts_native::TRAP_SPECULATION).to_bits() as i64
-            == SPECULATION_TRAP_BITS
-    );
-    assert!(bamts_native::Value::FALSE.to_bits() as i64 == FALSE_BITS);
-    assert!(bamts_native::Value::CANON_NAN as i64 == CANONICAL_NAN_BITS);
-    assert!(bamts_native::Value::int32(0).to_bits() as i64 == INT32_WORD_PREFIX);
-};
 
 /// Cranelift external-name namespace for lowered bytecode functions: a name
 /// `u0:<index>` refers to the lowered function whose [`FunctionId`] is `index`.
@@ -1763,6 +1710,10 @@ impl<'a> Lowering<'a> {
                 self.jump_to_next(pc);
             }
             Instruction::Unary { dst, op, operand } => {
+                #[cfg(feature = "host-jit")]
+                if self.emit_speculated_unary(pc, dst, op, operand) {
+                    return;
+                }
                 let handles = self.load_handles();
                 let operand_value = self.load_register(handles, operand);
                 let selector = self.iconst32(unary_op_selector(op));

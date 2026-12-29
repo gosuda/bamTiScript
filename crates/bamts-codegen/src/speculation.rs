@@ -1,4 +1,62 @@
+#[cfg(feature = "host-jit")]
+use cranelift_codegen::ir::Endianness;
+#[cfg(feature = "host-jit")]
+use cranelift_codegen::ir::condcodes::FloatCC;
+
 use super::*;
+
+// -- Speculative fast-path word algebra (optimized tier only) ----------------
+
+/// The high 32 bits of a well-formed boxed `int32`: the canonical NaN header
+/// plus `TAG_INT32 = 2` in the tag field, with the payload's upper half zero.
+/// `bamts_native::Value::as_int32` accepts exactly this word shape.
+#[cfg(feature = "host-jit")]
+const INT32_HIGH_WORD: i64 = 0x7ffa_0000;
+/// `INT32_HIGH_WORD << 32`: the boxed-`int32` word's constant prefix.
+#[cfg(feature = "host-jit")]
+const INT32_WORD_PREFIX: i64 = 0x7ffa_0000_0000_0000;
+/// The canonical NaN header (bits 63..51).
+#[cfg(feature = "host-jit")]
+const BOXED_HEADER_MASK: i64 = 0xfff8_0000_0000_0000u64 as i64;
+/// The canonical positive quiet NaN word.
+#[cfg(feature = "host-jit")]
+const CANONICAL_NAN_BITS: i64 = 0x7ff8_0000_0000_0000;
+/// The three-bit tag field (bits 50..48).
+#[cfg(feature = "host-jit")]
+const BOXED_TAG_MASK: i64 = 0x0007_0000_0000_0000;
+/// `bamts_native::Value::boolean(false)`.
+#[cfg(feature = "host-jit")]
+const FALSE_BITS: i64 = 0x7ffd_0000_0000_0000;
+/// IEEE-754 `-0.0` bits (`bamts_native::Value::number(-0.0)`).
+#[cfg(feature = "host-jit")]
+const NEGATIVE_ZERO_BITS: i64 = (-0.0f64).to_bits() as i64;
+/// `out.value` for a failed speculation guard: `TRAP_SPECULATION` boxed as an
+/// `int32`, the one trap shape `bamts_native::tiering::deopt_reason` recognizes.
+#[cfg(feature = "host-jit")]
+const SPECULATION_TRAP_BITS: i64 = 0x7ffa_0000_0000_0000 | bamts_native::TRAP_SPECULATION as i64;
+/// The largest `f64` that still compacts to an `int32`.
+#[cfg(feature = "host-jit")]
+const INT32_MAX_AS_F64: f64 = 2_147_483_647.0;
+/// The smallest `f64` that still compacts to an `int32`.
+#[cfg(feature = "host-jit")]
+const INT32_MIN_AS_F64: f64 = -2_147_483_648.0;
+/// The flags a `bitcast` accepts: endianness only. The host JIT targets
+/// little-endian machines.
+#[cfg(feature = "host-jit")]
+const BITCAST_FLAGS: MemFlagsData = MemFlagsData::new().with_endianness(Endianness::Little);
+
+// Pin the hand-written speculation words to the canonical encoders.
+#[cfg(feature = "host-jit")]
+const _: () = {
+    assert!(
+        bamts_native::Value::int32(bamts_native::TRAP_SPECULATION).to_bits() as i64
+            == SPECULATION_TRAP_BITS
+    );
+    assert!(bamts_native::Value::FALSE.to_bits() as i64 == FALSE_BITS);
+    assert!(bamts_native::Value::CANON_NAN as i64 == CANONICAL_NAN_BITS);
+    assert!(bamts_native::Value::int32(0).to_bits() as i64 == INT32_WORD_PREFIX);
+    assert!(NEGATIVE_ZERO_BITS as u64 == 0x8000_0000_0000_0000);
+};
 
 // -- Speculative fast paths (optimized tier only) ----------------------------
 
@@ -18,10 +76,8 @@ impl<'a> Lowering<'a> {
         let Some(profile) = self.speculation_profile(pc) else {
             return false;
         };
-        if self.speculation.is_some_and(|s| s.force_guard_failure) {
-            return true;
-        }
         match instruction {
+            Instruction::Unary { op, .. } => speculative_unary_plan(op, profile).is_some(),
             Instruction::Binary { op, .. } => speculative_plan(op, profile).is_some(),
             Instruction::GetProperty { .. } | Instruction::SetProperty { .. } => {
                 profile.is_numeric()
@@ -172,6 +228,110 @@ impl<'a> Lowering<'a> {
     fn boolean_word(&mut self, condition: Value) -> Value {
         let raw = self.builder.ins().uextend(types::I64, condition);
         self.builder.ins().bor_imm_u(raw, FALSE_BITS)
+    }
+
+    /// Emits the optimized form of a `Unary` site, or returns `false` when the
+    /// profile and operator select no fast path (the helper call then runs).
+    pub(super) fn emit_speculated_unary(
+        &mut self,
+        pc: usize,
+        dst: Register,
+        op: UnaryOp,
+        operand: Register,
+    ) -> bool {
+        let Some(profile) = self.speculation_profile(pc) else {
+            return false;
+        };
+        let Some(plan) = speculative_unary_plan(op, profile) else {
+            return false;
+        };
+        let handles = self.load_handles();
+        let operand_word = self.load_register(handles, operand);
+        match plan {
+            SpeculativePlan::Int32 => {
+                let ok = self.is_int32_word(operand_word);
+                self.speculation_guard(ok);
+                self.emit_consume_fuel();
+                let handles = self.load_handles();
+                let result = self.emit_int32_unary(op, operand_word);
+                self.store_register(handles, dst, result);
+            }
+            SpeculativePlan::Double => {
+                let ok = self.is_numeric_word(operand_word);
+                self.speculation_guard(ok);
+                self.emit_consume_fuel();
+                let handles = self.load_handles();
+                let result = self.emit_double_unary(op, operand_word);
+                self.store_register(handles, dst, result);
+            }
+        }
+        self.jump_to_next(pc);
+        true
+    }
+
+    /// Inline `int32` unary evaluation. `Negate` preserves IEEE `-0.0` when
+    /// negating `0` and widens `-i32::MIN` (`2_147_483_648.0`) to a double.
+    /// `Plus` and `ToPropertyKey` preserve boxed `int32` words verbatim.
+    fn emit_int32_unary(&mut self, op: UnaryOp, operand_word: Value) -> Value {
+        match op {
+            UnaryOp::Void => self.builder.ins().iconst(types::I64, UNDEFINED_BITS),
+            UnaryOp::Plus | UnaryOp::ToPropertyKey => operand_word,
+            UnaryOp::Negate => {
+                let raw = self.builder.ins().ireduce(types::I32, operand_word);
+                let is_zero = self.builder.ins().icmp_imm_u(IntCC::Equal, raw, 0);
+                let wide = self.builder.ins().sextend(types::I64, raw);
+                let neg_wide = self.builder.ins().ineg(wide);
+                let low = self.builder.ins().ireduce(types::I32, neg_wide);
+                let narrow = self.builder.ins().sextend(types::I64, low);
+                let fits = self.builder.ins().icmp(IntCC::Equal, narrow, neg_wide);
+                let boxed = self.tagged_int32(low);
+                let number = self.builder.ins().fcvt_from_sint(types::F64, neg_wide);
+                let overflow_double = self.double_word(number);
+                let non_zero = self.builder.ins().select(fits, boxed, overflow_double);
+                let negative_zero = self.builder.ins().iconst(types::I64, NEGATIVE_ZERO_BITS);
+                self.builder.ins().select(is_zero, negative_zero, non_zero)
+            }
+            UnaryOp::BitwiseNot => {
+                let raw = self.builder.ins().ireduce(types::I32, operand_word);
+                let inverted = self.builder.ins().bnot(raw);
+                self.tagged_int32(inverted)
+            }
+            UnaryOp::LogicalNot => {
+                let raw = self.builder.ins().ireduce(types::I32, operand_word);
+                let is_zero = self.builder.ins().icmp_imm_u(IntCC::Equal, raw, 0);
+                self.boolean_word(is_zero)
+            }
+            UnaryOp::TypeOf | UnaryOp::ToString => {
+                unreachable!("excluded by int32_unary_operator")
+            }
+        }
+    }
+
+    /// Inline `f64` unary evaluation over numeric (`int32` or double) words.
+    /// `Plus` and `ToPropertyKey` return `operand_word` unchanged so uncompacted
+    /// integer doubles and `-0.0` match `Machine::to_number` / `eval_unary`.
+    fn emit_double_unary(&mut self, op: UnaryOp, operand_word: Value) -> Value {
+        match op {
+            UnaryOp::Void => self.builder.ins().iconst(types::I64, UNDEFINED_BITS),
+            UnaryOp::Plus | UnaryOp::ToPropertyKey => operand_word,
+            UnaryOp::Negate => {
+                let number = self.number_operand(operand_word);
+                let negated = self.builder.ins().fneg(number);
+                self.compacted_number_word(negated)
+            }
+            UnaryOp::LogicalNot => {
+                let number = self.number_operand(operand_word);
+                let zero = self.builder.ins().f64const(0.0);
+                let is_falsy = self
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::UnorderedOrEqual, number, zero);
+                self.boolean_word(is_falsy)
+            }
+            UnaryOp::BitwiseNot | UnaryOp::TypeOf | UnaryOp::ToString => {
+                unreachable!("excluded by double_unary_operator")
+            }
+        }
     }
 
     /// Emits the optimized form of a `Binary` site, or returns `false` when the
@@ -378,10 +538,56 @@ impl<'a> Lowering<'a> {
 #[cfg(feature = "host-jit")]
 #[derive(Clone, Copy)]
 enum SpeculativePlan {
-    /// Both operands are boxed `int32` words.
+    /// Every profiled operand at this site was a boxed `int32` word.
     Int32,
-    /// Both operands are numbers (`int32` or double).
+    /// Every profiled operand at this site was numeric (`int32` or double).
     Double,
+}
+
+/// The fast path a profile and unary operator select, or `None` for a helper
+/// call.
+#[cfg(feature = "host-jit")]
+fn speculative_unary_plan(
+    op: UnaryOp,
+    profile: bamts_native::tiering::SiteProfile,
+) -> Option<SpeculativePlan> {
+    if profile.is_int32_only() && int32_unary_operator(op) {
+        return Some(SpeculativePlan::Int32);
+    }
+    if profile.is_numeric() && double_unary_operator(op) {
+        return Some(SpeculativePlan::Double);
+    }
+    None
+}
+
+/// True for unary operators whose `int32` form is allocation-free and exact on
+/// boxed `int32` operands.
+#[cfg(feature = "host-jit")]
+const fn int32_unary_operator(op: UnaryOp) -> bool {
+    match op {
+        UnaryOp::Void
+        | UnaryOp::Plus
+        | UnaryOp::Negate
+        | UnaryOp::BitwiseNot
+        | UnaryOp::LogicalNot
+        | UnaryOp::ToPropertyKey => true,
+        UnaryOp::TypeOf | UnaryOp::ToString => false,
+    }
+}
+
+/// True for unary operators whose `f64` form is allocation-free and exact on
+/// numeric (`int32` or double) operands. `BitwiseNot` stays on the helper so
+/// ECMAScript `ToInt32` wraps non-`i32` doubles modulo `2^32`.
+#[cfg(feature = "host-jit")]
+const fn double_unary_operator(op: UnaryOp) -> bool {
+    match op {
+        UnaryOp::Void
+        | UnaryOp::Plus
+        | UnaryOp::Negate
+        | UnaryOp::LogicalNot
+        | UnaryOp::ToPropertyKey => true,
+        UnaryOp::BitwiseNot | UnaryOp::TypeOf | UnaryOp::ToString => false,
+    }
 }
 
 /// The fast path a profile and operator select, or `None` for a helper call.
